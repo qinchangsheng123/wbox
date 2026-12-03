@@ -23,19 +23,16 @@ for name in ('icon-light.ico', 'icon-dark.ico'):
     if os.path.isfile(src):
         shutil.copy(src, os.path.join(TMP, name))
 with open(os.path.join(TMP, 'config.json'), 'w', encoding='utf-8') as f:
-    json.dump({'ui_theme': 'light', 'ui_skin': 'liquid-glass'}, f)
+    json.dump({'ui_theme': 'light', 'ui_skin': 'plain'}, f)
 
 os.environ['ABG_BASE'] = TMP
 # v2.3.0 复核补丁 R2：BASE 是 import 期固化的，同进程跑第二个 GUI 测试前必须摘掉旧模块
 sys.modules.pop('settings_gui', None)
 import settings_gui as sg  # noqa: E402
 import plugin_package      # noqa: E402
-import skinfix             # noqa: E402
 
 # v2.17.0：骨架只剩默认一套——行尾是「›」箭头（点整行行内展开），不再有齿轮
-# 滑块；插件设置浮层（on_plugin_settings）仍在，由本测试与 --layout-check 覆盖。
-# fixture 提供的老包（声明 standard）用来验证降级渲染不报错。
-skinfix.write_glass(TMP)
+# 滑块；v2.19.5 起插件设置只有行内展开这一条轨，由本测试与 --layout-check 覆盖。
 
 sg.enable_dpi_awareness()
 FAILS = []
@@ -177,51 +174,37 @@ def main():
         check(sorted(app.plugin_gears) == ['demo_a', 'demo_c'],
               '删插件后不留幽灵设置入口：%r' % sorted(app.plugin_gears))
 
-        # ---- 以下要真点弹框，临时摘掉 probe 保护；messagebox 一律捕获防阻塞 ----
-        print('[5] 插件设置浮层：点开 / 无可调项提示 / 四类控件落盘')
+        # ---- 以下要真点控件，临时摘掉 probe 保护；messagebox 一律捕获防阻塞 ----
+        print('[5] 行内展开（v2.19.5 起唯一设置轨）：无可调项 / 四类控件落盘')
         app.probe = False
         shown = []
         orig_info = sg.messagebox.showinfo
         orig_fd = sg.filedialog.askopenfilename
         sg.messagebox.showinfo = lambda *a, **k: shown.append(a)
         try:
-            # v2.7.0：无 settings 的插件也开浮层，里面只有「卸载此插件」
-            app.on_plugin_settings(entry_by_id(app, 'demo_c'))
-            check(app.plugin_win is not None and len(shown) == 0,
-                  '无可调项的插件开浮层（卸载在里面），不弹提示')
-            if app.plugin_win is not None:
-                try:
-                    app.plugin_win.attributes('-alpha', 0.0)
-                except Exception:
-                    pass
-                root.update()
-                c_texts = [w.cget('text') for w in labels_of(app.plugin_body)]
-                check('卸载此插件' in c_texts,
-                      '无语义设置的浮层里仍有「卸载此插件」：%r' % c_texts)
-                app.close_plugin_settings()
-                root.update()
-            app.on_plugin_settings(entry_by_id(app, 'demo_a'))
-            win = app.plugin_win
-            check(win is not None and win.winfo_exists()
-                  and app.plugin_entry.id == 'demo_a',
-                  '点有可调项插件的行尾箭头：弹出对应设置浮层')
-            if win is not None:
-                try:
-                    win.attributes('-alpha', 0.0)
-                except Exception:
-                    pass
+            # 无 settings 的插件展开后：说明一行 + 「卸载此插件」
+            app.toggle_inline(entry_by_id(app, 'demo_c'))
             root.update()
-            body_texts = [w.cget('text') for w in labels_of(app.plugin_body)]
+            c_texts = [w.cget('text') for w in labels_of(app.main)]
+            check('这个插件没有可调项' in c_texts,
+                  '无可调项的插件展开有说明行：%r' % c_texts[-4:])
+            check('卸载此插件' in c_texts,
+                  '展开块里仍有「卸载此插件」')
+            app.toggle_inline(entry_by_id(app, 'demo_c'))
+            root.update()
+            app.toggle_inline(entry_by_id(app, 'demo_a'))
+            root.update()
+            body_texts = [w.cget('text') for w in labels_of(app.main)]
             check(all(t in body_texts for t in
                       ('启用示例', '等待时间', '显示位置'))
                   and '程序路径' not in body_texts
                   and '全部 4 项设置…' in body_texts,
                   '默认前 3 项 + 「全部 4 项设置…」（rp-more）：%r' % body_texts)
-            more_w = [w for w in labels_of(app.plugin_body)
+            more_w = [w for w in labels_of(app.main)
                       if w.cget('text') == '全部 4 项设置…'][0]
             click(more_w, root)
             root.update()
-            body_texts = [w.cget('text') for w in labels_of(app.plugin_body)]
+            body_texts = [w.cget('text') for w in labels_of(app.main)]
             check(all(t in body_texts for t in
                       ('启用示例', '等待时间', '显示位置', '程序路径')),
                   '点 rp-more 后四类设置的标题都渲染出来了：%r' % body_texts)
@@ -236,9 +219,9 @@ def main():
                   '开关拨动立即落盘 config.json（demo_a.enabled=true）')
 
             # int：＋/− 步进、上下限夹紧 → 落盘
-            plus_w = [w for w in labels_of(app.plugin_body)
+            plus_w = [w for w in labels_of(app.main)
                       if w.cget('text') == '+'][0]
-            minus_w = [w for w in labels_of(app.plugin_body)
+            minus_w = [w for w in labels_of(app.main)
                        if w.cget('text') == '−'][0]
             click(plus_w, root)
             check(disk_get('demo_a.count') == 5,
@@ -249,7 +232,7 @@ def main():
                   '数值 − 两次夹在下限：第二次不越界也不重复写坏')
 
             # choice：点选项 → 落盘
-            bl = [w for w in labels_of(app.plugin_body)
+            bl = [w for w in labels_of(app.main)
                   if w.cget('text') == '左下'][0]
             click(bl, root)
             check(disk_get('demo_a.mode') == 'bl',
@@ -257,7 +240,7 @@ def main():
 
             # path：文件对话框打桩 → 落盘
             sg.filedialog.askopenfilename = lambda **kw: 'D:/fake/tool.exe'
-            pick = [w for w in labels_of(app.plugin_body)
+            pick = [w for w in labels_of(app.main)
                     if w.cget('text') == '选择'][0]
             click(pick, root)
             check(disk_get('demo_a.exe_path') == 'D:\\fake\\tool.exe',
@@ -271,35 +254,28 @@ def main():
                   disk_get('demo_a.mode') == 'bl',
                   '四轮操作只动各自叶子键，config.json 其余键原样保留')
 
-            print('[6] 弹框随面板重建 / DPI 切换正确销毁，不留残骸')
+            print('[6] 行内展开跨重建 / DPI 切换不丢（无 Toplevel）')
             app.rebuild()
             root.update()
-            check(app.plugin_win is None and not win.winfo_exists(),
-                  '切主题/重建时设置弹框被销毁（winfo_exists=False）')
+            body_texts = [w.cget('text') for w in labels_of(app.main)]
+            check('程序路径' in body_texts,
+                  '重建后行内展开仍摊着（inline_open 保留）')
             toplevels = [w for w in root.winfo_children()
                          if isinstance(w, tk.Toplevel)]
             check(not toplevels, '重建后无残留 Toplevel：%d' % len(toplevels))
-            app.on_plugin_settings(entry_by_id(app, 'demo_a'))
-            win2 = app.plugin_win
-            check(win2 is not None and win2.winfo_exists(),
-                  '重建后行尾箭头仍能再次打开弹框')
-            if win2 is not None:
-                try:
-                    win2.attributes('-alpha', 0.0)
-                except Exception:
-                    pass
             old_dpi = app.dpi
             app.apply_dpi(old_dpi + 48)
             root.update()
-            check(app.plugin_win is None and not win2.winfo_exists(),
-                  'DPI 切换触发重建：弹框销毁、不叠两层')
+            body_texts = [w.cget('text') for w in labels_of(app.main)]
+            check('程序路径' in body_texts and not [
+                w for w in root.winfo_children() if isinstance(w, tk.Toplevel)],
+                'DPI 切换触发重建：行内展开仍在、无浮层残骸')
             app.apply_dpi(old_dpi)
             root.update()
         finally:
             sg.messagebox.showinfo = orig_info
             sg.filedialog.askopenfilename = orig_fd
             app.probe = True
-            app.close_plugin_settings()
 
         print('[7] probe 模式下点按钮不会弹框 / 不会写盘')
         app.on_add_plugin()
@@ -315,10 +291,9 @@ def main():
               'self_check 记录了插件包格式')
         check('plugin_actions=add:plus,row:chev_r,inline_open' in text,
               'self_check 记录了 ＋ / 行尾箭头 / 行内展开')
-        check('menu_entry=label:设置' in text and 'skin=' in text,
-              'self_check 记录了设置入口与当前皮肤')
+        check('menu_entry=label:设置' in text and 'palette=' in text,
+              'self_check 记录了设置入口与当前配色')
     finally:
-        app.close_plugin_settings()
         root.destroy()
 
     shutil.rmtree(TMP, ignore_errors=True)

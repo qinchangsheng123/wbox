@@ -43,7 +43,7 @@ ROOT = os.path.dirname(HERE)
 BUILD_SETUP = os.path.join(ROOT, 'installer', 'build_setup.py')
 PAYLOAD = os.path.join(ROOT, 'installer', 'payload.zip')
 SETUP_EXE = os.path.join(ROOT, 'installer', 'dist', 'Setup_WBOX.exe')
-BUILTINS = ('afterburner', 'ace', 'popup', 'gamepp', 'desktop_hud')
+BUILTINS = ('afterburner', 'ace', 'popup', 'desktop_hud')
 
 # 两份 spec 必须完全一致的裁剪规则块（[5c] 用）
 ABG_SPEC = os.path.join(ROOT, 'src', 'abg.spec')

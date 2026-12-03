@@ -98,7 +98,7 @@ BUILTIN_IDS = frozenset()
 # 官方维护并同源发布的插件 id（与 wbox-plugins 仓库一致）。
 # 只用于安装框与信任等级的措辞，不参与任何加载/删除判定——
 # 是不是"官方"还要看 publisher，缺 publisher 一律按来源不明。
-OFFICIAL_IDS = frozenset(('afterburner', 'ace', 'popup', 'gamepp', 'desktop_hud'))
+OFFICIAL_IDS = frozenset(('afterburner', 'ace', 'popup', 'desktop_hud'))
 
 
 class PackageError(Exception):
@@ -692,52 +692,3 @@ def plugins_writable(plugins_dir):
     except OSError:
         return False
 
-
-def pack_plugin(plugin_dir, out_dir=None):
-    """把插件工作目录打成规范 zip，返回生成的文件路径。
-
-    用于维护内置插件的分发包，也供第三方作者打包：产出的包会立刻用
-    inspect_zip() 自检一遍，保证「能被打出来的就一定装得进去」。
-    """
-    plugin_dir = os.path.abspath(plugin_dir)
-    manifest_path = os.path.join(plugin_dir, MANIFEST)
-    try:
-        with open(manifest_path, 'r', encoding='utf-8-sig') as f:
-            raw = json.load(f)
-    except (OSError, ValueError) as e:
-        raise PackageError('读不到 %s：%r' % (manifest_path, e))
-    pid = raw.get('id')
-    _check_id(pid)
-    if os.path.basename(plugin_dir) != pid:
-        raise PackageError('目录名 %s 与 manifest.id %s 不一致' %
-                           (os.path.basename(plugin_dir), pid))
-    version = str(raw.get('version') or '0.0.0')
-    out_dir = os.path.abspath(out_dir or os.path.join(os.path.dirname(plugin_dir),
-                                                      '..', 'plugins-dist'))
-    os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, '%s-v%s.zip' % (pid, version))
-    count = 0
-    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for dp, dns, fns in os.walk(plugin_dir):
-            dns[:] = sorted(d for d in dns if d not in PACK_SKIP_DIRS)
-            for fn in sorted(fns):
-                if fn in PACK_SKIP_NAMES or fn.lower().endswith(PACK_SKIP_SUFFIX):
-                    continue
-                full = os.path.join(dp, fn)
-                rel = os.path.relpath(full, plugin_dir).replace('\\', '/')
-                _check_ext(rel)
-                z.write(full, pid + '/' + rel)
-                count += 1
-    if not count:
-        try:
-            os.remove(out)
-        except OSError:
-            pass
-        raise PackageError('插件目录里没有可打包的文件')
-    # 侧车 `.sha256` 与包一起分发：用户拿到包后若被替换，安装框里的完整性
-    # 核对会直接失败。它不是签名，只证明"和发布时同一份文件"。
-    sha = archive_sha256(out)
-    with open(out + SIDECAR_SUFFIX, 'w', encoding='ascii') as f:
-        f.write(sha + '  ' + os.path.basename(out) + '\n')
-    inspect_zip(out)           # 产出的包必须自己能通过校验（含侧车比对）
-    return out

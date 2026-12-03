@@ -44,9 +44,7 @@ for _name in ('icon-light.ico', 'icon-dark.ico'):
 # 配置里放两条"必须原样保留"的键：任何一次保存都不能把 config.json 抹成只剩开关
 BASE_CFG = {
     'ui_theme': 'light',
-    # v2.10.0：字标菜单提示等断言是 standard 档语义；液态玻璃不再内置，
-    # 显式选 skinfix 写的 fixture 用户皮肤。
-    'ui_skin': 'liquid-glass',
+    'ui_skin': 'plain',
     'afterburner_path': r'C:\MSI Afterburner\MSIAfterburner.exe',
     'game_processes': ['game.exe'],
 }
@@ -66,9 +64,6 @@ os.environ['ABG_BASE'] = TMP
 # 单进程 runner / 任何顺序组合都要求这里先摘干净。
 sys.modules.pop('settings_gui', None)
 import settings_gui as sg  # noqa: E402
-import skinfix  # noqa: E402
-
-skinfix.write_glass(TMP)
 
 sg.enable_dpi_awareness()
 

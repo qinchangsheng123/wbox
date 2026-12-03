@@ -102,11 +102,6 @@ CORE_SPEC = {
 # 插件段的额外规则（manifest.settings 之外的运行期参数）
 PLUGIN_SPEC = {
     'close_delay_sec': ('int', 0, 60, None, 0),
-    'gamepp.close_delay_sec': ('int', 0, 60, None, 0),
-    'gamepp.close_wait_sec': ('int', 0, 120, None, 6),
-    'gamepp.enabled': ('bool', None, None, None, True),
-    'gamepp.path': ('str', None, None, None, ''),
-    'gamepp.processes': ('list', None, None, None, None),
     'desktop_hud.refresh_ms': ('int', 200, 10000, None, None),
     'desktop_hud.opacity': ('int', 40, 255, None, None),
     'desktop_hud.font_size': ('int', 9, 32, None, None),

@@ -24,6 +24,7 @@ import types
 
 import events
 import plugin_api
+import runtime_mode
 
 # ---------------------------------------------------------------- 常量
 
@@ -64,6 +65,19 @@ STATUS_BAD_MANIFEST = 'bad_manifest'
 STATUS_TOO_NEW = 'too_new'
 STATUS_CONFLICT = 'conflict'
 STATUS_LOAD_FAILED = 'load_failed'
+# v2.19.0：普通用户模式主动跳过的插件（manifest.requires_admin=true）。
+# 它不是加载失败：面板要显示「需管理员，已跳过」，自检/健康不能算降级。
+STATUS_NEEDS_ADMIN = 'needs_admin'
+
+STATUS_TEXT = {
+    STATUS_OK: '正常',
+    STATUS_DEGRADED: '运行异常',
+    STATUS_BAD_MANIFEST: '清单无效',
+    STATUS_TOO_NEW: '需要新版 WBOX',
+    STATUS_CONFLICT: 'ID 冲突',
+    STATUS_LOAD_FAILED: '加载失败',
+    STATUS_NEEDS_ADMIN: '需管理员，已跳过',
+}
 
 # 只有这两种状态的插件会被分发钩子
 USABLE_STATUS = frozenset((STATUS_OK, STATUS_DEGRADED))
@@ -100,8 +114,14 @@ def _is_reserved_key(path):
 
 
 def _atomic_write_json(path, obj):
-    """原子写 JSON：先写 .tmp 再 os.replace，避免面板读到半截文件。"""
-    tmp = path + '.tmp'
+    """原子写 JSON：先写 .tmp 再 os.replace，避免面板读到半截文件。
+
+    v2.13.1：tmp 名带线程唯一后缀。旧代码用固定 path+'.tmp'，插件在 on_tick
+    与 ctx.spawn 后台线程同时写同一 state 时，两个写者会互相覆盖 tmp：A 写
+    tmp -> B 覆盖 tmp -> A replace（写入 B 的内容）-> B replace 找不到 tmp 抛
+    FileNotFoundError。唯一后缀让并发写各自独立。
+    """
+    tmp = '%s.%s.tmp' % (path, threading.current_thread().ident)
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(obj, f, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
@@ -126,6 +146,22 @@ def resolve_plugins_dir(base):
     if os.path.isdir(fallback):
         return fallback
     return primary
+
+
+def plugin_data_dir(entry, data_root, mode=None):
+    """插件运行期数据目录：两种模式的唯一解析口径。
+
+    - 管理员模式：`<插件目录>\\data`（与旧版逐字一致，已有插件状态原地可用）；
+    - 普通用户模式：`<DATA_DIR>\\plugin_data\\<id>`。安装目录是只读资源，
+      插件运行时绝不能往那里写；宿主/面板/守护都走本函数，避免各写一份。
+
+    data_root 是调用方当前模式的可写数据目录（PluginHost.base）：
+    管理员模式 = 安装目录，普通用户模式 = %LOCALAPPDATA%\\WBOX。
+    """
+    mode = mode or runtime_mode.get_mode()
+    if mode == runtime_mode.MODE_USER:
+        return os.path.join(data_root, 'plugin_data', str(entry.id))
+    return os.path.join(entry.dir, 'data')
 
 
 # ---------------------------------------------------------------- 注册表条目
@@ -181,7 +217,8 @@ class RegistryEntry(object):
         # v2.13.0 钩子耗时监测：hook -> {'runs','last','max','slow','slow_at'}
         # 只留最近 HOOK_STAT_TTL_SEC 内发生过的慢事件，避免旧峰值长期挂着。
         self.hook_stats = {}
-        self.hook_slow_streak = 0     # 连续超过告警线的次数（跨钩子累计）
+        self.hook_slow_streak = 0     # 兼容字段：最近一次慢钩子的 streak
+        self.degraded_hook = ''       # v2.13.1：触发降级的钩子，恢复时按它判定
         self.slow_hook = ''           # 最近一次慢钩子的名字
         self.slow_sec = 0.0           # 最近一次慢钩子的耗时
         self.plugin = None
@@ -191,8 +228,13 @@ class RegistryEntry(object):
     def usable(self):
         return self.plugin is not None and self.status in USABLE_STATUS
 
-    def to_state_dict(self):
+    def status_label(self):
+        """面板/自检用的一句状态文案（needs_admin 单独说清楚不是失败）。"""
+        return STATUS_TEXT.get(self.status, self.status or '未知')
+
+    def to_state_dict(self, now=None):
         """plugins_state.json 里的单条记录（字段见文档 6.4）。"""
+        now = now if now is not None else time.time()
         return {
             'id': self.id,
             'version': self.version,
@@ -205,8 +247,11 @@ class RegistryEntry(object):
             # v2.13.0：哪个钩子慢、慢了多少（没有慢事件时为空/0）
             'slow_hook': self.slow_hook,
             'slow_sec': round(self.slow_sec, 3),
+            # v2.13.1：超过 TTL 的慢事件不计入——旧代码只在 _record_timing
+            # 被再次调用时惰性清理，低频钩子停跑后 slow_count 会一直挂着旧值。
             'slow_count': sum(int(v.get('slow') or 0)
-                              for v in self.hook_stats.values()),
+                              for v in self.hook_stats.values()
+                              if now - (v.get('slow_at') or 0) <= HOOK_STAT_TTL_SEC),
         }
 
     def __repr__(self):
@@ -267,7 +312,7 @@ def _as_path_list(value, reserved_filter=True):
 
 
 # manifest.settings 支持的控件类型。新增类型必须同时改两处：
-# 面板渲染（settings_gui.build_plugin_settings 的 if 分支）与 docs/PLUGIN-SPEC.md。
+# 面板渲染（settings_gui.build_inline_item 的 if 分支）与 docs/PLUGIN-SPEC.md。
 SETTING_TYPES = ('bool', 'int', 'choice', 'path')
 # 设置项的 key 是"点路径"（ace_throttle.enabled），只允许字母数字下划线与点。
 SETTING_KEY = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$')
@@ -721,7 +766,7 @@ class HostContext(plugin_api.PluginContext):
             id=entry.id,
             base=host.base,
             plugin_dir=entry.dir,
-            data_dir=os.path.join(entry.dir, 'data'),
+            data_dir=plugin_data_dir(entry, host.base, host.mode),
             api=host.api,
             manifest=entry.manifest,
             toggle=entry.toggle)
@@ -811,7 +856,10 @@ class HostContext(plugin_api.PluginContext):
         return importlib.import_module(name)
 
     def request_fast_poll(self, until):
-        self.host.request_fast_poll(until)
+        self.host.request_fast_poll(until, owner=self.id)
+
+    def cancel_fast_poll(self):
+        self.host.cancel_fast_poll(owner=self.id)
 
     def retry_close(self, delay=2.0):
         value = self._provide('retry_close', delay)
@@ -889,10 +937,13 @@ class PluginHost(object):
     """
 
     def __init__(self, base, log_func=None, api=DEFAULT_API, cfg=None,
-                 plugins_dir=None):
+                 plugins_dir=None, mode=None):
         self.base = base
         self.log = log_func or _noop_log
         self.api = api
+        # 运行模式只影响「requires_admin 插件是否加载」，不改其它加载规则。
+        # 面板/守护默认跟随进程模式；测试可显式传 mode='user'。
+        self.mode = mode or runtime_mode.get_mode()
         self.cfg = cfg if isinstance(cfg, dict) else {}
         self.providers = {}
         self.registry = []
@@ -900,6 +951,10 @@ class PluginHost(object):
         self.err_log_window = ERR_LOG_WINDOW_SEC
         self.state_heartbeat_sec = STATE_HEARTBEAT_SEC
         self.fast_poll_until = 0.0
+        # v2.14.0：快节拍按插件 owner 分账。旧实现只有一个全局 until，
+        # 谁登记谁都取消不了——闪断恢复后 popup 的"监视到 until"空转最长
+        # 300s。分账后 cancel_fast_poll(owner) 只撤该插件的登记。
+        self._fast_poll_owners = {}
         self.state_file = os.path.join(base, 'plugins_state.json')
         self._plugins_dir = plugins_dir or os.path.join(base, 'plugins')
         self.cfg_dirty = False
@@ -909,6 +964,10 @@ class PluginHost(object):
         self._state_sig = None
         self._state_at = 0.0
         self._loaded = False
+        # v2.19.3 按需分发：生效开关由 on_config 写入，只影响运行钩子。
+        # 插件实例照常创建（DEFAULT_CONFIG / GUI 元数据都在类里，不能靠跳过
+        # import 拿到），但已关闭的插件不再每轮被调用 on_tick / on_session_*。
+        self._runtime_enabled = {}    # id -> bool
 
     # ---- 只读属性 ----
     @property
@@ -939,8 +998,16 @@ class PluginHost(object):
         """
         self.registry = discover(self.base, api=self.api, log_func=self.log,
                                  plugins_dir=self._plugins_dir)
+        user_mode = self.mode == runtime_mode.MODE_USER
         for entry in self.registry:
             if entry.status != STATUS_OK:
+                continue
+            if user_mode and entry.requires_admin:
+                # 普通用户模式不 import 这类插件：manifest 仍然展示（名字/版本/
+                # 设置项留在注册表），状态单独标「需管理员，已跳过」。
+                entry.status = STATUS_NEEDS_ADMIN
+                entry.detail = '需要管理员权限，普通用户模式已跳过'
+                entry.plugin = None
                 continue
             entry.plugin = None
             self._load_one(entry)
@@ -955,16 +1022,22 @@ class PluginHost(object):
         if write_state:
             self.write_state_file(force=True)
         errs = self.errors()
+        skipped = [e for e in self.registry
+                   if e.status == STATUS_NEEDS_ADMIN]
         if errs:
             self.log('[plugin] 已加载 %d 个插件，%d 个异常/未加载：%s'
                      % (len(self.plugins), len(errs),
                         ', '.join('%s=%s' % (e['id'], e['status']) for e in errs)))
         else:
             self.log('[plugin] 已加载 %d 个插件' % len(self.plugins))
+        if skipped:
+            self.log('[plugin] 普通用户模式跳过 %d 个需管理员插件：%s'
+                     % (len(skipped), ', '.join(e.id for e in skipped)))
         return self.registry
 
     def _make_ctx(self, entry):
-        """建插件的上下文，并把 data 目录建好（新插件写 plugins\\<id>\\data）。"""
+        """建插件的上下文，并把 data 目录建好（管理员 plugins\\<id>\\data；
+        普通用户 %LOCALAPPDATA%\\WBOX\\plugin_data\\<id>）。"""
         ctx = HostContext(entry, self)
         try:
             os.makedirs(ctx.data_dir, exist_ok=True)
@@ -976,23 +1049,60 @@ class PluginHost(object):
         """方法形式的加载入口（对应设计文档 3.5 的 PluginHost._load_one）。"""
         return _load_one(entry, self._make_ctx(entry), log_func=self.log)
 
-    # ---- 分发 ----
+    # ---- 按需分发 ----
+    # 只对 on_tick 设闸门：它是每轮必调的高频钩子，占运行期开销的绝大多数；
+    # 会话 / start / exit 是每局几次的低频事件，且部分插件在会话钩子里维护
+    # 内核状态（popup 的 cancel_fast_poll / begin_session），跳过会改变语义，
+    # 收益却可以忽略。on_config / migrate / on_load / 自检 / 清理永远全发。
+
+    @staticmethod
+    def _entry_enabled(entry, cfg):
+        """manifest.toggle 全为真才算启用（无 toggle 的插件视为启用）。
+
+        缺省值用插件自己的 DEFAULT_CONFIG，再退到 True——与插件内
+        `_enabled()` 的口径一致，避免宿主层比插件先关掉某个功能。
+        """
+        paths = getattr(entry, 'toggle', None) or []
+        if not paths:
+            return True
+        defaults = plugin_defaults(entry)
+        for path in paths:
+            value = plugin_api.cfg_get_path(cfg, path, _MISSING)
+            if value is _MISSING:
+                value = plugin_api.cfg_get_path(defaults, path, True)
+            if not bool(value):
+                return False
+        return True
+
     def dispatch(self, hook, *args):
         """把钩子分发给所有可用插件。**永不抛异常**（单个插件故障就地吞掉）。
 
-        `on_config` 是唯一需要"每插件一份参数"的钩子：传进来的整份 cfg 会先按
-        `plugin_cfg()` 切成该插件自己的那份（默认值打底 + 自己声明的键），
-        避免插件看见/改到别人的段（文档 3.2）。
+        v2.19.3 按需分发：on_config 到达时按 manifest.toggle 记下每个插件的
+        生效开关；后续 on_tick 不再调用已关闭插件。这样省掉每轮无谓的
+        函数进入与计时包装，同时插件实例照常存在——DEFAULT_CONFIG 与 GUI
+        元数据仍可用于配置合并和面板显示。会话 / start / exit 钩子照常全发，
+        它们低频且部分插件在其中维护内核状态，不适合按开关截断。
+
+        `on_config` 仍需要"每插件一份参数"：传进来的整份 cfg 先按
+        `plugin_cfg()` 切片，避免插件看见/改到别人的段（文档 3.2）。
         """
         for entry in self.registry:
             if not entry.usable:
                 continue
-            if hook == 'on_tick':
+            if hook == 'on_config' and args:
+                cfg = args[0]
+                self._runtime_enabled[entry.id] = self._entry_enabled(entry, cfg)
+                ok = self._invoke(entry, hook, plugin_cfg(cfg, entry))
+            elif (hook == 'on_tick'
+                  and not self._runtime_enabled.get(entry.id, True)):
+                # 尚未收到 on_config 时按启用处理：不能因为配置还没读就把
+                # 首轮 tick 吞掉（构造期 load_all 早于 reload_config）。
+                continue
+            elif hook == 'on_tick':
                 entry.ticks += 1
                 if not self._tick_due(entry):
                     continue
-            if hook == 'on_config' and args:
-                ok = self._invoke(entry, hook, plugin_cfg(args[0], entry))
+                ok = self._invoke(entry, hook, *args)
             else:
                 ok = self._invoke(entry, hook, *args)
             # 心跳面板要显示"这个插件最近什么时候跑过一轮"：只有真的执行
@@ -1031,6 +1141,9 @@ class PluginHost(object):
         except BaseException as ex:      # noqa: BLE001 - 见上面的说明
             cost = time.perf_counter() - t0
             self._record_error(entry, hook, ex, cost)
+            # v2.13.1：异常路径也要记耗时，否则"慢到 15s 才抛异常"的钩子
+            # 只会打慢日志、slow_count 却不增加，状态与日志自相矛盾。
+            self._record_timing(entry, hook, cost)
             self._warn_slow(entry, hook, cost)
             return False
         cost = time.perf_counter() - t0
@@ -1045,38 +1158,47 @@ class PluginHost(object):
         st = entry.hook_stats.get(hook)
         if st is None:
             st = {'runs': 0, 'last': 0.0, 'max': 0.0, 'slow': 0, 'slow_at': 0.0,
-                  'last_at': 0.0}
+                  'last_at': 0.0, 'slow_streak': 0}
             entry.hook_stats[hook] = st
         elif now - (st['last_at'] or now) > HOOK_STAT_TTL_SEC:
             # 长时间没跑（空闲/插件刚恢复）：旧峰值不再代表当前表现
-            st.update({'max': 0.0, 'slow': 0, 'slow_at': 0.0})
+            st.update({'max': 0.0, 'slow': 0, 'slow_at': 0.0, 'slow_streak': 0})
         st['runs'] += 1
         st['last'] = cost
         st['last_at'] = now
         if cost <= self.hook_warn_sec:
             st['max'] = max(st['max'], cost)
+            # v2.13.1：streak 必须按钩子独立清零。旧代码用全局
+            # entry.hook_slow_streak，而每轮 on_tick 都很快、会把它清零——
+            # 低频钩子（如 on_session_close 每局一次）慢 20 次也永远降级不了。
+            st['slow_streak'] = 0
+            # 兼容字段同步清零（面板/旧测试读它）；真正的降级判定用
+            # st['slow_streak']，不受其它钩子的快慢影响。
             entry.hook_slow_streak = 0
             return
         st['slow'] += 1
         st['slow_at'] = now
         st['max'] = max(st['max'], cost)
-        entry.hook_slow_streak += 1
+        st['slow_streak'] = st.get('slow_streak', 0) + 1
+        # 兼容字段：点名最近一次慢钩子（供面板/自检展示）
+        entry.hook_slow_streak = st['slow_streak']
         entry.slow_hook = hook
         entry.slow_sec = cost
         self.state_dirty = True
         events.emit('plugin.hook', code='HOOK_SLOW', plugin=entry.id,
                     dur_ms=int(cost * 1000), hook=hook,
-                    streak=entry.hook_slow_streak,
+                    streak=st['slow_streak'],
                     msg='%s 耗时 %.2fs（告警线 %.1fs）'
                         % (hook, cost, self.hook_warn_sec))
-        if (entry.hook_slow_streak >= HOOK_SLOW_DEGRADE
+        if (st['slow_streak'] >= HOOK_SLOW_DEGRADE
                 and entry.status == STATUS_OK):
             entry.status = STATUS_DEGRADED
+            entry.degraded_hook = hook
             entry.detail = '%s 连续 %d 次卡顿（最近 %.1fs）' % (
-                hook, entry.hook_slow_streak, cost)
+                hook, st['slow_streak'], cost)
             self.log('[plugin] 插件 %s 的 %s 连续 %d 次超过 %.1fs，已标记为卡顿'
                      '（守护会被一起拖慢；必要时在面板里停用该插件）'
-                     % (entry.id, hook, entry.hook_slow_streak,
+                     % (entry.id, hook, st['slow_streak'],
                         self.hook_warn_sec))
 
     def _warn_slow(self, entry, hook, cost):
@@ -1110,9 +1232,16 @@ class PluginHost(object):
         if hook == 'on_tick':
             entry.tick_fails = 0
             entry.tick_skip = 0
-        if entry.status == STATUS_DEGRADED and cost <= self.hook_warn_sec:
+        # v2.13.1：只有"导致降级的那个钩子"恢复正常才解除 degraded。
+        # 旧代码任意 on_tick 成功都清标记——而 on_tick 每轮都快，导致
+        # on_session_close 刚被标记卡顿、下一轮 tick 立刻显示"已恢复"。
+        degraded_hook = getattr(entry, 'degraded_hook', '')
+        if (entry.status == STATUS_DEGRADED
+                and (not degraded_hook or degraded_hook == hook)
+                and cost <= self.hook_warn_sec):
             entry.status = STATUS_OK
             entry.detail = ''
+            entry.degraded_hook = ''
             self.state_dirty = True
             self.log('[plugin] 插件 %s 已恢复正常（%s 成功）' % (entry.id, hook))
 
@@ -1133,14 +1262,30 @@ class PluginHost(object):
                  % (entry.id, hook, entry.last_error, extra))
 
     # ---- 快节拍登记（poll_delay 用）----
-    def request_fast_poll(self, until):
-        """登记"我要快节拍到 until"，内核 poll_delay 取所有登记的最大值。"""
+    def _refresh_fast_poll(self):
+        """按 owner 分账重算全局 until。空登记归零，避免残留撤销不干净。"""
+        self.fast_poll_until = max(self._fast_poll_owners.values()) \
+            if self._fast_poll_owners else 0.0
+
+    def request_fast_poll(self, until, owner=''):
+        """登记"我要快节拍到 until"，内核 poll_delay 取所有登记的最大值。
+
+        owner 为插件 id（PluginContext 自动带上）：同一插件重复登记取更晚值，
+        不会被自己的旧登记拖回去。空 owner 用哨兵键，兼容测试直接调用。
+        """
         try:
             until = float(until)
         except (TypeError, ValueError):
             return
-        if until > self.fast_poll_until:
-            self.fast_poll_until = until
+        key = owner or '__direct__'
+        if until > self._fast_poll_owners.get(key, 0.0):
+            self._fast_poll_owners[key] = until
+            self._refresh_fast_poll()
+
+    def cancel_fast_poll(self, owner=''):
+        """撤销指定 owner 的快节拍登记（幂等）。"""
+        self._fast_poll_owners.pop(owner or '__direct__', None)
+        self._refresh_fast_poll()
 
     def fast_poll_active(self, now=None):
         now = time.time() if now is None else now
@@ -1148,9 +1293,15 @@ class PluginHost(object):
 
     # ---- 状态落盘 ----
     def errors(self):
-        """所有非 ok 状态的插件摘要（自检 / 日志用）。"""
+        """所有非 ok 状态的插件摘要（自检 / 日志用）。
+
+        needs_admin 是主动跳过，不算错误：调用方（健康摘要/诊断）不该把它
+        报成「未加载」。
+        """
         out = []
         for entry in self.registry:
+            if entry.status == STATUS_NEEDS_ADMIN:
+                continue
             if entry.status == STATUS_OK and entry.error_count == 0:
                 continue
             out.append({
@@ -1164,8 +1315,17 @@ class PluginHost(object):
         return out
 
     def _state_signature(self):
+        # v2.13.1：签名必须覆盖 to_state_dict() 的所有输出字段，否则慢钩子
+        # 统计（slow_hook/slow_sec/slow_count）与 ticks 变化时签名不变，写盘
+        # 被节流挡住，最多滞后 30s——崩溃就丢。slow_count 的 TTL 过滤口径
+        # 必须与 to_state_dict() 一致，否则两边永远不等、每轮都写盘。
+        now = time.time()
         return tuple((e.id, e.version, e.api, e.status, e.detail,
-                      e.error_count, e.last_error) for e in self.registry)
+                      e.error_count, e.last_error,
+                      e.slow_hook, round(e.slow_sec, 3),
+                      sum(int(v.get('slow') or 0) for v in e.hook_stats.values()
+                          if now - (v.get('slow_at') or 0) <= HOOK_STAT_TTL_SEC),
+                      e.ticks) for e in self.registry)
 
     def write_state_file(self, force=False):
         """原子写 plugins_state.json。
@@ -1175,7 +1335,9 @@ class PluginHost(object):
         """
         now = time.time()
         sig = self._state_signature()
-        if not force and sig == self._state_sig \
+        # v2.13.1：state_dirty 此前是死代码（只有赋值、没有读取）。纳入判定后，
+        # 状态一变就立即落盘，不再等最长 30s 心跳窗口。
+        if not force and not self.state_dirty and sig == self._state_sig \
                 and (now - self._state_at) < self.state_heartbeat_sec:
             return False
         payload = {
@@ -1207,7 +1369,7 @@ class PluginHost(object):
 
 # ---------------------------------------------------------------- 面板入口
 def load_registry(base, api=DEFAULT_API, log_func=None, cfg=None,
-                  plugins_dir=None):
+                  plugins_dir=None, mode=None):
     """只读发现 + 加载，返回按 (order, id) 排序的 RegistryEntry 列表。
 
     面板用它取代写死的 FEATURES：需要 name/icon/tip/plugin（取 gui_state），
@@ -1219,6 +1381,6 @@ def load_registry(base, api=DEFAULT_API, log_func=None, cfg=None,
     注意：**不写 plugins_state.json**（那是守护的产物），面板只能读。
     """
     host = PluginHost(base, log_func=log_func, api=api, cfg=cfg,
-                      plugins_dir=plugins_dir)
+                      plugins_dir=plugins_dir, mode=mode)
     host.load_all(None, write_state=False)
     return host.registry

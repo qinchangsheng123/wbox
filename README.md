@@ -1,12 +1,17 @@
 # WBOX
 
-Windows 游戏伴侣守护：开游戏自动拉起监控 / 超频软件，压住反作弊组件的资源占用，
-关掉游戏退出后弹出的广告窗口，桌面上常驻一块硬件占用悬浮窗。
+Windows 游戏伴侣守护。识别「这局游戏」的完整生命周期，按会话自动做四类事：
+
+- 开游戏自动拉起监控 / 超频软件（MSI Afterburner / RTSS），退出后只关本局新起的；
+- 游戏期间压住反作弊组件（ACE）的 CPU / 磁盘占用，退出后按四道闸门清残留；
+- 关掉游戏退出后弹出的广告 / 直播窗口，不误伤 QQ / 微信等常驻程序；
+- 桌面常驻一块硬件占用悬浮窗（CPU / GPU / 显存 / 内存与频率）。
+
 常驻托盘，只做进程调度与系统指标读取，**不注入、不改任何游戏或反作弊文件**。
 
-当前版本 **v2.18.0**。原「僚机 Wingman」自 v2.10.0 起更名 WBOX，旧安装由安装器自动迁移。
+当前版本 **v2.24.0**。原「僚机 Wingman」自 v2.10.0 起更名 WBOX，旧安装由安装器自动迁移。
 
-## 架构：内核 + 插件
+## 架构：小内核 + 插件
 
 WBOX 本体是一个小内核，功能全部由插件提供：
 
@@ -14,40 +19,44 @@ WBOX 本体是一个小内核，功能全部由插件提供：
   进入宽限期再收尾。进程检测默认走 WMI 事件驱动（启动/退出即时响应），轮询只做
   低频兜底，空闲 CPU 约 0.05%。
 - **插件宿主**：每个插件声明自己的开关、设置项、权限；单插件故障自动隔离
-  （降级 + 降频），坏插件不拖垮守护；v2.13.0 起钩子超时还会被监控和隔离（见下）。
+  （降级 + 降频），坏插件不拖垮守护；钩子超时也会被监控和隔离。
 - **守护 ↔ 面板心跳**：命名管道实时上报 pid / 版本 / 会话 / 插件状态 / 事件通道健康度，
   面板不靠猜。
-- **主程序不带任何插件**（v2.11.3 起）：装好是一个空面板，五个官方插件在
+- **本体不带任何插件**（v2.11.3 起）：装好是一个空面板，七个官方插件在
   [wbox-plugins](https://github.com/qinchangsheng123/wbox-plugins) 仓库单独下载、
   单独发版，面板里「＋」一键安装、2 秒内热重载。
-- **皮肤独立发版**（v2.18.0 起）：官方主题与制作模板在
-  [wbox-skins](https://github.com/qinchangsheng123/wbox-skins) 仓库；皮肤只改颜色与尺寸，
-  默认骨架是唯一骨架。
+- **默认面板 + 内置配色**（v2.23.0 起）：默认皮肤就是自带控制面板；面板内置
+  默认 / 暖灰 / 冷蓝三套配色，只换明暗 token，共用一套骨架与尺寸。换风格将来
+  靠整块换面板实现，`.wbskin` 换色协议与皮肤分仓已移除。
 
-## 功能（官方插件）
+## 功能（官方插件，均在 [wbox-plugins](https://github.com/qinchangsheng123/wbox-plugins) 单独发版）
 
-| 插件 | 版本 | 干什么 | 下载 |
-|---|---|---|---|
-| `afterburner` 小飞机联动 | 2.2.0 | 开游戏自动拉起 MSI Afterburner / RTSS，退出后只关本局新起的；可设关闭倒计时 | [zip][r-ab] |
-| `gamepp` 游戏加加联动 | 1.2.0 | 开游戏拉起游戏加加，退出后只关本局新起的；路径自动探测；可设关闭倒计时 | [zip][r-gp] |
-| `ace` ACE 防护 | 2.2.0 | 游戏期间压低反作弊进程 CPU / 磁盘占用，退出后按四道闸门清残留；判定留决策记录 | [zip][r-ace] |
-| `popup` 弹窗关闭 | 2.1.0 | 会话中提前关 ClientBrowser 直播 / 广告弹窗，退出后清宿主进程树；观察模式只记录不动手 | [zip][r-pop] |
-| `desktop_hud` 桌面监控 | 1.6.1 | 桌面半透明悬浮窗：CPU / GPU / 显存 / 内存占用与频率，游戏中自动隐藏 | [zip][r-hud] |
+| 插件 | 版本 | 干什么 | 需管理员 | 下载 |
+|---|---|---|---|---|
+| `afterburner` 小飞机联动 | 2.2.2 | 开游戏自动拉起 MSI Afterburner / RTSS，退出后只关本局新起的；可设关闭倒计时 | 否 | [zip][r-ab] |
+| `ace` ACE 防护 | 2.2.0 | 游戏期间压低反作弊进程 CPU / 磁盘占用，退出后按四道闸门清残留；判定留决策记录 | 是 | [zip][r-ace] |
+| `popup` 弹窗关闭 | 2.1.0 | 会话中提前关 ClientBrowser 直播 / 广告弹窗，退出后清宿主进程树；观察模式只记录不动手 | 否 | [zip][r-pop] |
+| `desktop_hud` 桌面悬浮窗 | 1.7.0 | 桌面半透明悬浮窗：CPU / GPU / 显存 / 内存占用与频率；显示位置可四边居中 | 否 | [zip][r-hud] |
+| `shutdown_bin` 关机清回收站 | 1.1.2 | 关机 / 重启前自动清空回收站（两阶段，清不完才挂起等待），最长等待可调 | 否 | [zip][r-sbin] |
+| `idle_shutdown` 任务后自动关机 | 1.0.0 | 夜间任务静默后自动关机；会话 + CPU + 键鼠三重判据，可选先关 NAS | 是 | [zip][r-isd] |
+| `local_ai` 本地 AI 按需启停 | 1.0.4 | 有本地 AI 请求才拉起 llama.cpp 服务，空闲后自动关闭；只关自己拉起的进程 | 否 | [zip][r-lai] |
 
 每个插件的详细说明（工作原理、全部设置项、安全边界、排查方法）见
 [插件仓库 README](https://github.com/qinchangsheng123/wbox-plugins#插件详解)。
 
-[r-ab]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/afterburner-v2.2.0
-[r-gp]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/gamepp-v1.2.0
+[r-ab]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/afterburner-v2.2.2
 [r-ace]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/ace-v2.2.0
 [r-pop]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/popup-v2.1.0
-[r-hud]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/desktop_hud-v1.6.1
+[r-hud]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/desktop_hud-v1.7.0
+[r-sbin]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/shutdown_bin-v1.1.2
+[r-isd]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/idle_shutdown-v1.0.0
+[r-lai]: https://github.com/qinchangsheng123/wbox-plugins/releases/tag/local_ai-v1.0.4
 
 ## 可靠性设计（v2.13.0）
 
 - **进程身份校验**：关任何进程前用「pid + 创建时刻」双确认。Windows 会复用退出
   进程的 pid，只按 pid 关会误伤用户后来自己开的同名程序；拿不到创建时间的一律
-  不动（宁可不关，不能关错）。小飞机 / 游戏加加 / ACE / 弹窗四条链路同一口径。
+  不动（宁可不关，不能关错）。小飞机 / ACE / 弹窗三条链路同一口径。
 - **钩子耗时监控 + 卡死隔离**：每个插件钩子计时，超 5 秒记警告，连续 3 次慢钩子
   把该插件降级隔离（面板可见、可一键恢复）；插件可用 `ctx.spawn()` 把耗时操作
   丢到异步线程，不阻塞守护主循环。
@@ -92,10 +101,9 @@ Setup_WBOX.exe /S /DIR="D:\Tools\WBOX" /AUTO=1 /LAUNCH=1
 
 ## 使用
 
-面板内置「默认」皮肤（方角纯色、480 逻辑像素宽，也是**唯一的骨架**），明暗跟随系统，
-窗口大小三档；配色主题（如酷安绿）以 `.wbskin` / `.zip` 从文件安装，只换 26 个颜色
-token 与尺寸，骨架、交互一步不变，机制见 `docs/SKIN-SPEC.md`，
-成品到 [皮肤仓库下载页](https://github.com/qinchangsheng123/wbox-skins/releases)。
+面板就是默认皮肤（方角纯色、480 逻辑像素宽，也是**唯一的骨架**），内置三套配色
+（默认 / 暖灰 / 冷蓝），只换明暗 token，骨架与尺寸共用；明暗两档、窗口大小三档。
+换风格将来靠整块换面板实现，没有皮肤安装入口。
 左上角字标 WBOX 可拖动窗口；右上角「设置」进设置页（同窗换页，不弹浮层）。
 开启「启动后收进托盘」后关窗收进托盘（图标自愈：explorer 重启 / 首挂失败都会自动补挂），
 托盘左键叫回窗口、右键「打开设置 / 退出」。
@@ -108,7 +116,7 @@ token 与尺寸，骨架、交互一步不变，机制见 `docs/SKIN-SPEC.md`，
   「停止守护」（带二次确认）。
 - 设置页分「启动与守护 / 外观 / 内核 / 关于」四组：开机自启、收进托盘、
   游戏结束提示、重扫游戏库、查看日志、**导出诊断**、编辑配置文件、
-  外观与皮肤、插件开发指南都在这一页；
+  外观与配色、插件开发指南都在这一页；
 - 插件能不能用看行尾那枚状态点：绿点正常、灰点已关、红点运行异常或加载失败
   （钩子卡顿降级也计入「运行异常」，自检里能列出具体 id）。
 
@@ -125,14 +133,15 @@ token 与尺寸，骨架、交互一步不变，机制见 `docs/SKIN-SPEC.md`，
 装到 `Program Files` 时普通权限写不了配置，程序会自动提权重开一次；
 拒绝 UAC 时界面整体置灰并说明原因，不会崩。
 
-## 皮肤
+## 配色与面板
 
-> **皮肤仓库：<https://github.com/qinchangsheng123/wbox-skins>**
-> **下载页：<https://github.com/qinchangsheng123/wbox-skins/releases>**（每个皮肤一个 Release，带 `.sha256`）
+默认皮肤就是 WBOX 自带的那块控制面板，设置页外观组直接选三套内置配色
+（默认 / 暖灰 / 冷蓝）与明暗两档，共用同一骨架与尺寸。老配置里的 `.wbskin`
+皮肤 id 会自动回落到默认配色。
 
-官方皮肤是以内置「默认」为底改出来的纯数据主题：酷安绿换了一档绿，尺寸与骨架
-与默认完全一致。做新皮肤从仓库里的 `templates/plain-base/` 复制，
-`python tools/pack.py` 打包；包内不许有代码或位图。
+换风格的做法是**整块换面板**（布局、控件、交互都可以不同），不是给同一块面板
+换颜色。第三方面板包的接口尚未定——等第一套实际面板做出来时，按它的需求定契约，
+不预先造一套没人用的换色协议。
 
 ## 插件
 
@@ -142,7 +151,7 @@ token 与尺寸，骨架、交互一步不变，机制见 `docs/SKIN-SPEC.md`，
 - **加插件**：下载 `<id>-v<版本>.zip`（不用解压），点标题栏「＋」选中它。
   安装前弹来源确认：发布者、声明权限翻成人话、文件数、整包 SHA-256；
   校验通过后自动生效（游戏会话中会等本局结束，不打断限速 / 弹窗监视）。
-- **删插件**：设置浮层底部「卸载此插件」，目录移进备份区，面板那一行随之消失。
+- **删插件**：点插件整行展开，展开块底部「卸载此插件」，目录移进备份区，面板那一行随之消失。
 - 升级安装原样保留已装插件；覆盖安装旧版插件先备份到
   `%LOCALAPPDATA%\WBOX\replaced-plugins-<时间戳>\`。
 
@@ -197,7 +206,7 @@ python installer\build_setup.py                 # 安装包 -> installer\dist\Se
 ## 测试
 
 ```
-python test\run_all_inproc.py        # 全套 49 个测试，单进程顺序跑（查跨模块污染）
+python test\run_all_inproc.py        # 全套 65 个测试，单进程顺序跑（查跨模块污染）
 for %f in (test\test_*.py) do @python %f    # 逐个独立进程（最严格，CI 口径）
 ```
 
@@ -207,7 +216,7 @@ for %f in (test\test_*.py) do @python %f    # 逐个独立进程（最严格，C
 - `test\test_qa_build_setup_guard.py`：出包守卫 43 项（payload 边界 / 出厂模板 /
   docs 随包 / 两份 spec 裁剪规则一致…）；
 - 冻结 exe 三项自检：`--self-check`（插件真加载 + 页面结构）、`--self-test`、
-  `--layout-check`（三档大小 × 两档皮肤 × 六档 DPI，overflow=0）。
+  `--layout-check`（三档大小 × 三套内置配色 × 六档 DPI，overflow=0）。
 
 ## 边界与说明
 
@@ -215,10 +224,218 @@ for %f in (test\test_*.py) do @python %f    # 逐个独立进程（最严格，C
   清理只针对没退干净的残留进程，四道闸门 + 身份校验，取不到创建时间一律不动。
 - 弹窗拦截只针对 `ClientBrowser.exe`（游戏内嵌浏览器宿主），进程名与路径双命中；
   QQ / 微信 / TIM / WeGame 主干等常驻进程在保护名单，绝不误伤。
+- 卸载停止守护只 taskkill **映像路径与本安装完全相等**（命令行可读时
+  argv[0] 也一致）的进程；映像路径读不出来的同名进程既不杀也不当作本安装
+  守护，只在诊断输出里点名 PID。CIM 空枚举（`[]`）不能单独证明枚举完成：
+  CIM 与 Get-Process 兜底都必须输出 `done` 完成标记（`rows` 为空才算真的零
+  匹配），空输出或无标记一律按“未能确认已停止”处理，不谎报已停止，也不在
+  这时继续删任务/注册表。
+- 删除安装目录前，若卸载进程（含提权副本）的**工作目录**在安装目录内，会先
+  切到 `%SystemRoot%`：Windows 不允许删除任何进程的当前目录，否则 exe 已在
+  `%TEMP%` 也会报“被占用”。退出后清理脚本同样先 `cd /d "%SystemRoot%"`。
 - 本项目只在一台 Windows 10 19045 和一台 Windows 11 虚拟机上验证过，其他环境未测。
 - 离线产品：不联网、不上报、无遥测；「浏览插件库」只是打开浏览器访问 GitHub。
 
 ## 版本
+**v2.24.0**（2026-12-03）
+
+减法第三轮：本体与插件一起清死代码，全部经 AST 全库扫描 + 调用方逐个核对后删除。
+
+- 本体（src/）：删 `guard_core.run_capture`（无调用方，PLUGIN-SPEC 表同步收窄）、
+  设置页 `_pop_in` / `_focus_brand` / `radio_line`（v2.23.0 删皮肤清单后孤儿）/
+  `popup_colors`（浮层浮层已退役） / `on_plugin_dir`（无入口引用）；
+  `skins.py` 删 `Skin.metric` 与 `menu_base` / `pop_base` 两个失效 token（24 token）；
+  `ui_gfx.py` 删 `LEGACY_KEYS`、ctypes 与 sprite 死导入；`tray_icon` / `panel_state` /
+  `ui_widgets` / `settings_gui` 清理 19 处死导入（math / shutil / subprocess /
+  plugin_api / wintypes / POINT / RECT / ps_run / file_writable / DEFAULT_UI_SIZE /
+  SYS32 / TASK / TASKLIST / _cb / _compat_themes / guard_running / load_config_raw /
+  SESSION_TEXT 等，测试打桩与 re-export 口径全部保留）。
+- 插件：afterburner 删 `close_pid` 与 `proc_util.close_one`（v2.0.0 批量入口
+  `close_processes` 接管后孤儿，测试桩同步收窄）；desktop_hud 删 `_rgb`；
+  idle_shutdown 删死导入 json。
+- 安装器：删 `build_setup.plugin_manifests`；清理陈旧的 `installer/_build/`
+  PyInstaller 工作目录（7.8 MB，含一次性迁移工具 split_gui.py）。
+
+**v2.23.0**（2026-12-03）
+
+减法版第三步：皮肤重新定义为「整块面板」。默认皮肤就是 WBOX 自带控制面板本身，
+换风格将来靠整块换面板实现，可玩性不再被「一套骨架换 26 个 token」的协议锁死。
+
+- 删 `.wbskin` 生态：`src/skin_package.py`（包校验/安装/卸载/打包）、设置页皮肤
+  清单与「从文件安装皮肤」入口、`runtime_mode.skin_manage` 能力、`docs/SKIN-SPEC.md`
+  契约、`app/skins/`、发布包 `release/kuan-green.wbskin`。`test/skinfix.py` fixture 同步删除。
+- `src/skins.py` 降级为默认面板的**配色表**：三套内置配色（默认 / 暖灰 / 冷蓝），
+  共用同一套 metrics/radius，只换明暗 token；删掉外部 `skin.json` 加载与校验链路。
+  `ui_skin` 存配色 id，老配置里的皮肤 id（liquid-glass / kuan-green 等）回落默认并写回一次。
+- 设置页外观组：配色三选 + 明暗两档 + 窗口大小 + 插件状态点；`--layout-check` 逐套扫三配色。
+- 第三方面板包接口不预先设计：等真要做第一套时按那套面板的实际需求再定契约。
+
+**v2.22.0**（2026-12-03）
+
+减法版第二步：从正式版移除「游戏加加联动」（gamepp）插件，用的少，不再随本体分发。
+
+- 删 `app/plugins/gamepp/`（plugin.py + proc_util.py + plugin.json）、专属测试
+  `test/test_gamepp_plugin.py`，以及 `test_close_delay.py` 里对应的驱动分支。
+- 配置层删 `config_schema.PLUGIN_SPEC` 的 5 个 `gamepp.*` 键、`runtime_mode`
+  的 `gamepp_control` / `gamepp_force_close` 能力与 overlay 强制项、
+  `plugin_package.OFFICIAL_IDS` 与 `skins.PLUGIN_IDS` 中的 `gamepp`。
+- `plugins_state.json` 清掉 gamepp 条目；老配置里残留的 `gamepp` 段不再被读取，
+  原样保留不报错（配置兼容策略不变）。
+- afterburner 与弹窗链路不受影响；进程所有权 / 四道闸门 / 托盘清理照旧。
+
+**v2.21.0**（2026-12-02）
+
+恢复 v2.20.0 减法版删掉的「插件状态点」三档设置。
+
+- 设置页 → 外观组重新出现「插件状态点」一行三格：行内 / 角标 / 不显示（`ui_plugin_dot`）。
+- `panel_state.plugin_dot_from_cfg()` / `PLUGIN_DOT_MODES` 恢复，坏值或缺键回落「行内」；
+  老配置里残留的 `ui_plugin_dot` 直接生效，不用手改配置。
+- `App.set_plugin_dot()` 恢复，选完落盘并重建当前页；角标档挂在图标右上角且不占行尾宽度，
+  关闭态不挂（灰点贴灰图标分不开）；不显示档只停绘制，ok / off / bad 判定照旧。
+- needs_admin 与开关被管理员锁住的行仍不画点，状态由行尾文案说明（v2.19.0 行为保留）。
+
+**v2.20.0**（2026-12-02）
+
+减法版：删掉面板里已经不在用户路径上的整块代码与冗余设置项，行为只有三处可见变化（明暗两档、状态点只画行内、插件设置只走行内展开）。
+
+- **删除生产死代码约 330 行**（AST 扫描 + 安装器/插件仓逐个核对调用方）：
+  皮肤设置浮层（v2.17 起外观已并入设置页，浮层入口不存在）、插件设置浮层
+  （`on_plugin_settings`/`open_plugin_settings`/`_fill_plugin_body`/
+  `place_plugin_settings`/`_plugin_watch`/`close_plugin_settings`/
+  `build_setting_row`/`build_setting_int`/`build_setting_choice`/
+  `build_setting_path`/`_pick_path`——行内展开自 v2.17 就是唯一入口）、
+  旧界面回调（`on_save`/`on_guide`/`on_rescan`/`on_plugins_dir`/
+  `bind_hover`）、`client_area_animation`（v2.17 宣布零动画后遗留）、
+  `pack_plugin`（打包职责在 wbox-plugins\tools\pack.py 与
+  installer\pack_plugin.py）等。`watch_early`/`platform_roots`/
+  `write_uninstall_key`/`_spawn`/`backup_file`/`remember_backup`/
+  `priority_class`/`shell_execute_runas` 核实为安装器或已部署插件的真实
+  依赖，**保留**。
+- **插件设置双轨收敛**：只留列表页行内展开（浮层组的字段、Escape/重建
+  钩子、--layout-check 的浮层扫描全部随行）。「卸载此插件」与版本来源行
+  本来就在行内展开里，功能无缺口。
+- **设置项收敛**：「插件状态点」三选行删除，只画行内档（点判定逻辑不动）；
+  明暗砍掉「跟随系统」只留浅/深（老配置 system 值自动回落解析结果）；
+  `ui_theme` 停止双写（读侧老配置迁移保留）。
+- **测试侧减法**：删旧轨浮层用例、test_skin_panel 重写为设置页路径，
+  改动 9 个测试文件；回归总数不变全部通过。
+- `settings_gui.py` 4,134 → 3,178 行（−956）；全 src 17,304 → 16,259 行，
+  测试 17,677 → 17,582 行（文件数不变，删的是旧轨用例段）。
+
+**v2.19.4**（2026-12-02）
+
+修「打开设置顿一下、开着设置页还隔两秒卡一下」：面板 UI 线程不再读心跳管道。
+
+- **另一模式探测不再空转**：`guard_beat.read_status_detail()` 新增
+  `retry_missing=False`。旧实现在管道不存在时会把整个 deadline 睡满才返回
+  `not_running`，`other_mode_guard()` 用 120 ms 预算调它，实测每次 128 ms。
+- **快照改后台采样**：新增 `wbox-snap` 线程每 2 s 采一次，UI 只读缓存并每 500 ms
+  比对一次序号（托盘气泡仍按 2 s 节奏）。管道读在守护忙时最长 400 ms（开机首启、
+  刚点启停），以前这段等待直接压在点击与每个刷新周期上。
+- 首帧快照未到时设置页显示「读取中…」，启停按钮画成不可点的「…」，不猜状态。
+
+实测（同机）：`guard_snapshot()` 128 ms → 0.3 ms；打开设置 258 ms → 122 ms；
+设置页开着时不再有每 2 s 一次的 128 ms 冻结。新增
+`test/test_panel_async_snapshot.py` 守卫（含 250 ms 慢快照桩）。
+
+**v2.19.3**（2026-11-29）
+
+按架构审查结论补足三处性能与可观测性短板：
+
+- **CPU 热点定位**：新增 `design/profile-cpu.py`（py-spy 0.4.4 封装，`tools/py-spy.exe`
+  随仓库提供、不进打包产物）与 `docs/PERF-TOOLING.md`，补上「先测量再优化」链条里
+  唯一缺的一环；`python38.dll` 不再 UPX 压缩，否则 py-spy 无法解析其 `.data` 段。
+- **覆盖率缓存有界**：`sprite.COV_CACHE` 从裸 dict 换成 256 键 LRU，多 DPI / 自定义
+  尺寸不再让长会话无限增长，调用方无需改动。
+- **插件按需分发**：宿主在 `on_config` 时按 `manifest.toggle` 记生效开关，已关闭插件
+  不再进入每轮 `on_tick`；会话 / 清理 / 自检钩子照常全发，避免破坏内核状态。插件实例
+  仍全量加载——`DEFAULT_CONFIG` 与 GUI 元数据都在类里，跳过 import 会造成配置分裂。
+
+**v2.19.2**（2026-11-26）
+
+标题栏的权限文字徽章换成锁形状态图标（管理员吃强调色、非管理员吃 t3，
+人话说明进悬停提示）；标题栏开始真正消费 `glass_hi` 高光面——内置默认皮肤
+两值相同故零视觉回归，酷安绿 / 液态玻璃等第三方皮肤由此获得比窗底亮一档的
+标题栏纯色。酷安绿 `glass_hi` 同步独立成档（浅 `#FFFFFF` / 深 `#121A15`）。
+
+**v2.19.1**（2026-11-26）
+
+插件展开页与插件设置页的来源行现在直接标注 `需要管理员权限` / `不需要管理员权限`，
+取自清单 `requires_admin`，与当前令牌状态无关；普通用户模式下被跳过的插件仍显示
+「需管理员，已跳过」。
+
+**v2.19.0**（2026-11-24）
+
+**管理员 / 普通用户双运行模式**。默认行为与旧版完全一致，新增的普通用户模式
+不需要管理员权限即可查看设置和运行守护。
+
+- **模式入口**：`--mode=admin|user`（缺省 admin）。非法值直接报错退出，不静默
+  回退；普通用户模式**绝不自动提权**。面板常驻显示的是**真实令牌权限**
+  （管理员模式 / 非管理员模式），与启动参数不一致时给出人话说明。
+- **用户数据目录**：普通模式配置、日志、事件流、心跳与插件运行期状态写入
+  `%LOCALAPPDATA%\WBOX`（测试可用 `WBOX_USER_DIR` 覆盖）；安装目录里的插件
+  代码与皮肤始终是只读资源，可写状态在 `DATA_DIR\plugin_data\<id>`。
+- **对象隔离**：管理员模式的 mutex / 管道 / 托盘窗口名保持原样（兼容旧行为）；
+  普通用户模式使用 `_u_<SID>` 后缀，同一台机器上两种模式可并行且互不唤醒、
+  互不串数据。
+- **用户级守护与自启**：普通模式守护以当前用户直接启动（不写计划任务），
+  自启写 `HKCU\...\Run` 并校验命令确实指向当前 exe 且含 `--mode=user`；
+  陈旧值在设置页显示为「已失效」并说明原因，重新开关后立即刷新。
+- **需管理员插件**：清单标记 `requires_admin` 的插件在普通模式下**在 import
+  前跳过**，设置页显示「需管理员，已跳过」，不伪装成加载失败；ACE 清理、
+  接管 RTSS、强制结束进程等能力随之禁用，**保护名单不因普通模式放宽**。
+- **安装 / 卸载**：安装器为普通模式创建开始菜单快捷方式；以
+  `WBOX.exe --mode=user /uninstall` 调用会被拒绝（退出码 1）并引导走
+  「设置 → 应用」或以管理员身份运行。不带 `--mode=user` 的 `/uninstall`
+  需要管理员令牌：非提权启动会弹 UAC 自我提权重开，拒绝 UAC 则按失败退出。
+  卸载在 HKU 下按 SID 精确清理**已加载配置单元**中指向本安装、含
+  `--mode=user` 的 `Run\WBOX` 值，其他安装路径 / 管理员模式 / 无法确认
+  归属的项一律保留；未加载的用户配置单元不会被扫描，无权限检查的配置
+  单元会记录原因，不误报已清理。
+- **卸载退出码**（`/S` 无人值守也用同一套）：`0` = 完成；`2` = 文件正被
+  卸载进程占用，已安排退出后删除（**结果框不再说「卸载完成」**）；`1` =
+  失败或未完全完成（计划任务 / 卸载注册表项 / 用户自启清理失败同样算 1，
+  文件待删同时又有系统项残留也升级为 1，结果框与日志列出具体项）；`3` =
+  卸载已交棒、但结果无法回传，**不代表卸载完成**：非提权调用只是成功发起
+  了提权（`ShellExecuteW` 不返回子进程句柄与退出码）；Setup 从安装目录内
+  运行时会把自身复制到临时目录再执行，父进程必须先退出解锁，同样拿不到
+  副本的 0/2/1。**交互式 Setup 自我搬迁交棒：父进程返回 `0`，结果由副本
+  的结果框展示；`/S` 静默交棒：返回 `3`，只表示已发起**。从安装目录**外**
+  （ISO、临时目录等）运行 `Setup /uninstall /S` 不会交棒，会直接执行卸载
+  并返回真实 `0/2/1`；此时 `0` 是卸载真的完成，不能拿去证明“交棒成功”。
+  自动化遇到 3
+  请轮询安装目录 / 卸载注册表项，或以管理员身份直接运行主程序
+  `/uninstall /S` 取得真实结果。清理脚本会先写入实测
+  可写的临时目录再启动，落盘/启动失败一律按失败处理，不会承诺「关闭后
+  自动删除」；脚本里所有目标路径都放在双引号内，并拒绝 `"`、CR/LF、NUL
+  等无法安全写入批处理的字符，避免 `/DIR` 里的 `& | > < ^` 在提权 cmd
+  中变成命令。写盘前还会对整份脚本做当前 ANSI 代码页的**无损 round-trip
+  校验**：安装路径含该代码页表示不了的字符（如 emoji）时不创建脚本、
+  按 `1`/FAILED 返回，结果框说明「当前系统代码页不支持该安装路径，关闭
+  本程序后需手动删除」并给出实际目录与日志路径，绝不静默替换成 `?`。
+- **兼容性**：无参数、`--guard`、计划任务 `WBOX`、安装目录与旧注册表键均
+  保持 v2.18 语义；管理员模式可继续直接升级覆盖，已有插件与皮肤不受影响。
+
+**v2.18.1**（2026-11-22）
+
+**稳定性专项：守护原生崩溃链 + 6 插件逻辑 bug 修复**。全套 58 个测试单进程通过。
+
+- **守护 P0**：`proc_events` 的 COM 调用失败码不再被误抛成异常；修正断连判定顺序
+  （RPC 断连原被当"正常超时"吞掉，导致 WMI 事件通道失效后再无重连）；失效代理
+  跳过 Release，消除 `0x800706ba` 反复原生崩溃；重订阅加退避。
+- **倒计时自续约**：afterburner / gamepp 设了 `close_delay_sec` 后小飞机 / 游戏加加
+  永远不关，改三态"未申请 / 未到点 / 到点"；强杀句柄补 `PROCESS_TERMINATE` 权限。
+- **desktop_hud**：窗口类名改单调序号（原 `id(self)` 地址复用导致注册永久失败），
+  超时路径先销毁窗口堵住窗口类泄漏；建窗失败改 30s/2min/10min 退避；诊断字段
+  读写锁统一（gen/state 归 `_lock`、slow 组归 `_sample_lock`）。
+- **ACE**：限速状态落盘 + 崩溃恢复（校验进程身份防 PID 复用误还原）；提权失败每局自愈。
+- **插件宿主**：慢钩子降级改按钩子独立统计（原被每轮 `on_tick` 清零，低频钩子永不
+  降级）；状态变更立即落盘；异常路径记耗时。
+- **popup**：闪断恢复撤销 grace 登记的快节拍（原空转最长 300s）；结束失败日志 60s 节流。
+- **shutdown_bin**：取消关机时递增代次，在飞的清理线程停手——不清回收站、不落盘、
+  不发事件（原注释声称"记录作废"但未实现）。
+- 新增 8 个回归测试锁定上述修复。插件两仓同步（wbox-plugins 为权威源）。
+
 **v2.18.0**（2026-11-22）
 
 **齿轮浮层菜单整块退役**。全套 49 个测试单进程通过。

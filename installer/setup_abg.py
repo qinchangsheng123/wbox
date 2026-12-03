@@ -685,6 +685,11 @@ def install(target, task, auto_start, launch, log, no_task=False, progress=None)
     exe = os.path.join(target, APP_EXE)
     sm = start_menu_dir()
     make_shortcut(os.path.join(sm, 'WBOX 设置.lnk'), exe, '', '小飞机关联启动 / ACE 防护 / 弹窗关闭')
+    # v2.19.0：普通用户模式入口。不带 UAC、数据写 %LOCALAPPDATA%\WBOX，
+    # 与上面的管理员入口并存；卸载时随整个开始菜单目录一起清理。
+    make_shortcut(os.path.join(sm, 'WBOX 设置（普通用户）.lnk'), exe,
+                  '--settings --mode=user',
+                  'WBOX 普通用户模式（无需管理员权限）')
     make_shortcut(os.path.join(sm, '查看运行日志.lnk'),
                   os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'notepad.exe'),
                   '"%s"' % os.path.join(target, 'guard.log'), '查看守护日志')
@@ -751,35 +756,52 @@ def install(target, task, auto_start, launch, log, no_task=False, progress=None)
     return True
 
 
-def _relaunch_from_temp(target, task):
+def _relaunch_from_temp(target, task, silent=False):
     """卸载程序的自我搬迁：从安装目录里运行时先复制到 %TEMP% 再执行。
 
     目标目录里的 exe 正被自己占用，Windows 删不掉，只能靠"延时 rmdir"，
     这一步很容易被安全软件拦掉，结果留下一整套文件。搬到 %TEMP% 后目标目录
     就没人占用了，可以同步 shutil.rmtree 干净删除。
+
+    silent 必须原样传给副本：以前固定追加 `/S`，交互式 Setup 卸载会在
+    父进程退出后由副本静默执行，FAILED/INCOMPLETE 只落日志、用户看不到。
+
+    返回值：`None` = 没搬迁/副本没起来，调用方就地继续；`0` = 交互式副本
+    已接管（结果框由副本负责）；静默模式返回 `RC_ELEVATION_REQUESTED`，
+    因为父进程必须立刻退出才能解锁安装目录，副本的 0/2/1 无法回传——
+    `/S` 调用方不能把“已交棒”当成“卸载成功”。
     """
     if not getattr(sys, 'frozen', False):
-        return False
+        return None
     me = os.path.abspath(sys.executable)
     if not os.path.normcase(me).startswith(os.path.normcase(target) + os.sep):
-        return False
-    tmp = os.path.join(tempfile.gettempdir(), 'abg_uninstall.exe')
+        return None
     try:
+        tmp = os.path.join(tempfile.gettempdir(), 'abg_uninstall.exe')
         if os.path.isfile(tmp):
             os.remove(tmp)
         shutil.copy2(me, tmp)
     except Exception:
-        return False
-    ok = _spawn([tmp, '/uninstall', '/S', '/DIR=%s' % target,
-                 '/TASK=%s' % task, '/FROMTEMP=1'])
+        return None
+    argv = [tmp, '/uninstall']
+    if silent:
+        argv.append('/S')
+    argv += ['/DIR=%s' % target, '/TASK=%s' % task, '/FROMTEMP=1']
+    ok = _spawn(argv)
     # 父进程交棒后立刻退出，副本若没能起来（受限会话会清理分离出去的子进程），
     # 现象是"点了卸载什么都没发生且日志无卸载记录"。留一行交棒记录便于定位。
     try:
-        log_line('卸载副本 %s：%s' % (tmp, '已启动' if ok else '启动失败'),
-                 os.path.join(tempfile.gettempdir(), 'wbox_setup.log'))
+        log_line('卸载副本 %s：%s（%s）'
+                 % (tmp, '已启动' if ok else '启动失败',
+                    '静默' if silent else '交互'),
+                 uninstall_core.safe_log_path())
     except Exception:
         pass
-    return ok
+    if not ok:
+        return None          # 副本没起来：就地继续，别假装交棒成功
+    if not silent:
+        return 0             # 交互式：结果框由副本负责，父进程退出即可
+    return uninstall_core.RC_ELEVATION_REQUESTED
 
 
 # ---------------- 图形界面 ----------------
@@ -1422,6 +1444,11 @@ class _GuiLog(object):
             except OSError:
                 pass
 
+    def __call__(self, msg):
+        # install_txn.recover() 等旧调用点只认 callable；让同一份 sink
+        # 既能被 log_line（write）也能被这些调用点使用。
+        self.write(msg)
+
 
 # ---------------- 入口 ----------------
 def main():
@@ -1430,27 +1457,52 @@ def main():
     target = resolve_target(args)
     task = resolve_task(args)
 
-    log_path = os.path.join(tempfile.gettempdir(), 'wbox_setup.log')
+    # 提权进程的 TEMP 可能不可用；拿不到日志路径时宁可少写日志，也不能
+    # 在拼路径阶段抛异常让卸载/安装流程起不来。
+    log_path = uninstall_core.safe_log_path()
     if not is_admin():
         # 非管理员：拉起提权副本，自己立即退出（否则会以无权限身份继续跑）
         if ensure_admin():
+            # 安装的提权副本会自己重新进入；卸载则拿不到子进程结果，
+            # 不能返回 0 让 /S 调用方误读成「卸载完成」。
+            if flag(args, 'UNINSTALL'):
+                log_line('=== 未提权：已发起提权重开，卸载结果由子进程负责 '
+                         '===', log_path)
+                return uninstall_core.RC_ELEVATION_REQUESTED
             return 0
         print('需要管理员权限，请右键“以管理员身份运行”')
         return 1
 
     if flag(args, 'UNINSTALL'):
         # 控制面板卸载时，卸载程序本身就在安装目录里，先搬到 %TEMP% 再干活
-        if not flag(args, 'FROMTEMP') and _relaunch_from_temp(target, task):
-            return 0
+        if not flag(args, 'FROMTEMP'):
+            rc = _relaunch_from_temp(target, task, silent)
+            if rc is not None:
+                return rc
         log_line('=== 卸载 %s ===' % target, log_path)
-        uninstall(target, task, log_path)
+        issues = []
+        info = {}
+        state = uninstall(target, task, log_path, issues, info)
+        if state in (uninstall_core.UNINSTALL_DONE,
+                     uninstall_core.UNINSTALL_DEFERRED,
+                     uninstall_core.UNINSTALL_INCOMPLETE):
+            # Setup 卸载以前只删文件、不碰 HKU 自启；用户级自启和主 exe
+            # 入口保持同一口径，失败也算未完成。
+            if not uninstall_core.remove_user_autostart(target, log_path):
+                issues.append('未能确认所有已加载用户的开机自启项已清理（详见日志）')
+        state = uninstall_core.finalize_state(state, issues, info)
         if not silent:
             try:
-                ctypes.windll.user32.MessageBoxW(None, '卸载完成：%s' % target,
-                                                 'WBOX', 0x40)
+                top = 0x40000 | 0x10000      # MB_TOPMOST | MB_SETFOREGROUND
+                text, icon = uninstall_core.uninstall_message(
+                    state, target, log_path, issues,
+                    files_deferred=bool(info.get('files_deferred')),
+                    files_unsupported=bool(info.get('files_unsupported')))
+                ctypes.windll.user32.MessageBoxW(None, text, 'WBOX 卸载',
+                                                 icon | top)
             except Exception:
                 pass
-        return 0
+        return uninstall_core.uninstall_rc(state)
 
     log_line('=== 安装 %s v%s ===' % (target, VERSION), log_path)
     log_line('安装目录：%s（来源：%s）' % (target, uninstall_core.TARGET_SOURCE), log_path)

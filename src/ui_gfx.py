@@ -4,24 +4,16 @@
 Tk 没有圆角矩形、没有颜色过渡、没有贝塞尔缓动，这三样都得自己实现。这里只放
 **不依赖任何窗口状态**的纯函数，因此面板、安装器界面、截图脚本可以共用。
 
-颜色来源仍是 src/skins.py 的 token；legacy_colors 只是把 26 个 token 映射回
+颜色来源仍是 src/skins.py 的 token；legacy_colors 只是把 24 个 token 映射回
 11 个历史键名（bg/fg/line/hover/inv…），新代码请直接用 app.tok['fill_2']。
 """
-import ctypes
 import math
 
 import skins
 
-# ---- LEGACY_KEYS ----
-# 颜色不再写死：全部来自 src/skins.py 的 token（见 docs/SKIN-SPEC.md）。
-# 旧代码里用的是 11 个历史键名（bg/fg/line/hover/inv…），这里只做一层映射，
-# 新代码请直接用 app.tok['fill_2'] 这类 token 名，别再往 _legacy 里加键。
-LEGACY_KEYS = ('bg', 'fg', 't2', 't3', 'line', 'border', 'hover', 'active',
-               'inv', 'invfg', 'tipbg', 'tipfg')
-
 # ---- legacy_colors / THEMES ----
 def legacy_colors(tok, appearance='light'):
-    """26 个 token -> 面板历史代码用的 11 个键（外加一个语义 danger）。"""
+    """24 个 token -> 面板历史代码用的 11 个键（外加一个语义 danger）。"""
     return {
         'bg': tok['glass'], 'fg': tok['fg'], 't2': tok['t2'], 't3': tok['t3'],
         'line': tok['hair'], 'border': tok['hair_strong'],
@@ -71,11 +63,8 @@ def round_rect(cv, x0, y0, x1, y1, r, **kw):
 
 
 # ---- 抗锯齿光栅 + mix_hex / ease / 动画开关 ----
-# ---------------- 程序化抗锯齿（极简档） ----------------
 # 光栅化单一来源在 src/sprite.py：安装器极简界面与面板共用同一套实现与缓存。
-from sprite import (SS as _SS, COV_CACHE as _COV_CACHE,
-                    coverage as _coverage, cov_cached as _cov_cached,
-                    sprite as _sprite, round_rect_pts as _rr_pts)
+# 面板侧经 ui_widgets 使用；本文件不再直接引用 sprite 的任何名字。
 
 
 def mix_hex(c1, c2, p):
@@ -114,16 +103,3 @@ def ease(x):
         t = min(1.0, max(0.0, t - fx / dx))
     return _cb(t, .61, 1.0)
 
-
-def client_area_animation():
-    """系统「在窗口中显示动画」开关（SPI_GETCLIENTAREAANIMATION=0x1042）。
-
-    关掉 = 设计稿的 prefers-reduced-motion：所有动效时长归 0。
-    极简档本来就零动画，这个开关只影响玻璃档。
-    """
-    try:
-        v = ctypes.c_int(1)
-        ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(v), 0)
-        return bool(v.value)
-    except Exception:
-        return True

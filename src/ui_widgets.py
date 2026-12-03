@@ -8,8 +8,7 @@ token，所以换皮肤只换 token，控件代码零改动。
 import math
 import tkinter as tk
 
-from sprite import (COV_CACHE as _COV_CACHE,
-                    cov_cached as _cov_cached, coverage as _coverage,
+from sprite import (COV_CACHE as _COV_CACHE, coverage as _coverage,
                     sprite as _sprite)
 from ui_gfx import mix_hex
 
@@ -29,10 +28,6 @@ class Dot(tk.Canvas):
         self.bg = app.colors['bg']
         tk.Canvas.__init__(self, master, width=self.d, height=self.d,
                            bg=self.bg, highlightthickness=0, bd=0)
-        self.draw()
-
-    def set_color(self, color):
-        self.color = color
         self.draw()
 
     def set_bg(self, color):

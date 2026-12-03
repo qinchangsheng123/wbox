@@ -12,9 +12,39 @@ v2.11.0 从 settings_gui 抽出：安装器极简界面与面板共用同一套�
 只依赖标准库；tkinter 仅在 sprite() 内惰性 import（卸载链不碰本模块）。
 """
 import math
+from collections import OrderedDict
 
 SS = 4
-COV_CACHE = {}
+COV_CACHE_MAX = 256
+
+
+class _BoundedCovCache(OrderedDict):
+    """覆盖率缓存：带显式 LRU 上限，避免不同 DPI / 尺寸下无限增长。
+
+    光栅化结果只依赖几何 key（kind, size, flip），正常一屏只有几十个键；
+    但多 DPI 切换、自定义皮肤尺寸会引入新 key。裸 dict 无上限，长会话
+    里每个新尺寸都永久留一张 w*h 浮点列表。这里保留 dict 的全部用法
+    （.get / [key] = value / len），超出上限自动淘汰最久未用的键。
+    """
+    def __init__(self, maxsize=COV_CACHE_MAX):
+        OrderedDict.__init__(self)
+        self.maxsize = maxsize
+
+    def get(self, key, default=None):
+        if key in self:
+            self.move_to_end(key)
+        return OrderedDict.get(self, key, default)
+
+    def __setitem__(self, key, value):
+        if key in self:
+            self.move_to_end(key)
+        else:
+            while len(self) >= self.maxsize:
+                OrderedDict.popitem(self, last=False)
+        OrderedDict.__setitem__(self, key, value)
+
+
+COV_CACHE = _BoundedCovCache()
 
 
 def coverage(w, h, prims):

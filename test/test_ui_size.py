@@ -5,8 +5,7 @@
 
   1. 「外观」里新增窗口大小 小/中/大，默认「小」，且小 = 升级前尺寸
      （ui_size 缺键 / 坏值都回落 small，不能因为读配置失败把面板画大）。
-  2. 每个插件的设置浮层能直接读到版本号（版本胶囊 + 接口 / 发布者），
-     不用去翻 plugin.json。
+  2. 每个插件的版本号在列表页就能看到（v2.19.5 起行内展开，无独立浮层）。
 
 用 probe=True + alpha 0 建面板：布局是真的，只是不显示。
 临时 ABG_BASE，不碰生产配置。
@@ -82,13 +81,11 @@ def new_app():
     root.attributes('-alpha', 0.0)
     app = sg.App(root, probe=True, dpi_override=96)
     root.update()
-    app.probe = False        # 让浮层真的建出来（alpha=0 仍然不显示）
+    app.probe = False        # 外观切换要真的落盘（alpha=0 仍然不显示）
     return root, app
 
 
 def drop(root, app):
-    app.close_plugin_settings()
-    app.close_skin_settings()
     root.destroy()
 
 
@@ -140,14 +137,14 @@ def main():
         app.toggle_pane()
         root.update()
 
-        print('[5] 插件设置浮层：版本 / 接口 / 发布者都能看到')
+        print('[5] 列表页行：版本号直接可见（v2.19.5 起无独立浮层）')
         entry = app.entries[0]
-        app.open_plugin_settings(entry)
+        app.toggle_inline(entry)
         root.update()
-        t = texts(app.plugin_body)
-        check('版本 v3.4.5' in t, '版本胶囊文案：%r' % t[:4])
-        check(any('插件接口 API 1' in x and '发布者 WBOX' in x for x in t),
-              '接口与发布者在副行：%r' % t[:6])
+        t = texts(app.main)
+        check('v3.4.5' in t, '行内展开可见版本号：%r' % [x for x in t if 'v3' in x][:3])
+        app.toggle_inline(entry)
+        root.update()
 
         print('[6] 坏 ui_size：回落小，不报错')
         drop(root, app)

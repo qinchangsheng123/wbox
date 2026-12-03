@@ -9,7 +9,7 @@
      展开后的来源行必须以「版本 v…」开头。
   3. 按钮和设计稿不一样 —— 开关是方角（36×18 / 行内 30×16 两块矩形），
      行内设置 30 高，卸载是带 1px 描边的方角按钮。
-  4. 黑白只剩白 —— 设置页「外观」组必须有明暗三档，选深色后留在本页。
+  4. 黑白只剩白 —— 设置页「外观」组必须有明暗两档（浅/深），选深色后留在本页。
 
 probe=True + alpha 0：布局是真的，窗口不显示。临时 ABG_BASE。
 """
@@ -134,6 +134,8 @@ def main():
         src = [t for t in texts(app.main) if t.startswith('版本 v')]
         check(bool(src) and src[0].startswith('版本 v1.2.3 · 发布者：WBOX'),
               '来源行以版本开头：%r' % (src[:1],))
+        check(bool(src) and '不需要管理员权限' in src[0],
+              '来源行注明管理员令牌要求：%r' % (src[:1],))
 
         print('[3] 按钮形状：方角开关 / 30 高行内项 / 描边卸载按钮')
         sw = app.switches['demo']
@@ -153,12 +155,13 @@ def main():
         check(int(box.cget('highlightthickness')) == 1,
               '卸载按钮有 1px 描边（设计稿 .p-del）')
 
-        print('[4] 设置页：明暗三档 + 深色留在本页')
+        print('[4] 设置页：明暗两档 + 深色留在本页')
         app.toggle_pane()
         root.update()
         t = texts(app.set_inner)
-        check('明暗' in t and '深色' in t and '跟随系统' in t,
-              '外观组有明暗三档')
+        check('明暗' in t and '深色' in t and '浅色' in t
+              and '跟随系统' not in t,
+              '外观组有明暗两档（v2.19.5 砍掉跟随系统）')
         check('窗口大小' in t, '窗口大小仍在')
         dark = labels(app.set_inner, '深色')[0]
         dark.event_generate('<ButtonRelease-1>', x=4, y=4)

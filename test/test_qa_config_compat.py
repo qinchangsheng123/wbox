@@ -32,7 +32,8 @@ import core_defaults  # noqa: E402
 import plugin_host  # noqa: E402
 
 REAL_CFG = os.path.join(ROOT, 'app', 'config.json')
-PLUGINS_DIR = _plugin_src.require('config_compat（真实插件默认值）')
+PLUGINS_DIR = _plugin_src.require('config_compat（真实插件默认值）',
+                                  exclude=('gamepp',))
 
 PASSED = []
 FAILED = []
@@ -80,7 +81,7 @@ def main():
         ids = [e.id for e in host.registry]
         # 前五个的顺序由 (order, id) 固定；shutdown_bin 是后加的内置插件，
         # 断言用「顺序前缀 + 包含」而不是全等，新增内置插件不该让这条挂掉。
-        step(ids[:5] == ['afterburner', 'gamepp', 'ace', 'popup',
+        step(ids[:4] == ['afterburner', 'ace', 'popup',
                          'desktop_hud'] and 'shutdown_bin' in ids,
              '注册表按 (order, id) 加载出内置插件：%r' % (ids,))
 

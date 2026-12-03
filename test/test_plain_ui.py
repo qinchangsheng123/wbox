@@ -200,8 +200,8 @@ def main():
         root.update()
         check(app.pane == 'set' and app.set_inner is not None, '换到设置页')
         t = texts(app.set_inner)
-        check('从文件安装皮肤…' in t and '外观' in t,
-              '设置页有装皮肤入口与外观分组')
+        check('配色' in t and '暖灰' in t and '外观' in t,
+              '设置页有配色分段与外观分组')
         check(not [x for x in root.winfo_children()
                    if isinstance(x, tk.Toplevel)], '设置页不建 Toplevel')
         app.toggle_pane()
@@ -231,7 +231,6 @@ def main():
         sg.messagebox.showinfo = orig_info
         sg.messagebox.askyesno = orig_ask
         sg.filedialog.askopenfilename = orig_fd
-        app.close_plugin_settings()
         for job in root.tk.call('after', 'info'):
             try:
                 root.after_cancel(str(job))

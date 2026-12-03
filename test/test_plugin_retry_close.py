@@ -66,10 +66,9 @@ class Harness(object):
         self.plugin = self.entry.plugin
         self.plugin.on_config(plugin_host.plugin_cfg(
             core_defaults.DEFAULTS, self.entry))
-        self.plugin.close_pid = lambda pid, name: self.closed.append((pid, name))
 
         def batch(targets):
-            # v2.0.0：close_owned 改走批量入口（与 gamepp 一致），测试桩随之上移，
+            # v2.0.0：close_owned 改走批量入口，测试桩随之上移，
             # 否则会真的调用 taskkill 去关假 pid。
             self.closed.extend(targets)
             return dict((pid, 'exited') for pid, _n in targets)

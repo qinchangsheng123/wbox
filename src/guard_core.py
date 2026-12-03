@@ -26,20 +26,18 @@ import config_schema
 import core_defaults
 import events
 import game_lib
+import panel_env
 import plugin_api
 import plugin_host
 import plugin_package
+import runtime_mode
 import tray_clean
 
-# 打包成 exe 后 __file__ 指向临时解压目录，配置/日志必须跟着 exe 本体走
-if getattr(sys, 'frozen', False):
-    BASE = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    BASE = os.path.dirname(os.path.abspath(__file__))
-    if not os.path.isfile(os.path.join(BASE, 'config.json')):
-        _up = os.path.dirname(BASE)
-        if os.path.isfile(os.path.join(_up, 'config.json')):
-            BASE = _up
+# v2.19.0：配置 / 日志 / pid / stop / 插件状态一律走「可写数据目录」。
+# 管理员模式 = 安装目录（与旧版逐字一致）；普通用户模式 = %LOCALAPPDATA%\WBOX。
+# 模块级常量保留，测试仍可 patch guard_core.CONFIG_PATH / BASE 指向临时目录。
+MODE = runtime_mode.get_mode()
+BASE = panel_env.DATA_DIR
 CONFIG_PATH = os.path.join(BASE, 'config.json')
 LOG_PATH = os.path.join(BASE, 'guard.log')
 PID_PATH = os.path.join(BASE, 'guard.pid')
@@ -48,10 +46,9 @@ STOP_PATH = os.path.join(BASE, 'stop.flag')
 # plugin_package 定义，两边共用一份常量，避免拼写分叉）。
 RELOAD_FLAG_PATH = os.path.join(BASE, plugin_package.RELOAD_FLAG)
 
-# 插件目录 = 安装根下的 plugins\；源码调试时回退到仓库根的 plugins\。
-# 解析规则与面板共用同一份实现（plugin_host.resolve_plugins_dir），绝不各写一遍：
+# 插件目录与面板共用同一份解析结果（panel_env.PLUGINS_DIR），绝不各写一遍：
 # 两处规则一旦分叉，症状就是"面板能看到插件、守护看不到"。
-PLUGINS_DIR = plugin_host.resolve_plugins_dir(BASE)
+PLUGINS_DIR = panel_env.PLUGINS_DIR
 
 CREATE_NO_WINDOW = 0x08000000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
@@ -352,17 +349,6 @@ def run_hidden(args):
         return -1
 
 
-def run_capture(args, timeout=20):
-    """跑命令并取回 stdout（PowerShell ACL 查询这类需要读结果的场景）。"""
-    try:
-        p = subprocess.run(args, creationflags=CREATE_NO_WINDOW,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           timeout=timeout)
-        return (p.stdout or b'').decode('mbcs', 'replace').strip()
-    except Exception:
-        return ''
-
-
 def shell_execute_runas(path):
     try:
         sh = ctypes.WinDLL('shell32')
@@ -401,7 +387,10 @@ def acquire_single_instance():
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.CreateMutexW.restype = wintypes.HANDLE
-    MUTEX_HANDLE = kernel.CreateMutexW(None, False, 'Local\\WBOXSingleton')
+    # 普通用户模式带用户 SID 后缀：管理员创建的高完整性 mutex 对标准用户
+    # 会 ERROR_ACCESS_DENIED，不能因此让两种模式互相当成"已有实例"。
+    MUTEX_HANDLE = kernel.CreateMutexW(
+        None, False, runtime_mode.guard_mutex_name())
     return ctypes.get_last_error() != 183
 
 
@@ -631,6 +620,16 @@ class Guard(object):
         base_defaults = plugin_host.merge_defaults(DEFAULTS, self.host.registry, {})
         cfg, self.cfg_issues = config_schema.validate(
             cfg, defaults=base_defaults, entries=self.host.registry)
+        # v2.19.0：普通用户模式的集中能力闸门。改的是合并后的运行期配置，
+        # 不回写用户文件：切回管理员模式后原设置照常生效。日志只记一次变化，
+        # 避免每轮热加载都刷屏。
+        cfg, overlay_notes = runtime_mode.apply_user_overlay(cfg)
+        sig = '|'.join(overlay_notes)
+        if sig != getattr(self, '_overlay_sig', None):
+            self._overlay_sig = sig
+            if runtime_mode.is_user():
+                log('普通用户模式：已关闭管理员专属动作%s'
+                    % ('（%s）' % '、'.join(overlay_notes) if overlay_notes else ''))
         self._note_config_issues(self.cfg_issues, write_state=True)
         self.cfg = cfg
         self.host.cfg = cfg
@@ -1154,17 +1153,25 @@ class Guard(object):
             log('写 pid 文件失败: %r' % (e,))
         atexit.register(self.cleanup)
         self.reload_config()
-        log('守护已启动 (pid %d)，轮询 空闲 %s 秒 / 游戏会话 %s 秒' %
-            (os.getpid(), self.cfg.get('poll_interval_sec', 2),
-             self.cfg.get('poll_fast_sec', 0.4)))
+        log('守护已启动 (pid %d)，模式=%s，权限=%s，轮询 空闲 %s 秒 / 游戏会话 %s 秒'
+            % (os.getpid(), runtime_mode.intent_text(),
+               runtime_mode.status_text(),
+               self.cfg.get('poll_interval_sec', 2),
+               self.cfg.get('poll_fast_sec', 0.4)))
         # 插件启动钩子。弹窗的"启动清理"原来就在这里（v1 1266-1272），
         # 现在由插件自己在 on_start 里决定做什么。
         try:
             self.host.dispatch('on_start')
         except BaseException as e:
             log('插件启动钩子异常: %r' % (e,))
-        log('SeDebugPrivilege: %s（ACE 限速需要它，否则改优先级会被拒）' %
-            ('已启用' if enable_debug_privilege() else '不可用'))
+        if runtime_mode.is_user():
+            # 普通用户模式：不申请 SeDebugPrivilege（提权调试权限本身就是
+            # 管理员能力）；ACE 清理/限速插件在加载阶段已被跳过。
+            log('SeDebugPrivilege: 普通用户模式不申请（ACE 清理/限速等管理员'
+                '功能已禁用）')
+        else:
+            log('SeDebugPrivilege: %s（ACE 限速需要它，否则改优先级会被拒）' %
+                ('已启用' if enable_debug_privilege() else '不可用'))
         # 上次没善终（崩溃 / 被强杀 / 装包时 taskkill）会在通知区留下死图标，
         # 只有鼠标扫过才消失。起来了就替用户扫一遍，把历史残留清掉。
         try:
@@ -1315,6 +1322,8 @@ def _beat_payload(g):
     if not events.get('ok'):
         reasons.append(events.get('hint') or '进程事件监听不可用，当前使用轮询')
     for item in plugins:
+        if item['status'] == plugin_host.STATUS_NEEDS_ADMIN:
+            continue          # 普通用户模式的主动跳过，不是降级
         if item['status'] not in (plugin_host.STATUS_OK,
                                   plugin_host.STATUS_DEGRADED):
             reasons.append('插件 %s 未加载（%s）'
@@ -1323,6 +1332,8 @@ def _beat_payload(g):
     return {
         'pid': os.getpid(),
         'version': core_defaults.VERSION,
+        'mode': runtime_mode.get_mode(),
+        'privileged': runtime_mode.privileged(),
         'session': g.session_state,
         'seq': g.tick_seq,
         'started_at': round(getattr(g, 'session_started_at', 0.0), 3),
@@ -1337,7 +1348,13 @@ def _recover_plugins():
 
     守护是开机后第一个起来的进程，也是"换入过程中断电"最可能的下一个执行者：
     这里把备份搬回 / 用暂存补完，幂等。失败只记一行，绝不拖住守护启动。
+
+    v2.19.0：普通用户模式下 plugins\\ 是安装目录的只读资源，连尝试都不做；
+    半成品留在那里由管理员模式下次启动收尾。
     """
+    if runtime_mode.is_user():
+        log('[plugin-package] 普通用户模式不写安装目录，跳过插件安装恢复')
+        return
     try:
         import plugin_package
         rec = plugin_package.recover(PLUGINS_DIR, base=BASE, log=log)
@@ -1390,20 +1407,17 @@ def _start_events(g):
         return None
 
 
-def main():
-    """统一入口调用。自检输出由 abg_main 重定向到 self_test.txt。"""
-    if '--self-test' in sys.argv:
-        self_test()
-        return 0
-    if not acquire_single_instance():
-        return 0
-    # 插件目录先收尾再建宿主：Guard() 构造时就会扫描 plugins\ ，
-    # 恢复晚一步就会出现"这轮看到空目录、下轮才看到插件"。
-    _recover_plugins()
-    events.configure(BASE)
-    events.emit('startup', code='GUARD_START', pid=os.getpid())
-    # v2.13.0：上次安装/卸载被打断时在这里收尾（恢复配置 / 报告不完整），
-    # 不阻断启动，只把结论写进日志与事件流。
+def _recover_install_txn():
+    """收尾上次被打断的安装事务（配置/插件换入）。
+
+    v2.19.0：普通用户模式的 BASE 是 %LOCALAPPDATA%\\WBOX，而安装事务记录
+    属于管理员安装目录。在这里调用 recover 既找不到记录，又有误消费管理员
+    现场的风险；用户模式明确跳过并留一行日志，由管理员模式下次启动收尾。
+    """
+    if runtime_mode.is_user():
+        log('[install-txn] 普通用户模式跳过安装事务恢复（事务记录属于管理员'
+            '安装目录）')
+        return None
     try:
         import install_txn
         _txn = install_txn.recover(BASE, log=log)
@@ -1412,8 +1426,42 @@ def main():
             events.emit('install', code='TXN_RECOVER',
                         action=_txn.get('action'),
                         msg=_txn.get('text') or '')
+        return _txn
     except Exception as _e:
         log('安装事务收尾失败（忽略）：%r' % (_e,))
+        return None
+
+
+def main(mode=None):
+    """统一入口调用。自检输出由 abg_main 重定向到 self_test.txt。
+
+    mode 由 abg_main 在 import 本模块之前设定（路径在 import 时固化）；
+    这里再设一次只影响命名对象，保证直接调用 main(mode='user') 也不串模式。
+    """
+    if mode:
+        try:
+            runtime_mode.set_mode(mode)
+        except runtime_mode.ModeError:
+            pass
+    if '--self-test' in sys.argv:
+        self_test()
+        return 0
+    err = panel_env.ensure_data_dir()
+    if err:
+        # noconsole 下没有控制台，但仍要把结论留给诊断（self_test.txt 之外）
+        print(err)
+        return 1
+    if not acquire_single_instance():
+        return 0
+    # 插件目录先收尾再建宿主：Guard() 构造时就会扫描 plugins\ ，
+    # 恢复晚一步就会出现"这轮看到空目录、下轮才看到插件"。
+    _recover_plugins()
+    events.configure(BASE)
+    events.emit('startup', code='GUARD_START', pid=os.getpid())
+    # v2.13.0：上次安装/卸载被打断时在这里收尾（恢复配置 / 报告不完整），
+    # 不阻断启动，只把结论写进日志与事件流。v2.19.0 由 _recover_install_txn
+    # 按模式分流：普通用户模式不碰管理员安装事务。
+    _recover_install_txn()
     g = Guard()
     # v2.5.0：面板状态行改读心跳管道（连上=活着）。服务挂在 main 而不是
     # Guard.run：离线测试直接调 run() 时不起管道，不抢全局管道名。

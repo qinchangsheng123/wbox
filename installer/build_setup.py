@@ -164,23 +164,6 @@ def missing_app_parts():
     return bad
 
 
-def plugin_manifests():
-    """`plugins\\<id>\\plugin.json` 的相对路径列表 —— 只用来证明 **0 个**。
-
-    payload 里出现任何一个都算失败：本体的边界就是"内核 + 面板 + 文档"。
-    """
-    root = os.path.join(APP, 'plugins')
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return []
-    out = []
-    for name in names:
-        if os.path.isfile(os.path.join(root, name, 'plugin.json')):
-            out.append('plugins/%s/plugin.json' % name)
-    return out
-
-
 def build_payload():
     """v2.1.1：payload 只带安装器自己没有的东西。
 

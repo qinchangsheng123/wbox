@@ -165,6 +165,8 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=True,
-    upx_exclude=['vcruntime140.dll'],
+    # python38.dll 不压缩：py-spy 靠解析它的 .data 段定位 CPython 解释器，
+    # UPX 压缩后段名被改写会导致 "Failed to find .data section"，无法采样。
+    upx_exclude=['vcruntime140.dll', 'python38.dll'],
     name='WBOX',
 )

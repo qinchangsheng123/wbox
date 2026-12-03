@@ -9,10 +9,13 @@
 
 2026-11 审查项 ⑨：从 settings_gui.py 拆出。App 只负责画，判断都在这里。
 """
+import csv
 import json
 import os
 import shutil
 import subprocess
+import sys
+import winreg
 
 from tkinter import font as tkfont
 
@@ -21,7 +24,8 @@ import guard_beat
 import panel_env
 import plugin_api
 import plugin_host
-from win_env import NOWIN, is_admin, ps_run
+import runtime_mode
+from win_env import NOWIN, ps_run
 
 BASE = panel_env.BASE
 CFG = panel_env.CFG
@@ -37,8 +41,17 @@ DEFAULT_UI_SIZE = panel_env.DEFAULT_UI_SIZE
 
 # ---- 配置读写 ----
 def load_cfg():
-    with open(CFG, 'r', encoding='utf-8-sig') as f:
-        return json.load(f)
+    """读配置；首次运行还没有 config.json 时返回空配置。
+
+    只吞 FileNotFoundError：这是普通用户模式空数据目录的**正常初始状态**，
+    保存流程会据此从 {} 起写第一份配置。权限/坏 JSON 必须继续抛给调用方，
+    否则会把「配置损坏」伪装成「配置为空」并在下次保存时覆盖掉用户设置。
+    """
+    try:
+        with open(CFG, 'r', encoding='utf-8-sig') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
 
 
 def save_cfg(cfg):
@@ -57,11 +70,49 @@ def save_cfg(cfg):
     os.replace(tmp, CFG)
 
 
+def ensure_cfg_file():
+    """确保 config.json 存在，供「编辑配置文件」首次运行使用。返回 (ok, 原因)。
+
+    只在**文件不存在**时原子创建仅含 `{}` 的初始配置：临时文件写好后用
+    os.rename（Windows 上目标已存在会失败）落位，既不留下半截文件，也绝不
+    覆盖已存在的配置——坏 JSON 也保持原样，交给用户/编辑器修，不能因为
+    想打开它就把内容冲成空对象。
+    """
+    try:
+        if os.path.exists(CFG):
+            return True, ''
+    except OSError as e:
+        return False, repr(e)
+    tmp = CFG + '.tmp'
+    try:
+        parent = os.path.dirname(CFG)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write('{}')
+        try:
+            os.rename(tmp, CFG)
+        except FileExistsError:
+            # 并发下另一个实例刚创建：保留它写的内容，丢弃本次临时文件。
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return True, ''
+    except OSError as e:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False, '%s' % (e,)
+
+
 def ui_size_from_cfg(cfg=None):
     """配置里的 ui_size -> 三档之一，坏值/缺键一律回落默认「小」。
 
     读配置失败不能拦住面板启动：外观是纯展示偏好，拿不到就当默认，
-    和 skins.resolve() 对坏皮肤的处理口径一致。
+    和 skins.resolve() 对坏配色的处理口径一致。
     """
     if not isinstance(cfg, dict):
         try:
@@ -72,7 +123,7 @@ def ui_size_from_cfg(cfg=None):
     return key if key in UI_SIZE_ZOOM else DEFAULT_UI_SIZE
 
 
-# 插件状态点的三种挂法（v2.15.0）：
+# 插件状态点的三种挂法（v2.15.0；v2.21.0 恢复）：
 #   row   行内——版本号左侧一枚点，六行排成一条竖线
 #   badge 角标——图标右上角，不占行尾宽度
 #   off   不显示——判定照旧跑，只是不画
@@ -84,7 +135,8 @@ def plugin_dot_from_cfg(cfg=None):
     """配置里的 ui_plugin_dot -> 三档之一，坏值/缺键回落默认「行内」。
 
     和 ui_size_from_cfg() 同一套口径：外观是纯展示偏好，读不到就当默认，
-    绝不因为一个坏键拦住面板启动。
+    绝不因为一个坏键拦住面板启动。v2.20.0 曾把三选行删掉、改为固定行内，
+    v2.21.0 按用户要求恢复；老配置里残留的 ui_plugin_dot 直接生效。
     """
     if not isinstance(cfg, dict):
         try:
@@ -93,7 +145,6 @@ def plugin_dot_from_cfg(cfg=None):
             cfg = {}
     key = str(cfg.get('ui_plugin_dot') or '').strip().lower()
     return key if key in PLUGIN_DOT_MODES else DEFAULT_PLUGIN_DOT
-
 
 
 # ---- 三段合并 / 点路径 / 开关读写 ----
@@ -257,7 +308,7 @@ def guard_running(st=None):
     return isinstance(st, dict) and bool(st.get('pid'))
 
 
-def short_guard_state(probe=False, st=None):
+def short_guard_state(probe=False, st=None, reason=None):
     """菜单右侧只放两三个字的状态提示，长 pid 不挤占名称列。
 
     v2.5.0 起状态来源是守护的心跳管道（连得上 = 真活着，比 guard.pid 文件
@@ -274,7 +325,7 @@ def short_guard_state(probe=False, st=None):
     if probe:
         return '（自检）'
     if st is None:
-        st = guard_beat.read_status()
+        st, reason = guard_beat.read_status_detail()
     if isinstance(st, dict) and st.get('pid'):
         parts = ['运行中']
         text = SESSION_TEXT.get(str(st.get('session') or ''), '')
@@ -284,18 +335,22 @@ def short_guard_state(probe=False, st=None):
         if isinstance(ev, dict) and ev.get('mode') == 'poll':
             parts.append('轮询兜底')
         return ' · '.join(parts)
-    return '守护没在运行'
+    # v2.19.0：跨模式/权限不足不能伪装成「没运行」——原因代码直接翻成人话。
+    return guard_beat.reason_text(reason)
 
 
-def guard_diagnostics(st=None):
+def guard_diagnostics(st=None, reason=None):
     """设置页用：(进程事件, 插件健康, 补充说明)。
 
     值只放短词（等宽小字列不能撑开），需要解释的整句走 note 单独一行换行显示。
-    心跳读不到时三样都返回「未运行」——不编造"看起来正常"的值。
+    心跳读不到时：确实没起 → 「未运行」；权限/超时 → 「无法读取」并给出原因，
+    绝不把「读不到」伪装成「没运行」。
     """
     if st is None:
-        st = guard_beat.read_status()
+        st, reason = guard_beat.read_status_detail()
     if not (isinstance(st, dict) and st.get('pid')):
+        if reason and reason != 'not_running':
+            return '无法读取', '无法读取', guard_beat.reason_text(reason)
         return '未运行', '未运行', ''
     note = ''
     ev = st.get('events')
@@ -314,8 +369,11 @@ def guard_diagnostics(st=None):
     else:
         ev_text = '未上报'
     plugs = st.get('plugins') if isinstance(st.get('plugins'), list) else []
+    # needs_admin 是普通用户模式的主动跳过，不是「未加载」；插件行已经
+    # 单独显示「需管理员，已跳过」，健康统计再算进去就自相矛盾。
     bad = [p for p in plugs
-           if isinstance(p, dict) and p.get('status') not in ('ok', 'degraded')]
+           if isinstance(p, dict)
+           and p.get('status') not in ('ok', 'degraded', 'needs_admin')]
     deg = [p for p in plugs
            if isinstance(p, dict) and p.get('status') == 'degraded']
     if bad:
@@ -329,45 +387,200 @@ def guard_diagnostics(st=None):
     return ev_text, p_text, note
 
 
+def _pid_alive(pid):
+    """任务列表里是否有一个**恰好等于 pid** 的本程序/解释器进程。
+
+    v2.19.0：原实现用 `str(pid) in out` 做子串匹配，pid=12 会命中 123、
+    1234，甚至命中内存占用列；这里按 CSV 的 PID 列做精确整数比较。
+    失败语义不变：任何异常/查不到都返回 False（探测只用于提示，不参与判定）。
+    """
+    try:
+        want = int(pid)
+        r = subprocess.run([TASKLIST, '/FI', 'PID eq %d' % want,
+                            '/FO', 'CSV', '/NH'], creationflags=NOWIN,
+                           stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        out = r.stdout.decode('utf-8', 'replace')
+        for row in csv.reader(out.splitlines()):
+            if len(row) < 2:
+                continue
+            try:
+                row_pid = int(row[1].strip())
+            except (TypeError, ValueError):
+                continue
+            if row_pid != want:
+                continue
+            name = os.path.basename(row[0].strip()).lower()
+            if name in ('wbox.exe', 'pythonw.exe', 'python.exe'):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _other_mode_pid():
+    """另一模式 pid 文件的兜底探测：跨完整性级别读心跳会被拒，但 pid 文件
+    通常可读。只用于提示「另一边可能在跑」，绝不当作本模式的 running。"""
+    if runtime_mode.is_user():
+        path = os.path.join(panel_env.INSTALL_BASE, 'guard.pid')
+    else:
+        path = os.path.join(runtime_mode.user_data_root(), 'guard.pid')
+    try:
+        with open(path, 'r', encoding='ascii') as f:
+            pid = int(f.read().strip())
+    except Exception:
+        return 0
+    return pid if _pid_alive(pid) else 0
+
+
+def other_mode_guard():
+    """另一运行模式的守护快照（只用于提示，不参与 running 判定）。
+
+    retry_missing=False：这条探测纯属提示，另一模式没在跑时不值得把 120 ms
+    预算睡满。v2.19.4 前它每次调用都空转满预算，而 guard_snapshot() 又在
+    设置页的 UI 线程上调用，表现为「面板每 2 秒顿一下、打开设置更明显」。
+    """
+    try:
+        st, _why = guard_beat.read_status_detail(
+            runtime_mode.other_pipe_name(), deadline_ms=120,
+            retry_missing=False)
+    except Exception:
+        st = None
+    if isinstance(st, dict) and st.get('pid'):
+        return st
+    pid = _other_mode_pid()
+    return {'pid': pid} if pid else None
+
+
 def guard_snapshot(probe=False):
     """一次读心跳，交出设置页要的全部答案（v2.16.0）。
 
     字段：running（启停按钮用）/ state（状态行）/ events、plugins、note
-    （诊断两行 + 补充说明）。设置页每 2 秒刷一次，只连一次管道。
+    （诊断两行 + 补充说明）/ reason（读不到的原因代码）/ other_mode（另一
+    模式的守护是否在跑）。设置页每 2 秒刷一次，只连一次主管道。
     """
-    st = guard_beat.read_status()
-    ev, pl, note = guard_diagnostics(st)
+    st, reason = guard_beat.read_status_detail()
+    ev, pl, note = guard_diagnostics(st, reason)
+    other = other_mode_guard() if not probe else None
+    if other:
+        tip = ('检测到%s的守护正在运行（或残留 pid）；两个模式的数据与管道'
+               '互相隔离，这里显示的是当前模式自己的状态。'
+               % runtime_mode.intent_text(
+                   runtime_mode.MODE_USER if runtime_mode.is_admin_mode()
+                   else runtime_mode.MODE_ADMIN))
+        note = (note + '\n' + tip).strip() if note else tip
     return {'running': guard_running(st),
-            'state': short_guard_state(probe, st),
-            'events': ev, 'plugins': pl, 'note': note}
+            'state': short_guard_state(probe, st, reason),
+            'events': ev, 'plugins': pl, 'note': note,
+            'reason': reason or '', 'other_mode': bool(other)}
 
 
-def autostart_state():
-    """「开机自动启动」是否生效：任务本身和触发器都要启用才算。
+_RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+_RUN_VALUE = 'WBOX'
 
-    v2.16.0 起开机自启只切触发器（见 set_autostart 的原因），任务始终保持
-    启用；但老版本是用 Disable-ScheduledTask 禁整个任务的，所以两处都看，
-    任一被禁用就回答"没开"，不能让界面上的开关与实际行为不一致。
+
+def _user_autostart_cmd():
+    """HKCU Run 里写的启动命令：当前用户、普通模式、无窗口守护。"""
+    cmd = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        script = os.path.abspath(sys.argv[0] or '')
+        if not (os.path.isfile(script) and script.lower().endswith('.py')):
+            script = os.path.join(panel_env.INSTALL_BASE, 'abg_main.py')
+        cmd.append(script)
+    cmd.extend(runtime_mode.USER_GUARD_ARGS)
+    return subprocess.list2cmdline(cmd)
+
+
+def _split_windows_cmdline(text):
+    """按 Windows 规则拆命令行；语义在 runtime_mode（卸载器共用同一份）。"""
+    return runtime_mode.split_windows_cmdline(text)
+
+
+def _user_autostart_problem(value):
+    """HKCU Run 值与当前程序/普通模式守护是否一致；空串表示有效。
+
+    v2.19.0：只判「值非空」会把换过安装目录、或旧版本写下的管理员自启
+    当成开着——用户以为开机有守护，实际启动的是不存在的旧路径。
     """
+    argv = _split_windows_cmdline(value)
+    if not argv:
+        return '启动命令为空'
+    target = os.path.normcase(os.path.abspath(argv[0]))
+    current = os.path.normcase(os.path.abspath(sys.executable))
+    if target != current:
+        return '启动目标不是当前程序（%s）' % argv[0]
+    low = [str(a).lower() for a in argv[1:]]
+    if '--guard' not in low:
+        return '启动命令缺少 --guard'
+    mode = ''
+    for i, arg in enumerate(low):
+        if arg.startswith('--mode='):
+            mode = arg.split('=', 1)[1]
+        elif arg == '--mode' and i + 1 < len(low):
+            mode = low[i + 1]
+    if mode != 'user':
+        return '启动命令缺少 --mode=user'
+    return ''
+
+
+def autostart_detail():
+    """返回 (是否开启, 无法查询/失效的原因)。用户模式读 HKCU Run，管理员模式读计划任务。"""
+    if runtime_mode.is_user():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
+                value, _typ = winreg.QueryValueEx(k, _RUN_VALUE)
+        except FileNotFoundError:
+            return False, ''
+        except OSError as e:
+            return False, '无法读取当前用户的开机自启设置：%s' % (e,)
+        raw = str(value or '').strip()
+        if not raw:
+            return False, ''
+        problem = _user_autostart_problem(raw)
+        if problem:
+            return False, ('当前用户的开机自启项已失效：%s。'
+                           '请关闭后重新开启以写入当前程序。' % problem)
+        return True, ''
     try:
         rc, out = ps_run(
             "$t=Get-ScheduledTask -TaskName '%s'; "
             "if ($t.Settings.Enabled -and ($t.Triggers | Where-Object {$_.Enabled})) "
             "{ 'on' } else { 'off' }" % TASK)
-        return rc == 0 and out.strip().lower().endswith('on')
-    except Exception:
-        return False
+    except Exception as e:
+        return False, '无法查询计划任务：%r' % (e,)
+    if rc != 0:
+        text = (out or '').strip().splitlines()
+        return False, '无法查询计划任务：%s' % (
+            text[0][:80] if text else '错误码 %d' % rc)
+    return out.strip().lower().endswith('on'), ''
+
+
+def autostart_state():
+    """「开机自动启动」是否生效。查询失败按未开启，但原因由 autostart_detail 给出。"""
+    return autostart_detail()[0]
 
 
 def set_autostart(on):
     """开/关「开机自动启动」。
 
-    v2.16.0 修根因：原来直接 Enable/Disable-ScheduledTask 整个任务，代价是
-    禁用后连**手动启动**也一起失效——Start-ScheduledTask 报 0x80041326
-    「任务已禁用」。于是用户关掉开机自启、某天发现守护没在跑，点「启动守护」
-    只会失败，而错因藏在 HRESULT 里，面板只能提示"可以重试"。
-    现在只切触发器：任务始终可用（一键启动随时有效），开机跑不跑由触发器决定。
+    管理员模式：只切计划任务触发器（v2.16.0：禁用整个任务会让手动启动也失效）。
+    普通用户模式：只写 HKCU\\...\\Run，绝不碰机器级计划任务。
     """
+    if runtime_mode.is_user():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as k:
+                if on:
+                    winreg.SetValueEx(k, _RUN_VALUE, 0, winreg.REG_SZ,
+                                      _user_autostart_cmd())
+                else:
+                    try:
+                        winreg.DeleteValue(k, _RUN_VALUE)
+                    except FileNotFoundError:
+                        pass
+            return 0, ''
+        except OSError as e:
+            return 1, '写入当前用户开机自启失败：%s' % (e,)
     flag = 'true' if on else 'false'
     return ps_run(
         "$t=Get-ScheduledTask -TaskName '%s'; "
@@ -381,10 +594,31 @@ def set_autostart(on):
 def start_guard():
     """立刻启动守护。返回 (rc, 输出)，rc=0 才算发出去了。
 
+    管理员模式：走计划任务（Highest，与旧版一致）。
+    普通用户模式：绝不调用计划任务，直接以当前用户起 `--guard --mode=user`；
+    先查心跳避免重复拉起同模式守护。
+
     v2.16.0：任务被禁用时先启用再启动。禁用只可能是老版本"关掉开机自启"
     留下的状态，不代表用户此刻不想让它跑；启用后顺手把触发器关掉，保持
     用户「开机不自启」的原意（手动启动与触发器无关）。
     """
+    if runtime_mode.is_user():
+        st = guard_beat.read_status()
+        if isinstance(st, dict) and st.get('pid'):
+            return 0, '守护已在运行'
+        cmd = [sys.executable]
+        if not getattr(sys, 'frozen', False):
+            script = os.path.abspath(sys.argv[0] or '')
+            if not (os.path.isfile(script) and script.lower().endswith('.py')):
+                script = os.path.join(panel_env.INSTALL_BASE, 'abg_main.py')
+            cmd.append(script)
+        cmd.extend(runtime_mode.USER_GUARD_ARGS)
+        try:
+            subprocess.Popen(cmd, cwd=panel_env.INSTALL_BASE,
+                             creationflags=NOWIN, close_fds=True)
+        except Exception as e:
+            return 1, '启动普通模式守护失败：%r' % (e,)
+        return 0, ''
     rc, out = ps_run("Start-ScheduledTask -TaskName '%s'" % TASK)
     if rc == 0:
         return rc, out

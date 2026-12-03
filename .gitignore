@@ -48,3 +48,7 @@ src/games_cache.json
 
 # 本地实验目录（Rust 进程识别验证，含 128 MB 构建产物）
 rust/
+
+# 本地构建验收目录（一次性冒烟产物，不进仓库）
+/build-*/
+/dist-v*/

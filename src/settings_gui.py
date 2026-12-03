@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WBOX 设置面板（默认骨架 + 第三方皮肤，高 DPI 自适应）。
+"""WBOX 设置面板（默认面板 + 内置配色，高 DPI 自适应）。
 
 界面约定（2026-11-09 定版，2026-11-12 起改为插件驱动，v2.18.0 收成一套骨架）：
   1. 列表页**只**保留「名称 + 开关」的功能行，行数由插件注册表决定：
@@ -8,12 +8,12 @@
   2. 鼠标悬停在名称上显示该功能简介（ToolTip，文案来自 manifest.tip）。
   3. 右上角「设置」二字是**唯一**的二级入口，点它同窗换页（不弹浮层）。
      守护启停、开机自启、收托盘、游戏结束提示、重扫、日志、诊断、配置、
-     外观与皮肤全在那一页。行尾「›」箭头是第三级：行内展开该插件的设置。
+     外观与配色全在那一页。行尾「›」箭头是第三级：行内展开该插件的设置。
      （v2.18.0 删掉了「点字标弹浏览器式菜单」那一套，约 900 行，生产不可达。）
   4. 三个开关切换即时写回 config.json，守护 2 秒内热加载，不用点保存。
-  5. 外观走皮肤层（src/skins.py）：`ui_skin` 选皮肤、`ui_appearance` 选明暗；
-     老配置的 `ui_theme` 仍能读，按它推默认皮肤与明暗，升级不变脸。
-     皮肤只能换颜色与尺寸，骨架只有这一套。
+  5. 外观走默认面板的配色表（src/skins.py）：`ui_skin` 选内置配色、
+     `ui_appearance` 选明暗；老配置的 `ui_theme` 仍能读，升级不变脸。
+     v2.23.0 起皮肤 = 整块面板，`.wbskin` 换色协议删除，三套配色共用骨架。
 
 关键：
   - 创建任何 Tk 窗口前启用 Per-Monitor DPI Awareness V2，否则 Windows 会把
@@ -24,28 +24,24 @@
 """
 import ctypes
 import json
-import math
 import os
 import queue
-import shutil
-import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 import core_defaults
 import guard_beat
-import plugin_api
+import panel_env
 import plugin_host
 import plugin_package
-import skin_package
+import runtime_mode
 import skins
 import tray_icon
-from ctypes import wintypes
 from tkinter import filedialog
 from tkinter import font as tkfont
 # 面板自带自绘确认框，messagebox 仅作为界面测试的打桩口保留。
 from tkinter import messagebox  # noqa: F401
-from tkinter import messagebox
 
 # ---------------- 拆分后的模块边界（v2.13.0 审查项 ⑨） ----------------
 # 面板原来是一个 5000 行文件：配色/绘图/控件/Windows 探测/配置读写/窗口逻辑
@@ -56,25 +52,25 @@ from tkinter import messagebox
 #   ui_gfx       配色映射 + Canvas 绘图原语（圆角、混色、缓动）
 #   ui_widgets   Switch / Glyph / ToolTip 三个自绘控件
 # 名字在这里原样再导一遍：App 的调用点一个不改，测试里的 settings_gui.xxx 照旧。
-from panel_env import (BASE, CFG, DEFAULT_UI_SIZE, ICON_DARK, ICON_LIGHT,
-                       LAYOUTCHECK, LOG, PLAIN_W, PLUGINS_DIR, SELFCHECK,
-                       STATE_FILE, STOP_FILE, SYS32, TASK, TASKLIST, UI_SIZES,
-                       UI_SIZE_ZOOM, VERSION)
-from ui_gfx import (LEGACY_KEYS, THEMES, _cb, _compat_themes,
-                    ease, legacy_colors, mix_hex, round_rect)
+from panel_env import (BASE, CFG, DATA_DIR, ICON_DARK,
+                       ICON_LIGHT, INSTALL_BASE, LAYOUTCHECK, LOG, PLAIN_W,
+                       PLUGINS_DIR, SELFCHECK, STATE_FILE, STOP_FILE,
+                       UI_SIZES, UI_SIZE_ZOOM, VERSION)
+from ui_gfx import (THEMES, ease, legacy_colors, mix_hex, round_rect)
 from ui_widgets import Dot, Glyph, Switch, ToolTip
-from win_env import (POINT, RECT, can_write_config, dir_writable,
+from win_env import (can_write_config, dir_writable,
                      elevate_settings, enable_dpi_awareness as _dpi_awareness,
-                     file_writable, get_window_icons, is_admin,
-                     panel_single_instance, ps_run,
+                     get_window_icons, is_admin,
+                     open_user_settings, panel_single_instance,
                      set_window_icons, system_dpi, window_dpi, work_area,
                      win_hwnd)
-from panel_state import (SESSION_TEXT, PLUGIN_DOT_MODES, autostart_state,
+from panel_state import (PLUGIN_DOT_MODES, autostart_detail,
+                         autostart_state,
                          cfg_get_path,
-                         cfg_set_path, effective_cfg,
+                         cfg_set_path, effective_cfg, ensure_cfg_file,
                          guard_diagnostics,  # noqa: F401  测试按老名字取用
-                         guard_running, guard_snapshot,
-                         guard_state, load_cfg, load_config_raw, pick_family,
+                         guard_snapshot,
+                         guard_state, load_cfg, pick_family,
                          plugin_dot_from_cfg, plugin_entries,
                          plugin_switch_state,
                          plugin_switch_write, save_cfg, set_autostart,
@@ -87,6 +83,13 @@ from panel_state import (SESSION_TEXT, PLUGIN_DOT_MODES, autostart_state,
 # 因为界面按它决定 1px 线怎么取整。enable_dpi_awareness() 负责同步两边。
 DPI_MODE = 'unknown'
 READONLY = False             # 配置目录不可写且无法提权时为 True：功能项全部置灰
+
+# 守护快照的第一帧（后台线程还没采到时显示的东西）。
+# 三行都写「读取中…」，running=None 让启停按钮画成不可点的「…」——
+# 宁可显示"正在读"，也不能先画一个假的「启动守护」再跳成「停止守护」。
+_SNAP_WAIT = {'running': None, 'state': '读取中…', 'events': '读取中…',
+              'plugins': '读取中…', 'note': '', 'reason': '',
+              'other_mode': False}
 
 
 def enable_dpi_awareness():
@@ -137,6 +140,39 @@ def plugin_dot_color(colors, state):
             'bad': colors['danger']}.get(state)
 
 
+def plugin_switch_lock(entry):
+    """插件开关是否被当前运行模式锁住：返回 (locked, reason, 行内文案)。
+
+    有的插件本身不需要管理员（照常 import、照常露一行），但开关落在管理员
+    专属键上——小飞机 / 游戏加加联动就是这种形态：启动会走 runas，接管 RTSS、
+    强制结束进程也都不是普通用户能做的。守护侧由 runtime_mode.apply_user_overlay
+    强制成 False，面板这边必须同步置灰，否则会出现「开关显示开着、实际不执行」
+    的假象。权限口径统一问 runtime_mode.setting_allowed，不在这里另写一份名单。
+    """
+    for path in getattr(entry, 'toggle', None) or ():
+        allowed, why = runtime_mode.setting_allowed(path)
+        if not allowed:
+            label = ('普通用户模式不可用' if runtime_mode.is_user()
+                     else '需管理员权限')
+            return True, why, label
+    return False, '', ''
+
+
+def plugin_switch_value(entry, cfg):
+    """插件开关的**运行期实际值**。
+
+    普通模式下被管理员键锁住的插件显示 False：这正是守护 overlay 之后的值，
+    开关说「现在到底会不会干活」，不是「配置文件里曾写过什么」。
+    管理员模式（含未提权但意图为管理员）仍显示配置值，由 READONLY / 置灰
+    说明为什么改不动，不擅自抹掉用户原先的意图。
+    """
+    value = plugin_switch_state(entry, cfg)
+    locked, _why, _label = plugin_switch_lock(entry)
+    if locked and runtime_mode.is_user():
+        return False
+    return value
+
+
 def read_plugin_states():
     """读守护写的 plugins_state.json，返回 {id: 记录}。
 
@@ -161,30 +197,32 @@ def read_plugin_states():
 # ---------------- 界面 ----------------
 
 class App(object):
-    def __init__(self, root, probe=False, dpi_override=None):
+    def __init__(self, root, probe=False, dpi_override=None, async_snap=None):
         self.root = root
         self.probe = probe
+        # v2.19.4：守护快照是否走后台线程。默认「非 probe 就走」——
+        # 离线测试要的是确定性（同步取一次即可），在线面板要的是不卡 UI。
+        # async_snap 只给测试用：probe=True（不建托盘、窗口 alpha 0）+ 真实异步路径。
+        self._snap_async = (not probe) if async_snap is None else bool(async_snap)
         # 只读模式：config.json 写不进去（典型：装在 Program Files 且拒绝了 UAC）
         # 时三个功能开关、停止守护、重扫游戏库、开机自启全部置灰。
         self.readonly = bool(READONLY) and not probe
-        # 插件管理（＋ / 垃圾桶）要写 plugins\\ 与安装根目录（热重载标记），
-        # 权限口径单独判：config.json 可写但 plugins\\ 被收紧时按钮也要置灰。
-        self.plugins_ro = self.readonly or not (
-            dir_writable(BASE) and plugin_package.plugins_writable(PLUGINS_DIR))
+        # 插件管理（＋ / 垃圾桶）要写 plugins\\ 与数据目录（热重载标记），
+        # 权限口径单独判：config.json 可写但 plugins\\ 被收紧时按钮也要置灰；
+        # 普通用户模式 / 非管理员令牌一律不允许管理插件（技能表见 runtime_mode）。
+        self.plugins_ro = self.readonly or not runtime_mode.feature_allowed(
+            'plugin_manage') or not (
+            dir_writable(DATA_DIR) and plugin_package.plugins_writable(PLUGINS_DIR))
+        # v2.23.0：.wbskin 生态整块删除，配色是默认面板的内置选项，
+        # 不再有「安装皮肤」这种需要按权限置灰的动作。
+        self.log_fail = ''
+        self._log_fail_notified = False
         self.dpi = int(dpi_override) if dpi_override else window_dpi(root.winfo_id())
         self._job = None
         self._dpi_lock = False
-        # 浮层只剩两类：皮肤面板、每插件设置弹框。v2.18.0 起没有「点字标弹菜单」
-        # 那一套（浏览器式气泡菜单整块删除），设置改由右上角「设置」同窗换页。
-        self.plugin_win = None
-        self.plugin_body = None
-        self.plugin_canvas = None
-        self._plugin_window_id = None
-        self._plugin_expanded = False
-        self.plugin_entry = None
-        self.plugin_anchor = None
+        # v2.19.5 起没有独立浮层：插件设置只走列表页行内展开，外观走右上角
+        # 「设置」同窗换页。
         self.plugin_gears = {}
-        self._plugin_was_pressed = False
         self._setting_switches = {}
         self.tooltips = []
         self.switches = {}
@@ -199,6 +237,7 @@ class App(object):
         self.ui_zoom = UI_SIZE_ZOOM[self.ui_size]
         # v2.15.0 插件状态点的挂法（row / badge / off），与窗口大小同一层：
         # 都属于「纯展示偏好」，读不到就按默认「行内」画。
+        # v2.20.0 曾写死行内，v2.21.0 恢复三档，老配置值继续生效。
         self.plugin_dot = plugin_dot_from_cfg()
         self.apply_scaling()
 
@@ -220,30 +259,32 @@ class App(object):
         # 主页面只显示「加载成功 + 作者声明 home」的插件；失败的插件不占主页面
         #（半成品功能开关比没有更糟）。它们仍然留在 entries_all 里，自检和
         # --self-check 能列出「加载失败」，只是界面上没有位置了。
+        # v2.19.0：普通用户模式跳过的 requires_admin 插件仍要露一行——
+        # 「需管理员，已跳过」是状态说明，不是加载失败，不能从界面消失。
         self.entries = [e for e in self.entries_all
-                        if e.status == plugin_host.STATUS_OK and e.home]
+                        if e.status in (plugin_host.STATUS_OK,
+                                        plugin_host.STATUS_NEEDS_ADMIN)
+                        and e.home]
         self.entries.sort(key=lambda e: (e.order, e.id))
 
         cfg = effective_cfg(entries=self.entries_all)
-        # 皮肤与外观：resolve() 内部处理老配置（只有 ui_theme）的迁移，
-        # 找不到 skin.json 时回退 plain，绝不让面板变成白板。
-        self.skin, self.theme = skins.resolve(cfg, base=BASE, log=self.note)
-        # 明暗偏好与解析结果分开存：选「跟随系统」时落盘的是 system，
-        # 而 self.theme 永远是解析后的 light/dark（控件配色只认这两个）。
+        # 配色与外观：resolve() 内部处理老配置（只有 ui_theme）的迁移，
+        # 旧皮肤 id / 未知配色回退 plain，绝不让面板变成白板。
+        self.skin, self.theme = skins.resolve(cfg, log=self.note)
+        # 明暗只有浅/深两档（v2.19.5 砍掉「跟随系统」）。老配置里的
+        # system 值回落到解析结果，下次落盘自动写成两档之一。
         pref = str(cfg.get('ui_appearance') or '').lower()
-        self.appearance_pref = pref if pref in ('system', 'light', 'dark') \
-            else self.theme
-        # v2.10.0 迁移：老配置显式写过 liquid-glass 的，内置已移除会回退
-        # plain；把解析结果写回一次，免得每次启动都走「不存在→回退」日志。
-        # v2.17.0 起这条也顺手把「声明 standard 的第三方包」落到实际 id 上。
+        self.appearance_pref = pref if pref in ('light', 'dark') else self.theme
+        # 老配置写过已移除的皮肤 id（liquid-glass 等）会回退 plain；
+        # 把解析结果写回一次，免得每次启动都走「不存在→回退」日志。
         if not self.readonly and not probe \
                 and cfg.get('ui_skin') not in (None, self.skin.id):
             self.save_appearance()
         self.tok = self.skin.tokens(self.theme)
         self.colors = legacy_colors(self.tok, self.theme)
-        # v2.17.0：只剩一套骨架——方角直排 + 行内展开 + 同窗换页。
-        # performance / engine 不再参与渲染，皮肤只能改颜色与尺寸（26 token
-        # + metrics），这正是「以后做皮肤都以默认为底」的落地约束。
+        # 只有默认面板一套骨架——方角直排 + 行内展开 + 同窗换页。
+        # 三套内置配色共用同一 metrics/radius，只换 token；换风格将来靠
+        # 整块换面板，不在这层做换色协议。
         self.pane = 'list'                # list / set 同窗两页
         self.inline_open = None           # 哪一行展开了内联设置
         self.inline_full = None           # 哪一行摊开了全部设置项
@@ -255,8 +296,6 @@ class App(object):
         self.set_guard = None
         self._guard_want = None           # 'up' / 'down'：刚点完启停，等它生效
         self._guard_since = 0.0
-        self.skin_canvas = None           # 皮肤面板的滚动容器（仅溢出时滚）
-        self.skin_window_id = None
         self.win_w_pref = PLAIN_W         # 最大化按钮会改它
         self.custom_chrome = False
         self._drag = None
@@ -272,11 +311,13 @@ class App(object):
         self.resize_fonts()
 
         # 开关状态一个插件一个：键就是插件 id，值是插件自己算出来的初始状态。
+        # v2.19.0：普通模式下被管理员键锁住的插件显示运行期实际值 False。
         self.vars = {}
         for entry in self.entries:
             self.vars[entry.id] = tk.BooleanVar(
-                root, value=plugin_switch_state(entry, cfg))
-        self.boot_var = tk.BooleanVar(root, value=(True if probe else autostart_state()))
+                root, value=plugin_switch_value(entry, cfg))
+        _boot_on, self.boot_reason = (True, '') if probe else autostart_detail()
+        self.boot_var = tk.BooleanVar(root, value=_boot_on)
         self.boot_initial = bool(self.boot_var.get())
         # 托盘两项是面板级偏好（不是插件键），默认关：收托盘/弹气泡都改变
         # 用户可见行为，opt-in 比 opt-out 安全。图标存在性不在此列（v2.11.2
@@ -288,6 +329,19 @@ class App(object):
         self._close_without_tray = False
         self._last_session = ''
 
+        # v2.19.4：守护快照改为后台线程采样 + 主线程读缓存。
+        # 管道读在守护忙时最长等 400 ms（开机首启、刚点启停、守护正在扫进程），
+        # 以前它直接跑在 UI 线程上：打开设置要同步读一次，之后每 2 秒再读一次，
+        # 表现为「点设置顿一下、页面开着时还隔两秒卡一下」。UI 线程永远不碰管道。
+        self._snap = None
+        self._snap_seq = 0
+        self._snap_applied = -1
+        self._snap_lock = threading.Lock()
+        self._snap_wake = threading.Event()
+        self._snap_stop = threading.Event()
+        self._snap_thread = None
+        self._tray_last = 0.0
+
         self.main = tk.Frame(root, bg=self.colors['bg'],
                              padx=self.px(self.pad_x()), pady=self.px(self.pad_y()))
         self.main.pack(fill='both', expand=True)
@@ -298,25 +352,20 @@ class App(object):
         root.minsize(self.px(430), self.px(200))
         root.resizable(False, False)
         root.bind('<Configure>', self.on_configure)
-
-        def _esc(e):
-            # 收最上面那层浮层；都收起后焦点回字标（close_* 里做）
-            if getattr(self, 'skin_win', None) and self.skin_win.winfo_exists():
-                self.close_skin_settings()
-            elif getattr(self, 'plugin_win', None) and self.plugin_win.winfo_exists():
-                self.close_plugin_settings()
-        root.bind('<Escape>', _esc, add='+')
         self.place()
 
         if not probe:
             self.apply_tray_pref()
+        self._snap_start()          # 先起采样线程，第一帧快照在用户点设置前就绪
+        if not probe:
             self.refresh()
         # <Destroy> 会沿父链冒泡：rebuild() 销毁任意子控件都会触发这里。
         # 只在根窗口自己销毁（面板退出）时才摘托盘，否则每次换肤/改 DPI/
         # 缩放都误杀托盘线程；stop() 若卡在右键菜单里超时，旧图标残留，
         # 重建再挂一枚就是「托盘多个 W」的另一成因。
         root.bind('<Destroy>',
-                  lambda e: self._tray_shutdown() if e.widget is root else None,
+                  lambda e: (self._snap_shutdown(), self._tray_shutdown())
+                  if e.widget is root else None,
                   add='+')
 
     # ---- 尺寸 ----
@@ -362,31 +411,43 @@ class App(object):
         """新版没有需要按窗口宽度换行的静态文本，保留接口给 apply_dpi。"""
         return
 
-    def popup_colors(self, key='pop_base'):
-        """浮层用的配色：底色换成 `pop_base`。
-
-        窗口底（token `glass`）与浮层底必须分开：两者同色时浮层像"窗口的
-        一部分"，用户分不清哪块是可以点掉的浮层。
-
-        `menu_base` 从 v2.18.0 起是**历史占位名**：它是齿轮气泡菜单的底，
-        那套菜单整块删了，面板不再读它。token 名不改——26 个 token 是所有已分发
-        皮肤包的一部分，删名或改名会让别人的包直接失效。
-        """
-        c = dict(self.colors)
-        c['bg'] = self.tok.get(key, c['bg'])
-        return c
-
     def note(self, msg):
         """皮肤回退这类"用户可能想知道、但不该被弹框打断"的事件，只写日志。"""
         self.log_line('skin', msg)
 
     def log_line(self, tag, msg):
         try:
-            with open(os.path.join(BASE, 'guard.log'), 'a', encoding='utf-8') as f:
+            with open(LOG, 'a', encoding='utf-8') as f:
                 f.write('%s [%s] %s\n' % (
-                    __import__('time').strftime('%Y-%m-%d %H:%M:%S'), tag, msg))
-        except Exception:
-            pass
+                    time.strftime('%Y-%m-%d %H:%M:%S'), tag, msg))
+            return
+        except Exception as e:
+            # v2.19.0：日志写不进去不能静默——设置页「运行环境」常驻显示，
+            # 首次失败再弹一次人话提示，原始异常只进内存/后续可用日志。
+            self.log_fail = str(e)
+            try:
+                lbl = getattr(self, 'log_state_lbl', None)
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text='写入失败')
+            except Exception:
+                pass
+            if not self.probe and not self._log_fail_notified:
+                self._log_fail_notified = True
+
+                def _tell():
+                    try:
+                        self._error(
+                            '日志无法写入',
+                            '面板写不了日志文件：%s\n\n'
+                            '功能和设置仍可使用，但排障信息会缺失。'
+                            '可以检查数据目录权限，或换到管理员模式。'
+                            % DATA_DIR)
+                    except Exception:
+                        pass
+                try:
+                    self.root.after(300, _tell)
+                except Exception:
+                    pass
 
     def dbg(self, msg):
         """开发期定位用：设了 ABG_DBG 才写日志，正常使用零开销。"""
@@ -553,7 +614,6 @@ class App(object):
             cfg['ui_appearance'] = self.appearance_pref
             cfg['ui_size'] = self.ui_size    # v2.12.0：小 / 中 / 大
             cfg['ui_plugin_dot'] = self.plugin_dot   # v2.15.0：row / badge / off
-            cfg['ui_theme'] = self.theme      # 老字段留一份快照，降级不突变
             save_cfg(cfg)
         except Exception:
             self.note('外观未能保存到 config.json')
@@ -567,10 +627,9 @@ class App(object):
         「只换骨架不落盘」的自检路径用。
         """
         self.skin = skin
-        if appearance in ('light', 'dark', 'system'):
+        if appearance in ('light', 'dark'):
             self.appearance_pref = appearance
-            self.theme = skins.detect_appearance() if appearance == 'system' \
-                else appearance
+            self.theme = appearance
         self.tok = skin.tokens(self.theme)
         self.colors = legacy_colors(self.tok, self.theme)
         # 换皮肤只换颜色与尺寸，不换骨架：v2.17.0 起只有默认一套。
@@ -587,17 +646,18 @@ class App(object):
         self.rebuild()
 
     def set_theme(self, name):
-        """兼容旧调用：只换明暗，皮肤不变。system = 跟随系统应用主题。"""
-        if name not in ('light', 'dark', 'system') or name == self.appearance_pref:
+        """兼容旧调用：只换明暗，皮肤不变。"""
+        if name not in ('light', 'dark') or name == self.appearance_pref:
             return
         self.apply_skin(self.skin, name)
 
     def set_skin(self, skin_id):
+        """切换默认面板的内置配色（v2.23.0：不再有外部皮肤）。"""
         if skin_id == self.skin.id:
             return
-        skin = skins.get(skin_id, base=BASE, log=self.note)
+        skin = skins.get(skin_id)
         if skin is None:
-            self.note('皮肤 %s 不存在，忽略切换' % skin_id)
+            self.note('配色 %s 不存在，忽略切换' % skin_id)
             return
         self.apply_skin(skin, self.appearance_pref)
 
@@ -639,7 +699,6 @@ class App(object):
 
     def rebuild(self):
         """切主题 / 改 DPI 时按新令牌重建所有控件，避免残留旧配色的方块。"""
-        self.close_plugin_settings()
         self.hide_tips()
         try:
             self.root.configure(bg=self.colors['bg'])
@@ -653,8 +712,6 @@ class App(object):
         self.tooltips = []
         self.switches = {}
         self.build_main()
-        if getattr(self, 'skin_win', None) and self.skin_win.winfo_exists():
-            self.refresh_skin_list()
         self.place()
         self.relayout()
 
@@ -669,7 +726,7 @@ class App(object):
 
         v2.17.0 之前这里还有一道 `glass` 闸（只有玻璃档才动），骨架合并后
         没有"哪档该动"的区分了；默认就是最省的零动画。调用点全部保留
-        （tween / _pop_in / 开关），将来要加回动效只改这一处返回值。
+        （tween / 开关），将来要加回动效只改这一处返回值。
         """
         return 0
 
@@ -703,38 +760,6 @@ class App(object):
             step(ease(p))
             self._tweens[key] = self.root.after(16, tick)
         tick()
-
-    def _pop_in(self, win, slide=0):
-        """浮层入场 200ms 淡入；按 slide 再叠一个 translateY 落位。
-
-        只做入场：退场立即 destroy——淡出链会让 Toplevel 残骸多活一百多毫秒，
-        撞重建的「无残留浮层」断言，也撞点外部收起的全局判定。
-        """
-        ms = self.anim_ms(200)
-        if ms <= 0 or not win.winfo_exists():
-            return
-        win.update_idletasks()
-        x, y = win.winfo_x(), win.winfo_y()
-        try:
-            win.attributes('-alpha', 0.0)
-        except Exception:
-            return
-
-        def step(p):
-            try:
-                win.attributes('-alpha', p)
-                if slide:
-                    win.geometry('+%d+%d' % (x, y - int(round(slide * (1 - p)))))
-            except Exception:
-                pass
-
-        def done():
-            try:
-                win.geometry('+%d+%d' % (x, y))
-                win.attributes('-alpha', 1.0)
-            except Exception:
-                pass
-        self.tween(('pop', id(win)), ms, step, done)
 
     # ---- 通用控件 ----
     # v1.2.0 起界面只剩「自绘按钮 + 行内控件」，旧版 tk.Button 工厂已删除：
@@ -773,29 +798,6 @@ class App(object):
                 except Exception:
                     pass
 
-    def bind_hover(self, row, widgets, base=None):
-        allw = (row,) + tuple(widgets)
-
-        def enter(ev, ws=widgets):
-            self.hover(ws, True, base)
-
-        def leave(ev, ws=widgets):
-            self.hover(ws, False, base)
-
-        def press(ev, ws=widgets):
-            self.hover(ws, True, base, press=True)
-
-        def release(ev, ws=widgets):
-            self.hover(ws, True, base)
-
-        for w in allw:
-            # add='+'：名称上已经绑了 ToolTip 的 Enter/Leave，不能被覆盖
-            w.bind('<Enter>', enter, add='+')
-            w.bind('<Leave>', leave, add='+')
-            w.bind('<ButtonPress>', press, add='+')
-            w.bind('<ButtonRelease>', release, add='+')
-
-    # ---- 窗口外壳：自绘标题栏（设计稿 v3.4.0 方案 4） ----
     def content_width(self):
         """客户区宽度（像素）：基准 640 逻辑像素，屏幕窄了才收。"""
         _, _, sw, _ = work_area()
@@ -964,16 +966,16 @@ class App(object):
             pass
 
     # ---- 标题栏控件 ----
-    def chrome_button(self, master, kind, command, tip):
+    def chrome_button(self, master, kind, command, tip, bg=None):
         """窗口控制：34×26 命中区，悬停铺一层方角底。"""
         c = self.colors
         w, h = self.px(34), self.px(26)
-        cv = tk.Canvas(master, width=w, height=h, bg=c['bg'],
+        base = bg or c['bg']
+        cv = tk.Canvas(master, width=w, height=h, bg=base,
                        highlightthickness=0, bd=0, cursor='hand2')
         g = Glyph(cv, self, kind, size=self.px(12), ink='t3')
-        g.set_bg(c['bg'])
+        g.set_bg(base)
         cv.create_window(w // 2, h // 2, window=g)
-        base = c['bg']
         hot = c['hover']
 
         def paint(on, col=None):
@@ -1007,10 +1009,11 @@ class App(object):
         self.tooltips.append(ToolTip(self, cv, tip))
         return cv
 
-    def round_button(self, master, size, glyph_kind, glyph_size, command, tip):
+    def round_button(self, master, size, glyph_kind, glyph_size, command, tip,
+                     bg=None):
         """圆形按钮（加号）：浅灰圆角方底 + 字形，悬停加深。"""
         c = self.colors
-        cv = tk.Canvas(master, width=size, height=size, bg=c['bg'],
+        cv = tk.Canvas(master, width=size, height=size, bg=(bg or c['bg']),
                        highlightthickness=0, bd=0)
         g = Glyph(cv, self, glyph_kind, size=glyph_size, ink='fg')
         # 也要读得出「这是个按钮」：浅灰圆角方底 + 悬停加深，
@@ -1087,24 +1090,27 @@ class App(object):
         加号 26 圆角方底、窗口控制 34×26 且用发丝线隔开。
         """
         c = self.colors
+        # v2.19.2：标题栏吃 glass_hi 高光面（比窗底亮一档的纯色）。
+        # 内置默认皮肤 glass_hi == glass，取色相同 = 零视觉回归。
+        hi = self.tok['glass_hi']
         tb_h = self.px(self.skin.metrics.get('titlebar', 36))
-        bar = tk.Frame(master, bg=c['bg'], height=tb_h)
+        bar = tk.Frame(master, bg=hi, height=tb_h)
         bar.pack(fill='x')
         bar.pack_propagate(False)
         self.titlebar = bar
 
         # 右起：关闭、发丝线、最大化、最小化（设计稿 34×26 三枚）
-        ctrls = tk.Frame(bar, bg=c['bg'])
+        ctrls = tk.Frame(bar, bg=hi)
         ctrls.pack(side='right', padx=(0, self.px(4)))
         self.chrome_button(ctrls, 'close', self.on_close,
-                           '关闭面板（守护在后台继续运行）').pack(side='right')
+                           '关闭面板（守护在后台继续运行）', bg=hi).pack(side='right')
         tk.Frame(ctrls, bg=c['line'], width=self.px(1)).pack(
             side='right', fill='y', pady=self.px(9), padx=self.px(4))
         self.max_wrap = self.chrome_button(ctrls, 'max', self.on_max,
-                                           '最大化 / 还原窗口')
+                                           '最大化 / 还原窗口', bg=hi)
         self.max_wrap.pack(side='right')
         self.chrome_button(ctrls, 'min', self.on_min,
-                           '最小化').pack(side='right')
+                           '最小化', bg=hi).pack(side='right')
 
         # 加号：唯一动作按钮（装插件）。设置页里不出现——设计稿在 set 页把
         # .p-add 一起 display:none，装插件跟"改设置"不是一件事。
@@ -1112,7 +1118,7 @@ class App(object):
         self.add_wrap = self.round_button(
             bar, size, 'plus', self.px(15),
             self.on_add_plugin,
-            '安装插件：选一个插件文件，装好后立即生效。')
+            '安装插件：选一个插件文件，装好后立即生效。', bg=hi)
         if self.pane != 'set':
             self.add_wrap.pack(side='right', padx=(0, self.px(6)))
         self.add_btn = getattr(self.add_wrap, 'glyph', self.add_wrap)
@@ -1122,47 +1128,61 @@ class App(object):
         # 设置入口：标题栏一枚纯文字「设置」，点它同窗换页；
         # 进设置页后换成「← 设置」面包屑（设计稿 p-back / p-crumb）。
         if self.pane == 'set':
-            back = tk.Label(bar, text='←', bg=c['bg'], fg=c['t2'],
+            back = tk.Label(bar, text='←', bg=hi, fg=c['t2'],
                             font=self.f_body, padx=self.px(8),
                             cursor='hand2')
             back.pack(side='left', padx=(self.px(6), 0))
             back.bind('<ButtonRelease-1>', lambda e: self.toggle_pane())
             back.bind('<Enter>', lambda e: back.configure(bg=c['hover']),
                       add='+')
-            back.bind('<Leave>', lambda e: back.configure(bg=c['bg']),
+            back.bind('<Leave>', lambda e: back.configure(bg=hi),
                       add='+')
             self._keyboard(back, self.toggle_pane)
             self.pane_btn = back
         else:
-            txt = tk.Label(bar, text='设置', bg=c['bg'], fg=c['t2'],
+            txt = tk.Label(bar, text='设置', bg=hi, fg=c['t2'],
                            font=self.f_body, padx=self.px(9), cursor='hand2')
             txt.pack(side='right', padx=(0, self.px(4)))
             txt.bind('<ButtonRelease-1>', lambda e: self.toggle_pane())
             txt.bind('<Enter>', lambda e: txt.configure(bg=c['hover']),
                      add='+')
-            txt.bind('<Leave>', lambda e: txt.configure(bg=c['bg']), add='+')
+            txt.bind('<Leave>', lambda e: txt.configure(bg=hi), add='+')
             self._keyboard(txt, self.toggle_pane)
             self.pane_btn = txt
 
         # 左：字标。右上角已经有「设置」，字标只是身份标识——同一件事挂两个
         # 入口既重复又容易误触，所以字标不绑点击（v2.12.2），只留拖动。
-        self.brand_wrap = tk.Frame(bar, bg=c['bg'], padx=self.px(8),
+        self.brand_wrap = tk.Frame(bar, bg=hi, padx=self.px(8),
                                    pady=self.px(4), cursor='arrow')
         self.brand_wrap.pack(side='left', padx=(self.px(8), 0))
         # v2.15.0 B 案：字标吃强调色（inv = token on）。默认皮肤里 on 是近黑，
         # 与原来的 fg 几乎同色，等于零视觉回归；第三方配色主题才会显出颜色。
-        brand = tk.Label(self.brand_wrap, text='WBOX', bg=c['bg'], fg=c['inv'],
+        brand = tk.Label(self.brand_wrap, text='WBOX', bg=hi, fg=c['inv'],
                          font=self.f_wordmark, cursor='arrow')
         brand.pack(side='left')
         self.brand_btn = brand        # 测试与键盘焦点靠它定位字标
-        for w in (self.brand_wrap, brand):
+        # v2.19.0：真实权限状态常驻标题栏（只认令牌，不认 --mode）。
+        # v2.19.2：文字徽章换成锁形状态图标（几何同 glyph 'admin'）——
+        # 管理员吃强调色、非管理员吃 t3，人话说明进悬停提示，标题栏更安静。
+        self.mode_badge = Glyph(
+            self.brand_wrap, self, 'admin', size=self.px(15),
+            ink=('inv' if is_admin() else 't3'))
+        self.mode_badge.set_bg(hi)
+        self.mode_badge.configure(cursor='arrow')
+        self.mode_badge.pack(side='left', padx=(self.px(8), 0))
+        _mode_tip = runtime_mode.status_text()
+        _notice = runtime_mode.mode_notice()
+        if _notice:
+            _mode_tip += '\n' + _notice
+        self.tooltips.append(ToolTip(self, self.mode_badge, _mode_tip))
+        for w in (self.brand_wrap, brand, self.mode_badge):
             # 拖动是窗口手势，标题栏和字标都能拖。
             w.bind('<Button-1>', self._drag_start, add='+')
             w.bind('<B1-Motion>', self._drag_move, add='+')
         bar.bind('<Button-1>', self._drag_start, add='+')
         bar.bind('<B1-Motion>', self._drag_move, add='+')
         if self.pane == 'set':
-            tk.Label(bar, text='设置', bg=c['bg'], fg=c['t3'],
+            tk.Label(bar, text='设置', bg=hi, fg=c['t3'],
                      font=self.f_body).pack(side='left', padx=(self.px(6), 0))
 
     def build_list_view(self, master):
@@ -1294,15 +1314,6 @@ class App(object):
         chain[(i + step) % len(chain)].focus_set()
         return 'break'
 
-    def _focus_brand(self):
-        """浮层收起后焦点还给入口：右上角的「设置 / ←」。"""
-        w = getattr(self, 'pane_btn', None)
-        if w is not None and w.winfo_exists():
-            try:
-                w.focus_set()
-            except Exception:
-                pass
-
     def dialog(self, title, body, buttons, extra=None):
         """自绘模态弹框：动词按钮、焦点默认落在最后一个（安全）按钮、Esc = 安全按钮。
 
@@ -1393,11 +1404,20 @@ class App(object):
         icon_px = self.px(self.skin.metrics.get('icon', 16))
         pad_l = self.px(14)
         gap = self.px(10)
+        # v2.19.0：插件本身可用、但开关落在管理员专属键上（小飞机 / 游戏
+        # 加加联动）：普通模式下置灰并写明原因，开关显示守护 overlay 后的
+        # 实际值 False，不能出现「显示开着、实际不执行」。
+        locked, lock_why, lock_label = plugin_switch_lock(entry)
         # v2.15.0 状态点：开关说「你要不要」，点说「现在到底跑没跑」。
+        # v2.19.0 起 needs_admin / 开关被锁的行不画点，状态由行尾文案说。
+        # v2.21.0 恢复三档：off 档判定照跑，只是不画。
         dot_mode = self.plugin_dot
-        dot = plugin_dot_state(entry, self.runtime_state.get(entry.id),
-                               self.vars[entry.id].get()) \
-            if dot_mode != 'off' else None
+        dot = None
+        if (dot_mode != 'off'
+                and entry.status != plugin_host.STATUS_NEEDS_ADMIN
+                and not locked):
+            dot = plugin_dot_state(entry, self.runtime_state.get(entry.id),
+                                   self.vars[entry.id].get())
         dot_col = plugin_dot_color(c, dot) if dot else None
         # 角标档的关闭态不挂：图标本身就是灰的（t2×0.84），灰点贴上去只差
         # 一档亮度，7px 也分不开；开关已经把「这行是关的」说清楚了。
@@ -1417,10 +1437,15 @@ class App(object):
         # （设计稿 .p-row .hint 的位置），展开后来源行再写全。
         ver_lbl = None
         dotv = None
-        ver_w = self.px(44) if getattr(entry, 'version', '') else 0
+        needs_admin = entry.status == plugin_host.STATUS_NEEDS_ADMIN
+        # 「需管理员，已跳过」/「普通用户模式不可用」比版本号长，占宽按文案给；
+        # 这是状态说明，不能只在悬停提示里说，否则用户会以为插件坏了。
+        ver_w = self.px(118) if locked else (
+            self.px(98) if needs_admin else (
+                self.px(44) if getattr(entry, 'version', '') else 0))
         # 行内档的点槽 16px（5+6+5）从行尾 px(24) 的冗余里借 10px 出来：
         # 名称列 310→300，最长的「关机清理回收站」约 91px，仍然宽裕。
-        # 另外两档不占宽，name_w 保持原样。
+        # 角标 / 不显示两档不占宽，name_w 保持原样。
         dot_slot = self.px(10) if (dot_mode == 'row' and ver_w) else 0
         name_w = max(self.px(40), row_w - name_x - tail - tail_gap
                      - sw_w - self.px(24) - ver_w - dot_slot)
@@ -1438,9 +1463,16 @@ class App(object):
                 ver_fg = c['fg']
             elif dot == 'off':
                 ver_fg = c['t4']
-            ver_lbl = tk.Label(row, text='v%s' % entry.version,
-                               bg=self.row_base, fg=ver_fg,
-                               font=self.f_small, anchor='e')
+            ver_lbl = tk.Label(
+                row,
+                text=('需管理员，已跳过' if needs_admin else (
+                    lock_label if locked else 'v%s' % entry.version)),
+                bg=self.row_base,
+                fg=(c['t3'] if (needs_admin or locked) else ver_fg),
+                font=self.f_small, anchor='e')
+            if locked:
+                self.tooltips.append(ToolTip(self, ver_lbl,
+                                             lock_why or lock_label))
             ver_x = (row_w - self.px(10) - tail - tail_gap - sw_w
                      - self.px(6))
             row.create_window(ver_x, rh // 2, window=ver_lbl, anchor='e')
@@ -1455,7 +1487,7 @@ class App(object):
         sw.set_bg(self.row_base)
         row.create_window(row_w - self.px(10) - tail - tail_gap,
                           rh // 2, window=sw, anchor='e')
-        if self.readonly:
+        if self.readonly or needs_admin or locked:
             sw.set_enabled(False)
         self.switches[entry.id] = sw
 
@@ -1486,7 +1518,7 @@ class App(object):
         kids = [icon, name, sw]
         if ver_lbl is not None:
             kids.append(ver_lbl)
-        if dot_mode == 'row' and dot:
+        if dot:
             kids.append(dotv)
         self.bind_row_hover(row, kids, None)
         return row, rh
@@ -1531,7 +1563,6 @@ class App(object):
         self.inline_open = entry.id if opening else None
         if not opening or self.inline_full != entry.id:
             self.inline_full = None
-        self.close_plugin_settings()
         self.rebuild()
 
     def toggle_inline_full(self, entry):
@@ -1590,6 +1621,11 @@ class App(object):
         ver = (getattr(entry, 'version', '') or '').strip()
         src_parts.append('版本 v' + ver if ver else '版本未知')
         src_parts.append('发布者：' + (pub or '未声明（来源不明）'))
+        # v2.19.1：权限行同时说清管理员令牌要求。manifest 的 requires_admin
+        # 与当前令牌无关——这里展示的是插件自己的声明，不是运行时状态；
+        # 运行中是否放行由行尾状态点 / 「需管理员，已跳过」负责。
+        src_parts.append('需要管理员权限' if getattr(entry, 'requires_admin', False)
+                         else '不需要管理员权限')
         if perms:
             labels = [plugin_package.PERMISSION_LABELS.get(p, p + '（未登记）')
                       for p in perms[:4]]
@@ -1632,14 +1668,19 @@ class App(object):
     def build_inline_item(self, master, entry, spec, cfg, bg):
         """极简档行内展开的一行（设计稿 .p-item：30 高、标签左、值右）。
 
-        和浮层版 `build_setting_row` 的差别只有排版：不写第二行说明
+        行内版设置行：不写第二行说明
         （hint 收进 Tooltip），开关用 30×16 的小号。这样 4 项设置只占
         120 px，展开时窗口不会一下子顶到屏幕上沿——旧版每项 60+ px，
         展开后窗口从 409 长到 969，直接把点中的那一行顶走。
         """
         c = dict(self.colors)
         c['bg'] = bg
-        ro = self.readonly
+        allowed, why = runtime_mode.setting_allowed(spec['key'])
+        ro = self.readonly or not allowed or \
+            entry.status == plugin_host.STATUS_NEEDS_ADMIN
+        hint = spec.get('hint') or ''
+        if not allowed:
+            hint = (hint + ' · ' + why) if hint else why
         row = tk.Frame(master, bg=bg, height=self.px(30))
         row.pack(fill='x', padx=(self.px(14), self.px(32)))
         row.pack_propagate(False)
@@ -1647,8 +1688,8 @@ class App(object):
                       fg=(c['t3'] if ro else c['fg']), font=self.f_body,
                       anchor='w')
         lb.pack(side='left', fill='y')
-        if spec.get('hint'):
-            self.tooltips.append(ToolTip(self, lb, spec['hint']))
+        if hint:
+            self.tooltips.append(ToolTip(self, lb, hint))
 
         typ = spec['type']
         if typ == 'bool':
@@ -1836,49 +1877,6 @@ class App(object):
             row.value_label = val
             return row
 
-        def radio_line(text, value, on, command, disabled=False):
-            """设计稿 .p-radio：13 px 圆圈 + 居中 7 px 实心点。
-
-            皮肤与明暗都走这一种行：圆圈比「● / ○」字符轻，也不会因
-            字体不同而错位（字符方案在 125% 缩放下大小不一）。
-            """
-            row = row_box()
-            rad = tk.Canvas(row, width=self.px(13), height=self.px(13),
-                            bg=bg, highlightthickness=0, bd=0)
-            rad.pack(side='left', padx=(pad_l, self.px(10)))
-            # v2.15.0 B 案：选中圈（环 + 点）吃强调色。
-            ring = c['t4'] if not on else c['inv']
-            rad.create_oval(0.5, 0.5, self.px(13) - 0.5, self.px(13) - 0.5,
-                            outline=ring, width=1)
-            if on:
-                ins = self.px(3)
-                rad.create_oval(ins, ins, self.px(13) - ins,
-                                self.px(13) - ins, fill=c['inv'], outline='')
-            lb = tk.Label(row, text=text, bg=bg,
-                          fg=(c['t3'] if disabled else c['fg']),
-                          font=self.f_body, anchor='w')
-            lb.pack(side='left', fill='y')
-            # v2.15.0 B 案：「当前」吃强调色。非选中行的性能标签（最省 /
-            # 均衡）仍是 t3——它只是说明，不该抢。
-            val_fg = c['danger'] if disabled else (c['inv'] if on else c['t3'])
-            val = tk.Label(row, text=value, bg=bg, fg=val_fg,
-                           font=mono, anchor='e', padx=pad_r)
-            val.pack(side='right', fill='y')
-            if command is not None and not disabled:
-                for w in (row, rad, lb, val):
-                    w.configure(cursor='hand2')
-                    w.bind('<ButtonRelease-1>', lambda e: command())
-                    w.bind('<Enter>', lambda e: [x.configure(bg=c['hover'])
-                                                 for x in (row, lb, val)],
-                           add='+')
-                    w.bind('<Leave>', lambda e: [x.configure(bg=bg)
-                                                 for x in (row, lb, val)],
-                           add='+')
-                self._keyboard(row, command)
-                self._set_focusables.append(row)
-            tk.Frame(wrap, bg=c['line'], height=1).pack(fill='x')
-            return row
-
         def seg_row(label, options, cur_key, command):
             """`标签 … [ 选项 | 选项 ]` 一行：明暗与窗口大小共用。
 
@@ -1906,26 +1904,22 @@ class App(object):
             return row
 
         group('外观')
-        for item in skins.catalog(BASE):
-            if item['reason'] == 'api':
-                radio_line(item['name'], '需要更新', False, None, disabled=True)
-                continue
-            sk_ = item['skin']
-            cur = sk_.id == self.skin.id
-            radio_line(sk_.name, '当前' if cur else sk_.perf_label, cur,
-                       lambda i=sk_.id: self.set_skin(i))
-        line('从文件安装皮肤…', '.wbskin / .zip', self.on_install_skin)
+        # v2.23.0：皮肤 = 整块面板。默认面板内置三套配色（默认/暖灰/冷蓝），
+        # 共用同一套骨架与尺寸；换风格靠将来整块换面板，不再有 .wbskin 清单
+        # 与「从文件安装」入口。ui_skin 现存的旧皮肤 id 由 resolve 回落默认。
+        seg_row('配色', tuple((p['id'], p['name']) for p in skins.BUILTIN),
+                self.skin.id, self.set_skin)
 
-        # v2.12.1：明暗（黑/白）必须在设置页里就能选。之前只在「外观与皮肤…」
-        # 浮层里有，用户进了极简设置页只能看到白色，等于黑色入口消失了。
-        seg_row('明暗', (('system', '跟随系统'), ('light', '浅色'),
-                         ('dark', '深色')),
+        # v2.12.1：明暗（黑/白）必须在设置页里就能选。
+        # v2.19.5：砍掉「跟随系统」，只留浅/深两档——探出来的值本来也不准。
+        seg_row('明暗', (('light', '浅色'), ('dark', '深色')),
                 self.appearance_pref, self.set_theme)
         # v2.12.0：窗口大小三档。和明暗同一排法，选完按新倍率重建当前页。
         seg_row('窗口大小', tuple((k, lab) for k, lab, _z in UI_SIZES),
                 self.ui_size, self.set_ui_size)
         # v2.15.0：状态点挂法。默认「行内」，多数人不用进这一页；
         # 「不显示」留着——有人就是不要任何额外的点。
+        # v2.20.0 曾删掉这行，v2.21.0 按用户要求恢复。
         seg_row('插件状态点', (('row', '行内'), ('badge', '角标'),
                              ('off', '不显示')),
                 self.plugin_dot, self.set_plugin_dot)
@@ -1939,8 +1933,25 @@ class App(object):
                      command=self.on_boot_toggle)
         bsw.set_bg(bg)
         bsw.pack(side='right', padx=pad_r)
+        # v2.19.0 回归修复：on_boot_toggle 从 self.switches['boot'] 取控件，
+        # 这里以前只把它塞进焦点链，真实点击时取不到就 return，HKCU Run
+        # 既不写也不删（VM 实测）。开关必须和其它两个开关一样登记。
+        self.switches['boot'] = bsw
         self._set_focusables.append(bsw)
-        tk.Frame(wrap, bg=c['line'], height=1).pack(fill='x')
+        boot_sep = tk.Frame(wrap, bg=c['line'], height=1)
+        boot_sep.pack(fill='x')
+        # 查询失败/自启项失效不能显示成「没开」：原因直接写在开关下面。
+        # 标签常驻（空时隐藏），切换成功后 _set_boot_reason 原地刷新，
+        # 「已失效」会立即消失，不必关掉面板再开一次。
+        self.boot_note = tk.Label(
+            wrap, text=self.boot_reason or '', bg=bg, fg=c['t3'],
+            font=self.f_small, anchor='w', justify='left',
+            wraplength=self.px(330))
+        self._boot_note_pack = dict(
+            fill='x', padx=pad_l, pady=(self.px(2), self.px(4)),
+            after=boot_sep)
+        if self.boot_reason:
+            self.boot_note.pack(**self._boot_note_pack)
         for key, text, var, cmd in (
                 ('tray', '启动后收进托盘', self.tray_var, self.on_tray_toggle),
                 ('notify', '游戏结束提示', self.notify_var,
@@ -1958,7 +1969,8 @@ class App(object):
         # 以前这一行只会说「守护没在运行」——用户看得到问题，却没有解决它的
         # 入口（启动藏在二级菜单里，默认还收进托盘）。状态和「能怎么办」
         # 放同一行：看到问题的地方就是能下手的地方。
-        snap0 = guard_snapshot(self.probe)
+        snap0 = self._snap_cached()
+        self._snap_wake.set()      # 进页面立刻让后台重采一拍，别等下一个 2 s
         self.set_guard = None
 
         def guard_line(snap):
@@ -1998,6 +2010,36 @@ class App(object):
                      wraplength=self.px(250)).pack(
                 fill='x', padx=pad_l, pady=(0, self.px(4)))
 
+        group('运行环境')
+        # 真实权限只看令牌（win_env.is_admin），启动模式看 --mode；
+        # 两者不一致时给出人话说明，不让用户从「开关为什么灰了」去猜。
+        line('当前权限', runtime_mode.status_text(), accent=True)
+        line('启动模式', runtime_mode.intent_text())
+        line('数据目录', '用户目录' if runtime_mode.is_user() else '程序目录',
+             self.on_data_dir)
+        _log_row = line('日志写入', '写入失败' if self.log_fail else '正常',
+                        self.on_log)
+        self.log_state_lbl = _log_row.value_label
+        _notice = runtime_mode.mode_notice()
+        if _notice:
+            tk.Label(wrap, text=_notice, bg=bg, fg=c['t3'],
+                     font=self.f_small, anchor='w', justify='left',
+                     wraplength=self.px(330)).pack(
+                fill='x', padx=pad_l, pady=(0, self.px(4)))
+        if not runtime_mode.is_user():
+            if runtime_mode.token_admin():
+                # 高完整性级别进程 Popen 出来的子进程会继承管理员令牌：
+                # 既不能可靠降级，就不给这个入口，避免「标题写着普通模式、
+                # 实际仍以管理员运行」的伪降级。安装器已建好开始菜单快捷方式。
+                tk.Label(wrap, text=('需要普通用户模式时，请从开始菜单打开'
+                                     '「WBOX 设置（普通用户）」。'),
+                         bg=bg, fg=c['t3'], font=self.f_small, anchor='w',
+                         justify='left', wraplength=self.px(330)).pack(
+                    fill='x', padx=pad_l, pady=(0, self.px(4)))
+            else:
+                # 未提权进程本来就是标准用户令牌，Popen 不会造成伪降级。
+                line('以普通用户模式重新打开', '', self.on_open_user_mode)
+
         group('内核')
         line('游戏检测间隔', '%d 毫秒' % int(cfg.get('poll_idle_ms') or 2000))
         line('日志保留', '30 天')
@@ -2023,332 +2065,62 @@ class App(object):
             except Exception:
                 pass
 
-    def open_skin_settings(self):
-        """皮肤面板：卡片列所有皮肤 + 明暗分段 + 安装/卸载。
-
-        与插件设置浮层同一套规矩：无标题栏浮层、topmost、点外部收起。
-        点皮肤立即换（不等「保存」），换完面板留在原地——用户可以连着试两套再决定。
-        内容超屏时走 Canvas 视口滚轮，不截断（v2.9.0 对齐设计稿）。
-        """
-        if getattr(self, 'skin_win', None) and self.skin_win.winfo_exists():
-            self.place_skin_settings()
-            return
-        self.close_plugin_settings()
-        c = self.colors
-        win = tk.Toplevel(self.root)
-        win.wm_overrideredirect(True)
-        win.configure(bg=c['line'])
-        win.resizable(False, False)
-        try:
-            win.wm_attributes('-topmost', True)
-        except Exception:
-            pass
-        if self.probe:
-            try:
-                win.attributes('-alpha', 0.0)
-            except Exception:
-                pass
-        c = self.popup_colors('pop_base')
-        outer = tk.Frame(win, bg=c['line'], padx=1, pady=1)
-        outer.pack(fill='both', expand=True)
-        cv = tk.Canvas(outer, bg=c['bg'], highlightthickness=0, bd=0)
-        cv.pack(fill='both', expand=True)
-        body = tk.Frame(cv, bg=c['bg'])
-        self.skin_win, self.skin_body, self.skin_outer = win, body, outer
-        self.skin_canvas = cv
-        self.skin_window_id = cv.create_window(0, 0, window=body, anchor='nw')
-        self.build_skin_list(body)
-        self.place_skin_settings()
-        win.bind('<Escape>', lambda e: self.close_skin_settings())
-        self._pop_in(win)
-
-    def _draw_skin_thumb(self, cv, st, w, h):
-        """112×63 迷你窗口缩略图：全部用该皮肤自己的 token 画，不用截图。"""
-        s = w / 112.0
-        cv.create_rectangle(0, 0, w, h, fill=st['glass'], width=0)
-        for i in range(3):
-            x = (10 + i * 8) * s
-            cv.create_oval(x - 2 * s, 6 * s, x + 2 * s, 10 * s,
-                           fill=st['t3'], width=0)
-        round_rect(cv, w - 30 * s, 5 * s, w - 10 * s, 11 * s, 3 * s,
-                   fill=st['fill_2'], width=0)
-        cv.create_line(0, 17 * s, w, 17 * s, fill=st['hair'])
-        for i, y in enumerate((25, 41)):
-            yy = y * s
-            round_rect(cv, 10 * s, yy, w * 0.5, yy + 7 * s, 3 * s,
-                       fill=st['t2'] if i == 0 else st['t3'], width=0)
-            on = i == 0
-            tx0, tx1 = w - 34 * s, w - 10 * s
-            round_rect(cv, tx0, yy - 1 * s, tx1, yy + 9 * s, 5 * s,
-                       fill=st['on'] if on else st['switch_off'], width=0)
-            kx = tx1 - 5 * s if on else tx0 + 5 * s
-            cv.create_oval(kx - 4 * s, yy, kx + 4 * s, yy + 8 * s,
-                           fill=st['on_knob'] if on else st['knob'], width=0)
-
-    def build_skin_list(self, body):
-        c = self.colors
-        chain = []
-        tk.Frame(body, height=self.px(6), bg=c['bg']).pack(fill='x')
-        tk.Label(body, text='外观', bg=c['bg'], fg=c['t3'], font=self.f_small,
-                 anchor='w').pack(fill='x', padx=self.px(14))
-        for item in skins.catalog(BASE, log=self.note):
-            chain.append(self._skin_card(body, item))
-        tk.Label(body, text='明暗', bg=c['bg'], fg=c['t3'], font=self.f_small,
-                 anchor='w').pack(fill='x', padx=self.px(14),
-                                  pady=(self.px(8), 0))
-        seg = tk.Frame(body, bg=c['bg'])
-        seg.pack(fill='x', padx=self.px(14), pady=(self.px(4), self.px(6)))
-        for key, label in (('system', '跟随系统'), ('light', '浅色'),
-                           ('dark', '深色')):
-            chain.append(self.capsule_button(
-                seg, label, lambda k=key: self.on_pick_appearance(k),
-                primary=(self.appearance_pref == key)))
-            chain[-1].pack(side='left', padx=(0, self.px(6)))
-        # v2.12.0：窗口大小。三段与明暗同一种胶囊，默认「小」= 升级前的尺寸。
-        tk.Label(body, text='窗口大小', bg=c['bg'], fg=c['t3'],
-                 font=self.f_small, anchor='w').pack(
-                     fill='x', padx=self.px(14), pady=(self.px(8), 0))
-        size_seg = tk.Frame(body, bg=c['bg'])
-        size_seg.pack(fill='x', padx=self.px(14),
-                      pady=(self.px(4), self.px(6)))
-        for key, label, _zoom in UI_SIZES:
-            chain.append(self.capsule_button(
-                size_seg, label, lambda k=key: self.on_pick_ui_size(k),
-                primary=(self.ui_size == key)))
-            chain[-1].pack(side='left', padx=(0, self.px(6)))
-        self.sep(body)
-
-        act = tk.Frame(body, bg=c['bg'], padx=self.px(14), pady=self.px(8))
-        act.pack(fill='x')
-        install = tk.Label(act, text='安装皮肤（.wbskin / .zip）…', bg=c['bg'],
-                           fg=c['t2'], font=self.f_small, cursor='hand2')
-        install.pack(side='left')
-        for ev, col in (('<Enter>', c['fg']), ('<Leave>', c['t2'])):
-            install.bind(ev, lambda e, x=col: e.widget.configure(fg=x))
-        install.bind('<Button-1>', lambda e: self.on_install_skin())
-        self._keyboard(install, self.on_install_skin)
-        chain.append(install)
-        # 内置皮肤在磁盘上没有目录，不给「卸载」；用户装的才给
-        if not self.skin.builtin:
-            unins = tk.Label(act, text='卸载此皮肤', bg=c['bg'], fg=c['danger'],
-                             font=self.f_small, cursor='hand2')
-            unins.pack(side='right')
-            unins.bind('<Button-1>', lambda e: self.on_uninstall_skin())
-            self._keyboard(unins, self.on_uninstall_skin)
-            chain.append(unins)
-        if getattr(self, 'skin_win', None) is not None:
-            self._set_chain(self.skin_win, chain)
-
-    def _skin_card(self, body, item):
-        """一张皮肤卡：缩略图 + 名称/性能pill + 来源·版本·描述 + 当前勾。
-
-        reason='api' 的卡画「需要更新」pill、缩略图灰化、点了不生效
-        （SKIN-SPEC §10：api 过新的皮肤要露出来告诉用户升级，不能装死）。
-        """
-        c = self.colors
-        skin = item['skin']
-        too_new = item['reason'] == 'api'
-        on = skin is not None and skin.id == self.skin.id
-        row = tk.Frame(body, bg=c['bg'],
-                       cursor='arrow' if too_new else 'hand2')
-        row.pack(fill='x', padx=self.px(10), pady=self.px(3))
-        card = tk.Frame(row, bg=c['bg'], padx=self.px(10), pady=self.px(8),
-                        highlightbackground=c['fg'] if on else c['hair'],
-                        highlightcolor=c['fg'] if on else c['hair'],
-                        highlightthickness=self.px(2) if on else 1)
-        card.pack(fill='x')
-        tw, th = self.px(112), self.px(63)
-        thumb = tk.Canvas(card, width=tw, height=th, bg=c['bg'],
-                          highlightthickness=0, bd=0)
-        thumb.pack(side='left')
-        if skin is not None:
-            st = skin.tokens(self.theme)
-        else:
-            st = dict(self.tok)
-            st.update(fg=st['t3'], t2=st['t4'], t3=st['t4'],
-                      on=st['switch_off'], on_knob=st['knob'])
-        self._draw_skin_thumb(thumb, st, tw, th)
-        if on:
-            Glyph(card, self, 'check', size=self.px(16)).pack(
-                side='right', padx=(self.px(6), 0))
-        txt = tk.Frame(card, bg=c['bg'])
-        txt.pack(side='left', fill='both', expand=True, padx=(self.px(12), 0))
-        head = tk.Frame(txt, bg=c['bg'])
-        head.pack(fill='x')
-        tk.Label(head, text=item['name'], bg=c['bg'],
-                 fg=c['fg'] if not too_new else c['t3'],
-                 font=self.f_body, anchor='w').pack(side='left')
-        # 性能标签是硬要求（SKIN-SPEC 5）：用户有权知道这套皮肤贵不贵
-        pill = '需要更新' if too_new else skin.perf_label
-        tk.Label(head, text=pill, bg=c['fill'],
-                 fg=c['danger'] if too_new else c['t2'],
-                 font=self.f_small, padx=self.px(6), pady=self.px(1)).pack(
-                     side='left', padx=(self.px(8), 0))
-        if too_new:
-            sub = '要求 api %d，当前面板只支持 api %d · 更新面板后可用' % (
-                item['api'], skins.API_VERSION)
-        else:
-            sub = '%s · v%s · %s' % ('内置' if item['builtin'] else '第三方',
-                                    item['version'], item['description'])
-        tk.Label(txt, text=sub, bg=c['bg'], fg=c['t3'], font=self.f_small,
-                 anchor='w', justify='left', wraplength=self.px(330)).pack(
-                     fill='x', pady=(self.px(4), 0))
-        if too_new:
-            def reject(e, it=item):
-                self.note('皮肤 %s 要求 api %d（当前 %d），未启用'
-                          % (it['id'], it['api'], skins.API_VERSION))
-            for w in (row, card, thumb, txt, head) + tuple(head.winfo_children()):
-                w.bind('<Button-1>', reject)
-            self._keyboard(row, lambda it=item: reject(None, it))
-            return row
-        for w in (row, card, thumb, txt, head) + tuple(head.winfo_children()):
-            w.bind('<Button-1>', lambda e, d=item['id']: self.on_pick_skin(d))
-        self._keyboard(row, lambda d=item['id']: self.on_pick_skin(d))
-        if not on:
-            card.bind('<Enter>', lambda e: card.configure(
-                highlightbackground=c['t3']))
-            card.bind('<Leave>', lambda e: card.configure(
-                highlightbackground=c['hair']))
-        return row
-
-    def on_pick_skin(self, skin_id):
-        self.set_skin(skin_id)
-        self.refresh_skin_list()
-
-    def on_pick_appearance(self, key):
-        self.set_theme(key)
-        self.refresh_skin_list()
-
-    def on_pick_ui_size(self, key):
-        """点窗口大小：set_ui_size 内部重建，皮肤面板随 rebuild 一起刷新。"""
-        self.set_ui_size(key)
-
-    def refresh_skin_list(self):
-        """换完皮肤后重建面板内容：勾要跟着走，配色也是新的。"""
-        body = getattr(self, 'skin_body', None)
-        if not (body and body.winfo_exists()):
-            return
-        for w in list(body.winfo_children()):
-            w.destroy()
-        self.build_skin_list(body)
-        try:
-            self.skin_outer.configure(bg=self.colors['line'])
-            self.skin_win.configure(bg=self.colors['line'])
-            if self.skin_canvas is not None:
-                self.skin_canvas.configure(bg=self.colors['bg'])
-        except Exception:
-            pass
-        self.place_skin_settings()
-
-    def on_install_skin(self):
-        while True:
-            path = filedialog.askopenfilename(
-                title='选择皮肤文件', parent=self.parent(),
-                # v2.15.0：.wbskin 本身就是 zip，包里多出来的这个后缀只是
-                # 品牌；作者直接用 .zip 分发很自然，别逼他改名或切「所有文件」。
-                filetypes=[('皮肤包', '*.wbskin *.zip'),
-                           ('所有文件', '*.*')])
-            if not path:
-                return
-            try:
-                skin = skin_package.install_zip(path, BASE, overwrite=False,
-                                                log=self.note)
-                break
-            except Exception as e:
-                # 拒绝原因已由 skin_package 记进日志（skin.reject reason=…）
-                if not self.dialog('未能安装',
-                                   '皮肤没能安装：%s\n'
-                                   '请确认文件完整后重试，或换一个文件。' % e,
-                                   [('重新选择', True), ('关闭', False)]):
-                    return
-        self.set_skin(skin.id)
-        self.refresh_skin_list()
-        self.dialog('已安装', '皮肤「%s」已装好并启用。' % skin.name,
-                    [('好', True)])
-
-    def on_uninstall_skin(self):
-        if self.skin.builtin:
-            return
-        if not self.confirm('卸载皮肤',
-                            '卸载「%s」后外观会回到极简。要卸载吗？' % self.skin.name,
-                            '卸载'):
-            return
-        sid = self.skin.id
-        while True:
-            try:
-                skin_package.remove_skin(sid, BASE)
-                break
-            except Exception as e:
-                self.note('卸载皮肤失败：%r' % e)
-                if not self._error('未能卸载',
-                                   '皮肤没能卸载：%s\n请稍后重试，详情可查看日志。' % e,
-                                   can_retry=True):
-                    return
-        self.set_skin(skins.FALLBACK_ID)
-        self.refresh_skin_list()
-
-    def place_skin_settings(self):
-        """贴字标下方、左沿对齐展开；内容超屏改滚轮，不截断卡片。"""
-        win = getattr(self, 'skin_win', None)
-        body = getattr(self, 'skin_body', None)
-        cv = getattr(self, 'skin_canvas', None)
-        if not (win and body and win.winfo_exists()):
-            return
-        win.update_idletasks()
-        lx, ly, sw, sh = work_area()
-        w = min(self.px(600), max(self.px(260), sw - self.px(20)))
-        need_h = body.winfo_reqheight() + 2
-        anchor = self.brand_wrap if (self.brand_wrap and
-                                     self.brand_wrap.winfo_exists()) else self.root
-        ax, ay = anchor.winfo_rootx(), anchor.winfo_rooty()
-        x = max(lx + self.px(8), min(ax, lx + sw - w - self.px(8)))
-        below = ay + anchor.winfo_height() + self.px(4)
-        avail = max(self.px(160), ly + sh - below - self.px(8))
-        h = min(need_h, self.px(560), avail)
-        win.geometry('%dx%d+%d+%d' % (w, h, x, below))
-        if cv is not None and self.skin_window_id is not None:
-            cv.itemconfigure(self.skin_window_id, width=w - 2)
-            win.update_idletasks()
-            cv.configure(scrollregion=(0, 0, w - 2, body.winfo_reqheight()))
-            self._bind_wheel(cv, body)
-        try:
-            win.lift()
-            win.wm_attributes('-topmost', True)
-        except Exception:
-            pass
-
-    def close_skin_settings(self):
-        win = getattr(self, 'skin_win', None)
-        if win is not None:
-            self.cancel_tween(('pop', id(win)))
-        self.skin_win = None
-        self.skin_canvas = None
-        self.skin_window_id = None
-        if win is not None:
-            try:
-                win.destroy()
-            except Exception:
-                pass
-        self._focus_brand()
-
-    def on_uninstall_from_popup(self, entry):
-        """浮层里的卸载：先收浮层，再走原来的确认流程（含备份）。"""
-        self.close_plugin_settings()
-        self.on_delete_plugin(entry)
-
-    # ---- 行为 ----
     def parent(self):
         # 弹框一律挂主窗口：浮层是无标题栏 Toplevel，挂它一旦关闭弹框会跟着没
         return self.root
 
+    # ---- 守护快照：后台采样，UI 只读缓存（v2.19.4） ----
+    def _snap_start(self):
+        """起采样线程（只起一次）。UI 线程此后不再直接读心跳管道。"""
+        if not self._snap_async or self._snap_thread is not None:
+            return
+        self._snap_stop.clear()
+        t = threading.Thread(target=self._snap_loop, name='wbox-snap',
+                             daemon=True)
+        self._snap_thread = t
+        t.start()
+
+    def _snap_loop(self):
+        """每 2 秒采一次；_snap_wake 让刚点开设置 / 刚点启停立刻重采。"""
+        while not self._snap_stop.is_set():
+            try:
+                snap = guard_snapshot(False)
+            except Exception:
+                snap = None
+            if snap is not None and not self._snap_stop.is_set():
+                with self._snap_lock:
+                    self._snap = snap
+                    self._snap_seq += 1
+            self._snap_wake.wait(2.0)
+            self._snap_wake.clear()
+
+    def _snap_shutdown(self):
+        self._snap_stop.set()
+        self._snap_wake.set()
+
+    def _snap_cached(self):
+        """最近一次快照，永不阻塞。同步模式（离线测试）照旧现取一次。"""
+        if not self._snap_async:
+            return guard_snapshot(self.probe)
+        with self._snap_lock:
+            snap = self._snap
+        return snap if snap is not None else _SNAP_WAIT
+
     def refresh(self):
-        # 一次心跳只开一次管道（400 ms 预算）：设置页三行、启停按钮、托盘
-        # 监控全部吃同一份快照，各连一次会肉眼看得出迟钝。
-        snap = guard_snapshot(self.probe)
-        self._sync_set_guard(snap)
-        self._tray_watch()
+        # 400 ms 预算的管道读已经挪到 _snap_loop：这里只把缓存抄进三行标签。
+        # 500 ms 一跳，比采样快，用户看到的滞后最多半拍；seq 没变就什么都不做，
+        # 免得每跳都去 configure 同一段文字（Tk 每次 configure 都会触发重绘）。
+        snap = self._snap_cached()
+        if self._snap_seq != self._snap_applied:
+            self._snap_applied = self._snap_seq
+            self._sync_set_guard(snap)
+        # 托盘气泡要的是"游戏结束这一拍"，2 秒一次足够；别跟着 500 ms 跳。
+        now = time.time()
+        if now - self._tray_last >= 2.0:
+            self._tray_last = now
+            self._tray_watch()
         if not self.probe:
-            self.root.after(2000, self.refresh)
+            self.root.after(500, self.refresh)
 
     # ---- 设置页上的守护启停 ----
     def _paint_guard_action(self, snap):
@@ -2364,7 +2136,10 @@ class App(object):
         c = self.colors
         run = bool(snap.get('running'))
         want = self._guard_want
-        if run:
+        if snap.get('running') is None:
+            # 第一帧快照还没到：不猜状态，只画一个不可点的占位。
+            text, bgc, fgc = '…', c['fill'], c['t3']
+        elif run:
             text = '停止中…' if want == 'down' else '停止守护'
             bgc, fgc = c['fill'], c['t2']
         elif want == 'up':
@@ -2373,10 +2148,12 @@ class App(object):
             text, bgc, fgc = '启动守护', c['inv'], c['invfg']
         if self.readonly and run:
             fgc = c['t4']              # 只读：停止不可用，别画成可点的样子
+        wait = snap.get('running') is None
         try:
             g['act'].configure(
                 text=text, bg=bgc, fg=fgc,
-                cursor=('arrow' if (self.readonly and run) else 'hand2'))
+                cursor=('arrow' if (wait or (self.readonly and run))
+                        else 'hand2'))
         except Exception:
             pass
 
@@ -2386,7 +2163,10 @@ class App(object):
             return
         c = self.colors
         try:
-            stopping = g['act'].cget('text').startswith('停止')
+            label = g['act'].cget('text')
+            if label == '…':          # 快照还没到，占位按钮不跟着变色
+                return
+            stopping = label.startswith('停止')
             if self.readonly and stopping:
                 return
             if stopping:
@@ -2404,7 +2184,12 @@ class App(object):
         返回 False 表示这一步没做成（用户取消 / 写入失败）：按钮立刻回到
         真实状态，不显示「启动中…」这种没兑现的进行态。
         """
-        run = guard_running()
+        snap = self._snap_cached()
+        run = snap.get('running')
+        if run is None:
+            # 第一帧快照还没到：按钮还是「…」，此时点击没有可信依据，直接忽略。
+            self._snap_wake.set()
+            return
         if run and self.readonly:
             self.dialog('需要管理员权限',
                         '停止守护需要在安装目录里写一个标记文件，当前权限不够。\n'
@@ -2438,15 +2223,17 @@ class App(object):
         if not alive:
             self._guard_want = None
             return
-        snap = guard_snapshot(self.probe)
+        snap = self._snap_cached()
         self._sync_set_guard(snap)
         want = self._guard_want
-        done = (want == 'up' and snap['running']) or \
-               (want == 'down' and not snap['running'])
+        done = (want == 'up' and snap.get('running')) or \
+               (want == 'down' and snap.get('running') is False)
         if done or want is None or tries <= 0:
             self._guard_want = None
             self._sync_set_guard(snap)
             return
+        # 让后台线程立刻重采一拍，下一跳就能看到真实状态
+        self._snap_wake.set()
         self.root.after(600, lambda: self._guard_poll(tries - 1))
 
     def _sync_set_guard(self, snap=None):
@@ -2469,7 +2256,7 @@ class App(object):
         if self._guard_want and time.time() - self._guard_since > 8:
             self._guard_want = None
         if snap is None:
-            snap = guard_snapshot(self.probe)
+            snap = self._snap_cached()
         try:
             g['val'].configure(text=snap['state'])
             g['ev'].configure(text=snap['events'])
@@ -2496,6 +2283,14 @@ class App(object):
         try:
             cfg = load_cfg()
             for entry in self.entries:
+                # 普通用户模式跳过的插件没有实例，也没有可写的 toggle：
+                # 别把它的配置段按默认路径写一遍（会造出假开关）。
+                if entry.status != plugin_host.STATUS_OK:
+                    continue
+                # 当前模式下被管理员键锁住的开关没有可写语义：跳过而不是把
+                # 内存里的展示值 False 落盘——那会抹掉用户原先的管理员配置。
+                if plugin_switch_lock(entry)[0]:
+                    continue
                 plugin_switch_write(entry, cfg, bool(self.vars[entry.id].get()))
             save_cfg(cfg)
             if show_msg:
@@ -2641,6 +2436,44 @@ class App(object):
                 and self.root.state() == 'withdrawn':
             self.tray.balloon('游戏结束', '游戏已全部退出，守护回到空闲待命。')
 
+    def _set_boot_reason(self, reason):
+        """刷新「开机自动启动」下面那行原因；空串表示问题已消失并隐藏。
+
+        v2.19.0：原因（如 HKCU Run 值指向旧 exe）是启动时查的，切换成功后
+        不重查就会一直挂着「已失效」，与实际状态矛盾。
+        """
+        self.boot_reason = reason or ''
+        lbl = getattr(self, 'boot_note', None)
+        if lbl is None:
+            return
+        try:
+            lbl.configure(text=self.boot_reason)
+            if self.boot_reason:
+                if not lbl.winfo_manager():
+                    lbl.pack(**getattr(self, '_boot_note_pack', {'fill': 'x'}))
+            elif lbl.winfo_manager():
+                lbl.pack_forget()
+        except Exception:
+            pass
+
+    def _set_autostart_safe(self, val):
+        """set_autostart 的异常兜底：管理员模式写计划任务可能超时/抛 OSError。
+
+        不能让异常直接冒进 Tk 回调——那样开关视觉状态已经翻过去、落盘却没
+        成功，用户看到的是“开关开了但重启没生效”。统一转成 (rc, 说明)。
+        """
+        try:
+            return set_autostart(val)
+        except Exception as e:
+            return 1, '%r' % (e,)
+
+    def _boot_reason_now(self):
+        """读取真实自启状态的原因；读不到时给出可读说明，不抛到事件循环。"""
+        try:
+            return autostart_detail()[1]
+        except Exception as e:
+            return '未能读取自启状态：%r' % (e,)
+
     def on_boot_toggle(self):
         sw = self.switches.get('boot')
         if not sw:
@@ -2649,7 +2482,7 @@ class App(object):
         self.boot_var.set(val)
         if not self.probe:
             while True:
-                rc, out = set_autostart(val)
+                rc, out = self._set_autostart_safe(val)
                 if rc == 0:
                     break
                 self.note('设置开机自启失败：%s' % out)
@@ -2659,25 +2492,13 @@ class App(object):
                                    can_retry=True):
                     sw.set_value(self.boot_initial)
                     self.boot_var.set(self.boot_initial)
+                    self._set_boot_reason(
+                        '开机自启没能设置：%s' % out)
                     return
             self.boot_initial = val
+            # 写入成功后立刻用真实状态覆盖启动时查到的原因。
+            self._set_boot_reason(self._boot_reason_now())
         self.save_features()
-
-    def on_save(self, show_msg=True):
-        if not self.save_features(show_msg=False):
-            return
-        boot = bool(self.boot_var.get())
-        msg = '设置已保存，无需重启。'
-        if boot != self.boot_initial and not self.probe:
-            rc, out = set_autostart(boot)
-            if rc == 0:
-                self.boot_initial = boot
-                msg += '\n开机自启已' + ('开启' if boot else '关闭') + '。'
-            else:
-                self.note('设置开机自启失败：%s' % out)
-                msg += '\n开机自启没能改成功，可以再试一次。'
-        if show_msg:
-            self.dialog('已保存', msg, [('好', True)])
 
     def on_start(self):
         """启动守护。返回是否真的发出去了（设置页的按钮要据此收「启动中…」）。"""
@@ -2735,6 +2556,26 @@ class App(object):
                 if not self._open_failed('日志', e):
                     return
 
+    def on_data_dir(self):
+        """打开当前模式的数据目录（普通用户模式 = %LOCALAPPDATA%\\WBOX）。"""
+        while True:
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                os.startfile(DATA_DIR)
+                return
+            except Exception as e:
+                if not self._open_failed('数据目录', e):
+                    return
+
+    def on_open_user_mode(self):
+        """以普通用户模式重新打开面板（不提权、不改当前进程权限）。"""
+        ok, why = open_user_settings()
+        if ok:
+            return
+        self.note('以普通用户模式重开失败：%s' % why)
+        self._error('未能打开',
+                    '普通用户模式的面板没能启动。可以重试一次，详情可查看日志。')
+
     def on_diag(self):
         """导出诊断包（v2.13.0 审查项 8）：日志/事件流/配置/插件状态一个 zip。
 
@@ -2767,29 +2608,18 @@ class App(object):
         except Exception as e:
             self._open_failed('诊断包所在文件夹', e)
 
-    def on_guide(self):
-        """打开随安装包分发的《插件开发指南》。
-
-        指南是自包含的单个网页（样式内嵌、不联网），双击即可用系统默认浏览器
-        打开，所以这里直接 os.startfile，不拉起任何浏览器参数。
-        文件缺失说明安装目录被裁剪过（或跑的是源码而非安装版），提示重装即可，
-        不把路径里的技术细节写到界面上（铁律 13：界面上不出现目录名与扩展名）。
-        """
-        path = os.path.join(BASE, 'docs', '插件开发指南.html')
-        if not os.path.isfile(path):
-            self.dialog('指南缺失',
-                        '这台机器上没有找到插件开发指南。'
-                        '重新安装一次就能拿到。', [('好', True)])
-            return
-        while True:
-            try:
-                os.startfile(path)
-                return
-            except Exception as e:
-                if not self._open_failed('指南', e):
-                    return
-
     def on_cfg(self):
+        # v2.19.0：首次运行（用户目录里还没有 config.json）点「编辑配置文件」
+        # 不能必然报打开失败。只在文件不存在时原子创建 {}；已有文件（包括
+        # 坏 JSON）一律不动，绝不为了能打开就把用户配置覆盖掉。
+        ok, why = ensure_cfg_file()
+        if not ok:
+            self.note('创建设置文件失败：%s' % why)
+            self.dialog('无法创建设置文件',
+                        '设置文件还不存在，且无法自动创建：%s\n\n'
+                        '修改任一设置并保存后会自动生成。' % why,
+                        [('好', True)])
+            return
         while True:
             try:
                 os.startfile(CFG)
@@ -2797,22 +2627,6 @@ class App(object):
             except Exception as e:
                 if not self._open_failed('设置文件', e):
                     return
-
-    def on_plugin_dir(self, path):
-        """打开某个插件的目录。只读模式下同样允许：只是浏览，不写任何配置。"""
-        while True:
-            try:
-                if not os.path.isdir(path):
-                    os.makedirs(path)
-                os.startfile(path)
-                return
-            except Exception as e:
-                if not self._open_failed('插件文件夹', e):
-                    return
-
-    def on_plugins_dir(self):
-        """打开插件目录；第一次用时目录可能还不存在，先建出来。"""
-        self.on_plugin_dir(PLUGINS_DIR)
 
     def on_plugin_repo(self):
         """打开官方插件库（GitHub 仓库）。
@@ -2830,34 +2644,6 @@ class App(object):
                 if not self._open_failed('插件库页面', e):
                     return
 
-    def on_rescan(self):
-        """通知守护立即强制重扫（缓存删不掉也不影响，守护会带 force=True）。"""
-        while True:
-            try:
-                failed = []
-                for name in ('games_cache.json', 'rescan_games.flag'):
-                    p = os.path.join(BASE, name)
-                    if os.path.exists(p):
-                        try:
-                            os.remove(p)
-                        except OSError:
-                            failed.append(name)
-                with open(os.path.join(BASE, 'rescan_games.flag'), 'w', encoding='ascii') as f:
-                    f.write('1')
-                msg = ('游戏扫描已开始，列表会自动更新。\n'
-                       '详情可查看日志。')
-                if failed:
-                    msg += '\n\n部分旧缓存没能清掉，不影响这次扫描。'
-                self.dialog('已开始', msg, [('好', True)])
-                return
-            except Exception as e:
-                self.note('重新扫描游戏失败：%r' % e)
-                if not self._error('扫描未完成',
-                                   '游戏扫描没能完成。可以重试，或查看日志了解原因。',
-                                   can_retry=True):
-                    return
-
-    # ---- 插件管理（v2.1.0）：＋ 装 zip 包 / 垃圾桶卸插件 / 通知守护热重载 ----
     def _plugins_readonly_notice(self):
         self.dialog('需要管理员权限',
                     '这项改动需要管理员权限。\n'
@@ -2921,355 +2707,6 @@ class App(object):
             msg += '\n\n旧版本已备份，之后可以找回。'
         self.dialog('安装完成', msg, [('好', True)])
 
-    # ---- 每插件设置弹框 ----
-    def on_plugin_settings(self, entry):
-        """点插件行的滑块：同一插件再点一次收起，换一个插件则切换内容。
-
-        v2.7.0：没有 settings 的插件也开浮层——浮层里至少还有「卸载此插件」。
-        原来这里弹一句「没有可调项」就结束，用户想删这个插件还得去翻插件目录。
-        """
-        if self.probe:
-            return
-        win = self.plugin_win
-        if win and win.winfo_exists():
-            same = (self.plugin_entry is not None
-                    and self.plugin_entry.id == entry.id)
-            self.close_plugin_settings()
-            if same:
-                return
-        self.open_plugin_settings(entry)
-
-    def open_plugin_settings(self, entry):
-        """按 manifest.settings 生成浮层。与皮肤面板互斥，不叠两层浮层。"""
-        c = self.colors
-        # 同一插件因写盘重开（选完路径要按新值重画）时保留「已摊全量」状态，
-        # 否则用户点一次 rp-more、选一次路径就被打回前 3 项。
-        keep = (self.plugin_entry is not None
-                and self.plugin_entry.id == entry.id
-                and self._plugin_expanded)
-        # 只允许一层：先前已经有插件浮层（比如路径选完要按新值重画）就先拆掉，
-        # 否则旧窗会变成没人认领的孤儿 Toplevel，重建时也不会被回收。
-        if self.plugin_win is not None and self.plugin_win.winfo_exists():
-            self.close_plugin_settings()
-        win = tk.Toplevel(self.root)
-        win.wm_overrideredirect(True)
-        win.configure(bg=c['line'])
-        win.resizable(False, False)
-        try:
-            win.wm_attributes('-topmost', True)
-        except Exception:
-            pass
-        if self.probe:
-            try:
-                win.attributes('-alpha', 0.0)
-            except Exception:
-                pass
-        c = self.popup_colors('pop_base')
-        outer = tk.Frame(win, bg=c['line'], padx=1, pady=1)
-        outer.pack(fill='both', expand=True)
-        # 内容放在 Canvas 视口里：装得下时和整块 Frame 无异，装不下时滚轮滚，
-        # 不再把浮层底部（卸载 / 关闭）硬截掉。
-        cv = tk.Canvas(outer, bg=c['bg'], highlightthickness=0, bd=0)
-        cv.pack(fill='both', expand=True)
-        self.plugin_win = win
-        self.plugin_canvas = cv
-        self.plugin_entry = entry
-        self.plugin_anchor = self.plugin_gears.get(entry.id)
-        self._plugin_expanded = bool(keep)
-        self._fill_plugin_body(entry)
-        win.bind('<Escape>', lambda e: self.close_plugin_settings())
-        self._plugin_was_pressed = False
-        win.after(120, self._plugin_watch)
-        self._pop_in(win)
-
-    def _fill_plugin_body(self, entry, expanded=None):
-        """浮层内容：默认前 3 项 + 「全部 N 项设置…」（设计稿 rp-more），
-        点过之后摊全量；卸载与脚注始终在最底，靠滚动可达。"""
-        if expanded is not None:
-            self._plugin_expanded = bool(expanded)
-        cv = self.plugin_canvas
-        if self.plugin_body is not None and self.plugin_body.winfo_exists():
-            self.plugin_body.destroy()
-        c = self.popup_colors('pop_base')
-        body = tk.Frame(cv, bg=c['bg'])
-        self.plugin_body = body
-        self._plugin_window_id = cv.create_window(0, 0, window=body, anchor='nw')
-        self._setting_switches = {}
-
-        head = tk.Frame(body, bg=c['bg'])
-        head.pack(fill='x', padx=self.px(14), pady=(self.px(12), self.px(6)))
-        Glyph(head, self, entry.icon, size=self.px(20)).pack(side='left')
-        tk.Label(head, text=entry.name, bg=c['bg'], fg=c['fg'],
-                 font=self.f_head).pack(side='left', padx=(self.px(10), 0))
-        # v2.12.0：版本号从「几乎看不见的小灰字」改成右侧底片胶囊，并补一行
-        # 接口 / 发布者。用户排查"功能不对"时第一件事就是核对装的是哪一版，
-        # 这行必须能一眼读到，不能靠猜。
-        ver = ('版本 v%s' % entry.version) if entry.version else '版本未知'
-        tk.Label(head, text=ver, bg=c['fill'], fg=c['t2'], font=self.f_small,
-                 padx=self.px(6), pady=self.px(1)).pack(side='right')
-        meta = []
-        if entry.api:
-            meta.append('插件接口 API %d' % entry.api)
-        if entry.publisher:
-            meta.append('发布者 %s' % entry.publisher)
-        if entry.requires_admin and not is_admin():
-            meta.append('需要管理员权限')
-        if meta:
-            tk.Label(body, text=' · '.join(meta), bg=c['bg'], fg=c['t3'],
-                     font=self.f_small, anchor='w', justify='left',
-                     wraplength=self.px(300)).pack(
-                         fill='x', padx=self.px(14), pady=(0, self.px(10)))
-        self.sep(body)
-
-        # 显示值一律走三段合并后的配置：面板显示「开」而守护按默认值跑「关」
-        # 是这套体系里最招人烦的老坑，这里同一个口径。
-        cfg = effective_cfg(entries=self.entries_all)
-        specs = list(entry.settings or [])
-        show = specs if self._plugin_expanded else specs[:3]
-        for spec in show:
-            self.build_setting_row(body, entry, spec, cfg)
-            self.sep(body)
-        if len(specs) > 3:
-            more = tk.Frame(body, bg=c['bg'], cursor='hand2')
-            more.pack(fill='x', padx=self.px(7), pady=(0, self.px(2)))
-            txt = ('收起额外设置' if self._plugin_expanded
-                   else '全部 %d 项设置…' % len(specs))
-            ml = tk.Label(more, text=txt, bg=c['bg'], fg=c['t2'],
-                          font=self.f_small, anchor='w')
-            ml.pack(side='left', padx=self.px(8), pady=self.px(5))
-            for w in (more, ml):
-                w.bind('<Button-1>',
-                       lambda e: self._fill_plugin_body(
-                           entry, not self._plugin_expanded))
-                w.bind('<Enter>', lambda e: [x.configure(bg=c['hover'])
-                                             for x in (more, ml)], add='+')
-                w.bind('<Leave>', lambda e: [x.configure(bg=c['bg'])
-                                             for x in (more, ml)], add='+')
-            self.sep(body)
-
-        # 卸载沉到浮层底部（方案 4）：行尾不再单独挂垃圾桶，
-        # 破坏性操作离手指远一点，误触概率也低。
-        if not self.plugins_ro:
-            del_row = tk.Frame(body, bg=c['bg'], cursor='hand2')
-            del_row.pack(fill='x', padx=self.px(14),
-                         pady=(self.px(4), self.px(2)))
-            del_lbl = tk.Label(del_row, text='卸载此插件', bg=c['bg'],
-                               fg=c['danger'], font=self.f_body, anchor='w')
-            del_lbl.pack(fill='x')
-            for w in (del_row, del_lbl):
-                w.bind('<Button-1>',
-                       lambda e, ent=entry: self.on_uninstall_from_popup(ent))
-            self._keyboard(del_lbl,
-                           lambda ent=entry: self.on_uninstall_from_popup(ent))
-            self.sep(body)
-
-        foot = tk.Frame(body, bg=c['bg'])
-        foot.pack(fill='x', padx=self.px(14), pady=(self.px(9), self.px(12)))
-        tk.Label(foot, text='改动立即生效', bg=c['bg'], fg=c['t3'],
-                 font=self.f_small).pack(side='left')
-        if self.readonly:
-            tk.Label(foot, text='需要管理员权限', bg=c['bg'], fg=c['t3'],
-                     font=self.f_small).pack(side='right')
-        else:
-            close = tk.Label(foot, text='关闭', bg=c['bg'], fg=c['t2'],
-                             font=self.f_small, cursor='hand2')
-            close.pack(side='right')
-            close.bind('<Button-1>', lambda e: self.close_plugin_settings())
-            close.bind('<Enter>', lambda e: close.configure(fg=c['fg']))
-            close.bind('<Leave>', lambda e: close.configure(fg=c['t2']))
-
-        self.place_plugin_settings()
-
-    def place_plugin_settings(self):
-        """右边缘贴行尾箭头、向下展开；下面放不开就向上，仍不行就截到屏幕内。"""
-        win = self.plugin_win
-        body = self.plugin_body
-        if not (win and body and win.winfo_exists()):
-            return
-        win.update_idletasks()
-        lx, ly, sw, sh = work_area()
-        # 设计稿 .row-pop width:296
-        w = min(self.px(296), max(self.px(240), sw - self.px(24)))
-        need_h = body.winfo_reqheight() + 2
-        a = self.plugin_anchor
-        row = None
-        if a is not None and a.winfo_exists():
-            # 浮层贴的是「整行」的下沿（设计稿 top:calc(100% - 4px)），
-            # 挂到行尾滑块上会从行中间长出来，压住同行的名称。
-            row = a.master if isinstance(a.master, tk.Canvas) else None
-            ax, ay = (row or a).winfo_rootx(), (row or a).winfo_rooty()
-            aw, ah = (row or a).winfo_width(), (row or a).winfo_height()
-        else:
-            ax, ay = self.root.winfo_rootx(), self.root.winfo_rooty()
-            aw, ah = 0, 0
-        x = min(ax + aw - w, lx + sw - w - self.px(8))
-        x = max(lx + self.px(8), x)
-        below = ay + ah - self.px(4)
-        avail_below = ly + sh - below - self.px(8)
-        if need_h <= avail_below:
-            y, h = below, need_h
-        else:
-            avail_above = ay - ly - self.px(8)
-            if need_h <= avail_above:
-                y, h = ay - need_h - self.px(6), need_h
-            elif avail_below >= avail_above:
-                y, h = below, max(self.px(140), avail_below)
-            else:
-                h = max(self.px(140), avail_above)
-                y = ay - h - self.px(6)
-        h = min(h, max(self.px(140), sh - self.px(16)))
-        y = max(ly + self.px(8), min(y, ly + sh - h - self.px(8)))
-        win.geometry('%dx%d+%d+%d' % (w, h, x, y))
-        cv = self.plugin_canvas
-        if cv is not None and cv.winfo_exists():
-            cv.itemconfigure(self._plugin_window_id, width=w - 2)
-            win.update_idletasks()
-            cv.configure(scrollregion=(0, 0, w - 2, body.winfo_reqheight()))
-            self._bind_wheel(cv, body)
-            # 路径胶囊的换行在拿到最终宽度后才发生（Configure），内容高度会
-            # 晚于本次 place 变化；scrollregion 不跟着更新就会滚不到底。
-            body.bind('<Configure>', lambda e: cv.configure(
-                scrollregion=(0, 0, w - 2, body.winfo_reqheight())))
-        try:
-            win.lift()
-            win.wm_attributes('-topmost', True)
-        except Exception:
-            pass
-
-    def _plugin_watch(self):
-        """全局左键：按在弹框之外就收起（与皮肤面板同一套判定）。"""
-        win = self.plugin_win
-        if not (win and win.winfo_exists()):
-            return
-        try:
-            u = ctypes.windll.user32
-            u.GetAsyncKeyState.argtypes = [ctypes.c_int]
-            u.GetAsyncKeyState.restype = ctypes.c_short
-            pressed = bool(int(u.GetAsyncKeyState(0x01)) & 0x8000)
-            if pressed and not self._plugin_was_pressed and not self.probe:
-                u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
-                pt = POINT()
-                u.GetCursorPos(ctypes.byref(pt))
-                x, y = pt.x, pt.y
-                pad = self.px(4)
-                mx, my = win.winfo_rootx(), win.winfo_rooty()
-                inside = (mx - pad <= x <= mx + win.winfo_width() + pad and
-                          my - pad <= y <= my + win.winfo_height() + pad)
-                in_anchor = False
-                a = self.plugin_anchor
-                if a is not None and a.winfo_exists():
-                    ax, ay = a.winfo_rootx(), a.winfo_rooty()
-                    in_anchor = (ax <= x <= ax + a.winfo_width() and
-                                 ay <= y <= ay + a.winfo_height())
-                if not inside and not in_anchor:
-                    self.close_plugin_settings()
-                    return
-            self._plugin_was_pressed = pressed
-        except Exception:
-            pass
-        try:
-            win.after(120, self._plugin_watch)
-        except Exception:
-            pass
-
-    def close_plugin_settings(self):
-        win = self.plugin_win
-        if win is not None:
-            self.cancel_tween(('pop', id(win)))
-        self.plugin_win = None
-        self.plugin_body = None
-        self.plugin_canvas = None
-        self._plugin_window_id = None
-        self.plugin_entry = None
-        self.plugin_anchor = None
-        if win is not None:
-            try:
-                if win.winfo_exists():
-                    win.destroy()
-            except Exception:
-                pass
-        self._focus_brand()
-
-    def build_setting_row(self, master, entry, spec, cfg, bg=None):
-        """一行设置：左标题（可带小字说明）+ 右控件。
-
-        bg 给极简档的行内展开用：展开块底色和浮层不同，控件必须跟着换，
-        否则会出现一块白底方片压在灰底上。
-        """
-        c = dict(self.colors)
-        if bg:
-            c['bg'] = bg
-        ro = self.readonly
-        typ = spec['type']
-        if typ == 'path':
-            # 路径行单独排版：主标题一行，路径做成整行灰底胶囊放在下面。
-            # 设计稿 .rp-col 就是这个结构——296 宽的单行里塞不下路径 + 选择按钮。
-            row = tk.Frame(master, bg=c['bg'])
-            row.pack(fill='x', padx=self.px(14), pady=(self.px(9), self.px(9)))
-            tk.Label(row, text=spec['label'], bg=c['bg'],
-                     fg=(c['t3'] if ro else c['fg']), font=self.f_body,
-                     anchor='w').pack(anchor='w')
-            if spec.get('hint'):
-                tk.Label(row, text=spec['hint'], bg=c['bg'], fg=c['t3'],
-                         font=self.f_small, anchor='w', justify='left',
-                         wraplength=self.px(230)).pack(anchor='w')
-            pill = tk.Frame(row, bg=c['inset'])
-            pill.pack(fill='x', pady=(self.px(6), 0))
-            cur = str(cfg_get_path(cfg, spec['key'], '') or '')
-            shown = cur if cur else '留空 → 自动查找'
-            btn = tk.Label(pill, text='选择', bg=c['inset'],
-                           fg=(c['t3'] if ro else c['t2']), font=self.f_small,
-                           cursor=('arrow' if ro else 'hand2'))
-            # 按钮先 pack 占住右侧：pack 的空腔按顺序切，长路径后 pack 才能
-            # 拿到剩余宽度；反过来长路径会把按钮顶出胶囊（240dpi 实测越界）。
-            btn.pack(side='right', padx=self.px(8))
-            lab = tk.Label(pill, text=shown, bg=c['inset'], fg=c['t2'],
-                           font=self.f_small, anchor='w', justify='left')
-            lab.pack(side='left', fill='x', expand=True,
-                     padx=self.px(8), pady=self.px(4))
-
-            def _wrap_path(e):
-                lab.configure(wraplength=max(
-                    self.px(40),
-                    e.width - btn.winfo_reqwidth() - self.px(32)))
-            pill.bind('<Configure>', _wrap_path)
-            if not ro:
-                # 和弹框里其它控件（＋/−、选项）一致用按下即触发：
-                # 这是一枚小字按钮，没有"误拖"风险，等到松开会显得迟滞。
-                btn.bind('<Button-1>', lambda e: self._pick_path(entry, spec))
-            return row
-        row = tk.Frame(master, bg=c['bg'])
-        row.pack(fill='x', padx=self.px(14), pady=(self.px(9), self.px(9)))
-        left = tk.Frame(row, bg=c['bg'])
-        left.pack(side='left', fill='x', expand=True)
-        tk.Label(left, text=spec['label'], bg=c['bg'],
-                 fg=(c['t3'] if ro else c['fg']), font=self.f_body,
-                 anchor='w', justify='left',
-                 wraplength=self.px(160)).pack(anchor='w')
-        if spec.get('hint'):
-            tk.Label(left, text=spec['hint'], bg=c['bg'], fg=c['t3'],
-                     font=self.f_small, anchor='w', justify='left',
-                     wraplength=self.px(160)).pack(anchor='w')
-        right = tk.Frame(row, bg=c['bg'])
-        right.pack(side='right', padx=(self.px(10), 0))
-        if typ == 'bool':
-            cur = bool(cfg_get_path(cfg, spec['key'], False))
-            sw = Switch(right, self, value=cur,
-                        command=lambda spec=spec: self.on_setting_bool(
-                            entry, spec, self.switch_of(spec['key'])))
-            sw.set_bg(c['bg'])
-            sw.pack()
-            if ro:
-                sw.set_enabled(False)
-            self._setting_switches[spec['key']] = sw
-        elif typ == 'int':
-            self.build_setting_int(right, entry, spec, cfg, ro)
-        elif typ == 'choice':
-            self.build_setting_choice(right, entry, spec, cfg, ro)
-        elif typ == 'path':
-            self.build_setting_path(right, entry, spec, cfg, ro)
-        return row
-
     def switch_of(self, key):
         return self._setting_switches.get(key)
 
@@ -3280,133 +2717,15 @@ class App(object):
         if not self.write_setting(entry, spec, value):
             sw.set_value(not value)
 
-    def build_setting_int(self, master, entry, spec, cfg, ro):
-        c = self.colors
-        try:
-            cur = int(cfg_get_path(cfg, spec['key'], spec['min']))
-        except (TypeError, ValueError):
-            cur = spec['min']
-        cur = max(spec['min'], min(spec['max'], cur))
-        unit = spec.get('unit') or ''
-        # 用单元素列表持有当前值：闭包里要能改，又不引入 nonlocal
-        state = [cur]
-        var = tk.StringVar(master, value=('%d %s' % (cur, unit)).strip())
-        ink = c['t3'] if ro else c['fg']
-        minus = tk.Label(master, text='−', bg=c['bg'], fg=ink, font=self.f_head,
-                         padx=self.px(6), cursor=('arrow' if ro else 'hand2'))
-        minus.pack(side='left')
-        tk.Label(master, textvariable=var, bg=c['bg'], fg=ink,
-                 font=self.f_body, width=5).pack(side='left')
-        plus = tk.Label(master, text='+', bg=c['bg'], fg=ink, font=self.f_head,
-                        padx=self.px(6), cursor=('arrow' if ro else 'hand2'))
-        plus.pack(side='left')
-
-        def step(delta):
-            new = max(spec['min'], min(spec['max'], state[0] + delta))
-            if new == state[0]:
-                return
-            if self.write_setting(entry, spec, new):
-                state[0] = new
-                var.set(('%d %s' % (new, unit)).strip())
-
-        if not ro:
-            minus.bind('<Button-1>', lambda e: step(-spec.get('step', 1)))
-            plus.bind('<Button-1>', lambda e: step(spec.get('step', 1)))
-
-    def build_setting_choice(self, master, entry, spec, cfg, ro):
-        c = self.colors
-        cur = str(cfg_get_path(cfg, spec['key'], spec['options'][0][0]))
-        buttons = {}
-
-        def paint(btn, on):
-            btn.configure(bg=(c['fg'] if on else c['bg']),
-                          fg=(c['bg'] if on else c['t2']))
-
-        def pick(value):
-            if ro:
-                return
-            if self.write_setting(entry, spec, value):
-                for v, b in buttons.items():
-                    paint(b, v == value)
-
-        # 选项排不下时换行：浮层宽度是设计稿定死的 px(296)，选项一多
-        # （如桌面监控 8 个位置）单行 pack 会把尾部选项裁到窗外点不到。
-        _, _, sw, _ = work_area()
-        w = min(self.px(296), max(self.px(240), sw - self.px(24)))
-        left_req = min(self.f_body.measure(spec['label']), self.px(160))
-        if spec.get('hint'):
-            left_req = max(left_req, min(
-                self.f_small.measure(spec['hint']), self.px(160)))
-        avail = w - 2 - 2 * self.px(14) - left_req - self.px(10) - self.px(2)
-        line = None
-        used = 0
-        for value, label in spec['options']:
-            need = self.f_small.measure(label) + 2 * self.px(8) + self.px(3)
-            if line is None or (used and used + need > avail):
-                line = tk.Frame(master, bg=c['bg'])
-                line.pack(side='top', anchor='w')
-                used = 0
-            b = tk.Label(line, text=label, font=self.f_small,
-                         padx=self.px(8), pady=self.px(3),
-                         cursor=('arrow' if ro else 'hand2'))
-            b.pack(side='left', padx=(self.px(3), 0))
-            used += need
-            buttons[value] = b
-            paint(b, value == cur)
-            if not ro:
-                b.bind('<Button-1>', lambda e, v=value: pick(v))
-
-    def _pick_path(self, entry, spec):
-        """选文件 → 落盘 → 重画浮层（路径胶囊的宽度随内容变，重建最省心）。"""
-        if self.readonly:
-            return
-        try:
-            path = filedialog.askopenfilename(
-                parent=self.plugin_win or self.root,
-                title='选择「%s」' % spec['label'],
-                filetypes=[('程序', '*.exe'), ('所有文件', '*.*')])
-        except Exception:
-            return
-        if not path:
-            return
-        if self.write_setting(entry, spec, path.replace('/', '\\')):
-            if self.plugin_win and self.plugin_win.winfo_exists():
-                saved = self.plugin_anchor
-                self.open_plugin_settings(entry)
-                self.plugin_anchor = saved
-
-    def build_setting_path(self, master, entry, spec, cfg, ro):
-        c = self.colors
-        cur = str(cfg_get_path(cfg, spec['key'], '') or '')
-        shown = os.path.basename(cur) if cur else '自动查找'
-        lab = tk.Label(master, text=shown, bg=c['bg'], fg=c['t3'],
-                       font=self.f_small)
-        lab.pack(side='left', padx=(0, self.px(8)))
-        btn = tk.Label(master, text='选择', bg=c['bg'],
-                       fg=(c['t3'] if ro else c['t2']), font=self.f_small,
-                       cursor=('arrow' if ro else 'hand2'))
-        btn.pack(side='left')
-
-        def choose():
-            if ro:
-                return
-            try:
-                path = filedialog.askopenfilename(
-                    parent=self.root, title='选择「%s」' % spec['label'],
-                    filetypes=[('程序', '*.exe'), ('所有文件', '*.*')])
-            except Exception:
-                return
-            if not path:
-                return
-            if self.write_setting(entry, spec, path.replace('/', '\\')):
-                lab.configure(text=os.path.basename(path) or path)
-
-        if not ro:
-            btn.bind('<Button-1>', lambda e: choose())
-
     def write_setting(self, entry, spec, value):
         """单项写盘：只改这个叶子键，其它键保持不动。失败要把控件状态回滚。"""
         if self.readonly:
+            return False
+        allowed, why = runtime_mode.setting_allowed(spec.get('key'))
+        if not allowed:
+            self.dialog('此设置不可用', '%s\n\n%s' % (why, '切回管理员模式后'
+                                                     '可修改这项设置。'),
+                        [('知道了', True)])
             return False
         try:
             cfg = load_cfg()
@@ -3455,17 +2774,20 @@ class App(object):
         否则旧开关被 destroy 后仍引用旧变量，拨动时写不到 config.json。
         """
         self.hide_tips()
-        self.close_plugin_settings()
         self.entries_all = plugin_entries()
         self.runtime_state = read_plugin_states()
+        # v2.19.0：普通用户模式跳过的 requires_admin 插件仍要露一行——
+        # 「需管理员，已跳过」是状态说明，不是加载失败，不能从界面消失。
         self.entries = [e for e in self.entries_all
-                        if e.status == plugin_host.STATUS_OK and e.home]
+                        if e.status in (plugin_host.STATUS_OK,
+                                        plugin_host.STATUS_NEEDS_ADMIN)
+                        and e.home]
         self.entries.sort(key=lambda e: (e.order, e.id))
         cfg = effective_cfg(entries=self.entries_all)
         self.vars = {}
         for entry in self.entries:
             self.vars[entry.id] = tk.BooleanVar(
-                self.root, value=plugin_switch_state(entry, cfg))
+                self.root, value=plugin_switch_value(entry, cfg))
         self.rebuild()
 
 
@@ -3477,7 +2799,14 @@ def self_check():
     wa = work_area()
     lines = [
         'OK',
-        'BASE=%s' % BASE,
+        'BASE=%s' % INSTALL_BASE,
+        'INSTALL_BASE=%s' % INSTALL_BASE,
+        'DATA_DIR=%s' % DATA_DIR,
+        'mode=%s intent=%s status=%s' % (
+            runtime_mode.get_mode(), runtime_mode.intent_text(),
+            runtime_mode.status_text()),
+        'token_admin=%s' % is_admin(),
+        'log_dir_writable=%s' % dir_writable(DATA_DIR),
         'DPI_MODE=%s' % DPI_MODE,
         'real_dpi=%d (96 means still virtualized => blurry)' % dpi,
         'scale=%.2f' % (dpi / 96.0),
@@ -3501,11 +2830,10 @@ def self_check():
         lines.append('features=%s' % '|'.join(
             e.name for e in entries
             if e.status == plugin_host.STATUS_OK and e.home))
-        _skin, _appearance = skins.resolve(cfg, base=BASE)
+        _skin, _appearance = skins.resolve(cfg)
         # 入口固定：右上角「设置」→ 同窗换页（v2.17.0 起没有字标菜单那条路）。
         lines.append('second_level=set_button')
-        lines.append('skin=%s/%s perf=%s' % (
-            _skin.id, _appearance, _skin.perf_label))
+        lines.append('palette=%s/%s' % (_skin.id, _appearance))
         _size = ui_size_from_cfg(cfg)
         lines.append('ui_size=%s zoom=%.2f' % (_size, UI_SIZE_ZOOM[_size]))
         # 注册表全景：id:状态，自检时一眼能看出哪个插件没加载起来
@@ -3543,8 +2871,28 @@ def self_check():
         lines.append('TK_WINDOW_OK=True')
     except Exception as e:
         lines.append('TK_WINDOW_FAIL=%r' % (e,))
-    with open(SELFCHECK, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(lines) + '\n')
+    _write_check_file(SELFCHECK, lines, 'settings_selfcheck.txt')
+
+
+def _write_check_file(path, lines, name):
+    """自检输出落盘：数据目录不可写时退到桌面，仍失败也只打印不抛异常。"""
+    text = '\n'.join(lines) + '\n'
+    for target in (path, os.path.join(os.environ.get('USERPROFILE', ''),
+                                      'Desktop', name)):
+        if not target:
+            continue
+        try:
+            os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
+            with open(target, 'w', encoding='utf-8') as f:
+                f.write(text)
+            return target
+        except Exception:
+            continue
+    try:
+        print(text)
+    except Exception:
+        pass
+    return ''
 
 
 def layout_check():
@@ -3603,48 +2951,60 @@ def layout_check():
                 for e in app.entries:
                     if e.status != plugin_host.STATUS_OK or not e.settings:
                         continue
-                    app.open_plugin_settings(e)
+                    # v2.19.5：插件设置只剩行内展开，展开后整体重建，
+                    # 溢出由上面主板的 overflow 扫描覆盖。
+                    app.inline_open = e.id
+                    app.rebuild()
                     root.update_idletasks()
                     root.update()
-                    ph = app.plugin_win.winfo_height()
-                    need = app.plugin_body.winfo_reqheight() + 2
-                    _, _, pbad = overflow(app.plugin_body)
-                    lines.append('plugin_settings=%s size=%s dpi=%d items=%d '
-                                 'need=%d win_h=%d clipped=%s overflow=%d'
-                                 % (e.id, size, dpi, len(e.settings), need, ph,
-                                    need > ph + 2, len(pbad)))
-                    app.close_plugin_settings()
+                    lines.append('inline_settings=%s size=%s dpi=%d items=%d'
+                                 % (e.id, size, dpi, len(e.settings)))
 
-        lines.append('pass skin=%s' % app.skin.id)
-        for _size in tuple(k for k, _l, _z in UI_SIZES):
-            scan(_size)
-        # v2.17.0：骨架只留默认一套。第三方包若仍声明 performance=standard，
-        # 也按默认骨架渲染（旧字段只作兼容，不再换骨架）。这里换一枚这种包
-        # 再扫一遍，确认降级不会报错、也不会把窗口撑破（persist=False）。
-        tok = dict.fromkeys(skins.TOKENS, '#808080')
-        tok.update(fg='#000000', glass='#FFFFFF', on='#000000',
-                   on_knob='#FFFFFF', knob='#FFFFFF')
-        legacy = skins.from_dict({
-            'id': 'layout-legacy', 'name': '自检老包', 'version': '1.0.0',
-            'api': 1, 'engine': 'flat', 'performance': 'standard',
-            'chrome': 'custom',
-            'metrics': {'row': 44, 'font': 14, 'icon': 18, 'titlebar': 40},
-            'radius': {'window': 26, 'card': 20, 'row': 14},
-            'light': tok})
-        app.apply_skin(legacy, persist=False)
-        lines.append('pass skin=layout-legacy(standard→默认骨架)')
-        for _size in tuple(k for k, _l, _z in UI_SIZES):
-            scan(_size)
+        # v2.23.0：三套内置配色共用一套骨架与尺寸，逐套扫一遍，
+        # 确认配色切换不会把窗口撑破（persist=False，不改用户配置）。
+        for _pal in skins.BUILTIN:
+            app.apply_skin(skins.Skin(_pal), persist=False)
+            lines.append('pass palette=%s' % _pal['id'])
+            for _size in tuple(k for k, _l, _z in UI_SIZES):
+                scan(_size)
         root.destroy()
     except Exception as e:
         lines[0] = 'FAIL'
         lines.append('ERROR=%r' % (e,))
-    with open(LAYOUTCHECK, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(lines) + '\n')
+    _write_check_file(LAYOUTCHECK, lines, 'layout_check.txt')
 
 
-def main():
+def _fatal(text):
+    """启动期错误（非法模式 / 数据目录不可用）：弹一次系统框并打印。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(0, text, 'WBOX', 0x10)
+    except Exception:
+        pass
+    try:
+        print(text)
+    except Exception:
+        pass
+
+
+def main(mode=None):
     global READONLY
+    # 模式必须在 import panel_env 之前设定；正常路径由 abg_main 完成。
+    # 直接跑本文件时用 argv 兜底，非法值明确报错退出，不猜 admin。
+    if mode is not None:
+        try:
+            runtime_mode.set_mode(mode)
+        except runtime_mode.ModeError as e:
+            _fatal(str(e))
+            return 2
+    else:
+        err = runtime_mode.set_from_argv()
+        if err:
+            _fatal(err)
+            return 2
+    _env_err = panel_env.ensure_data_dir()
+    if _env_err:
+        _fatal(_env_err)
+        return 1
     args = sys.argv[1:]
     if '--self-check' in args:
         self_check()
@@ -3659,17 +3019,21 @@ def main():
     # 默认目录装在 Program Files 下时，普通用户改不了 config.json：先自我提权重开；
     # 用户拒绝 UAC（或提权后仍不可写）才退回"功能置灰 + 状态行提示需要管理员权限"。
     if not can_write_config():
-        if not is_admin() and elevate_settings(args):
+        # 只有「管理员模式 + 未提权」才自动提权；普通用户模式的用户明确
+        # 选择了不碰系统，再弹 UAC 就把模式意图推翻了。
+        if runtime_mode.is_admin_mode() and not is_admin() \
+                and elevate_settings(args):
             return 0
         READONLY = True
     enable_dpi_awareness()
     # 上一次安装（换入过程中断电/被杀）留下的现场先收干净：面板可能正是断电
     # 之后第一个启动的东西，不能等下一次装插件才处理。失败静默，只影响"能不能
-    # 自动挽回"，不影响面板打开。
-    try:
-        plugin_package.recover(PLUGINS_DIR, base=BASE, log=lambda m: None)
-    except Exception:
-        pass
+    # 自动挽回"，不影响面板打开。普通用户模式写不了安装目录，直接跳过。
+    if runtime_mode.feature_allowed('plugin_manage'):
+        try:
+            plugin_package.recover(PLUGINS_DIR, base=BASE, log=lambda m: None)
+        except Exception:
+            pass
     root = tk.Tk()
     App(root)
     root.mainloop()

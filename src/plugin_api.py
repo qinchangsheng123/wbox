@@ -256,8 +256,21 @@ class PluginContext(object):
         raise NotImplementedError('PluginContext.import_core')
 
     def request_fast_poll(self, until):
-        """登记"我要快节拍到 until 时刻"，内核 poll_delay 取所有登记的最大值。"""
+        """登记"我要快节拍到 until 时刻"，内核 poll_delay 取所有登记的最大值。
+
+        同一插件重复登记取更晚的那个；用 cancel_fast_poll() 可提前撤销
+        （闪断恢复等场景，避免结束监视后还空转快节拍直到 until）。
+        """
         raise NotImplementedError('PluginContext.request_fast_poll')
+
+    def cancel_fast_poll(self):
+        """撤销本插件此前登记的全部快节拍。
+
+        idempotent：没登记过也安全。用于闪断恢复 —— on_session_grace 登记的
+        "监视到 until"在玩家回到游戏后必须立刻取消，否则 poll_delay 会
+        空转到 until（最长 300s）。
+        """
+        raise NotImplementedError('PluginContext.cancel_fast_poll')
 
     def retry_close(self, delay=2.0):
         """**仅在 on_session_close 分发期间有效**：把会话从"即将 idle"拉回 grace。

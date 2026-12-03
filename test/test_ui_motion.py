@@ -3,7 +3,7 @@
 
 历史：这份测试原本覆盖 standard 档（玻璃）的 tween 链——hover 160ms 渐变、
 开关双链 240/220ms、菜单 200ms 淡入。骨架合并后动效整体退役，测试改成
-反向断言：**任何皮肤、任何系统设置下都不该有过渡**，以及 tween(ms=0) 的
+反向断言：**任何配色、任何系统设置下都不该有过渡**，以及 tween(ms=0) 的
 「直接跳终态」路径仍然正确（将来要加回动画，先让这些断言变红）。
 
 离线：probe=True + -alpha 0 建真实控件；不 patch 跨模块全局，单进程顺序跑安全。
@@ -28,9 +28,6 @@ with open(os.path.join(TMP, 'config.json'), 'w', encoding='utf-8') as f:
 os.environ['ABG_BASE'] = TMP
 sys.modules.pop('settings_gui', None)
 import settings_gui as sg  # noqa: E402
-import skinfix  # noqa: E402
-
-skinfix.write_glass(TMP)          # 第三方 standard 老包，见 [7]
 
 FAILS = []
 
@@ -110,23 +107,19 @@ def main():
         check(app._tweens == {}, 'tween 表已空：%r' % (app._tweens,))
         sw.destroy()
 
-        print('[4] 浮层：不淡入，打开即全显')
+        print('[4] v2.19.5 浮层已移除：行内展开直接全显，无 Toplevel')
         for i in range(6):
             make_plugin('p%d' % i, 10 + i)
         app.reload_registry()
         root.update()
         if app.entries:
-            app.on_plugin_settings(app.entries[0])
+            app.toggle_inline(app.entries[0])
             root.update()
-            check(float(app.plugin_win.attributes('-alpha')) == 1.0,
-                  '插件浮层 alpha 直接 1')
-            app.close_plugin_settings()
-        app.open_skin_settings()
-        root.update()
-        check(float(app.skin_win.attributes('-alpha')) == 1.0,
-              '皮肤面板 alpha 直接 1')
-        app.close_skin_settings()
-        root.update()
+            check(not [w for w in root.winfo_children()
+                       if isinstance(w, tk.Toplevel)],
+                  '行内展开不开 Toplevel')
+            app.toggle_inline(app.entries[0])
+            root.update()
 
         print('[5] 最大化：铺满工作区 / 还原回原尺寸位置')
         lx, ly, sw_, sh = sg.work_area()
@@ -150,15 +143,13 @@ def main():
         check(not [w for w in root.winfo_children()
                    if isinstance(w, tk.Toplevel)], '没有遗留 Toplevel')
 
-        print('[7] 第三方 standard 老包：照常加载，按默认骨架渲染')
-        app.set_skin('liquid-glass')
+        print('[7] 内置配色切换：只换 token，不换骨架与行高')
+        app.set_skin('warm')
         root.update()
-        check(app.skin.id == 'liquid-glass' and
-              app.skin.performance == 'standard',
-              '老包已加载：%r' % app.skin)
+        check(app.skin.id == 'warm', '暖灰配色已切换：%r' % app.skin)
         check(app.skin.perf_label == '默认骨架',
               '成本标签统一：%s' % app.skin.perf_label)
-        check(app.row_h == app.px(52), '行高仍按它自己的 metrics：%d' % app.row_h)
+        check(app.row_h == app.px(40), '行高仍按默认 metrics：%d' % app.row_h)
         check(getattr(app, 'pane_btn', None) is not None,
               '入口仍是右上角「设置」（不是字标菜单）')
         check(not hasattr(app, 'chev'), '没有玻璃档的下拉箭头')
@@ -172,7 +163,6 @@ def main():
         root.update()
     finally:
         app.probe = True
-        app.close_skin_settings()
         root.destroy()
     shutil.rmtree(TMP, ignore_errors=True)
     print('')

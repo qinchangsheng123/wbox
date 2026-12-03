@@ -207,6 +207,68 @@ td.n{font-family:var(--mono); font-size:11.5px; color:var(--ink-2); white-space:
 .step p{margin:0; font-size:12px; line-height:1.7; color:var(--ink-2)}
 .step code{font-size:11.5px; color:#A8EBC4; word-break:break-all}
 footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; color:var(--ink-3)}
+
+.grid2{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+@media (max-width:1080px){.grid2{grid-template-columns:minmax(0,1fr)}}
+.ab{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+@media (max-width:980px){.ab{grid-template-columns:minmax(0,1fr)}}
+.steps{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width:900px){.steps{grid-template-columns:minmax(0,1fr)}}
+.swatches{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media (max-width:900px){.swatches{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.tbl{overflow-x:auto; margin-top:6px; border-radius:8px}
+.tbl::-webkit-scrollbar{height:8px}
+.tbl table{min-width:520px}
+/* ===== v2.19 对齐：状态图标 / 三态行 / 运行环境 / 权限态切换 ===== */
+.tb{background:var(--hi)}
+.tb .mode{width:22px; height:26px; display:grid; place-items:center; cursor:help; flex:none}
+.tb .mode svg{width:15px; height:15px}
+.tb .mode.admin{color:var(--on)}
+.tb .mode.user{color:var(--t3)}
+.row{gap:8px}
+.row .ver{flex:none; max-width:118px; font-family:var(--mono); font-size:11px; color:var(--t3);
+          white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:right}
+.row .ver.live{color:var(--fg)}
+.row .ver.off{color:var(--t4)}
+.row .st{width:6px; height:6px; border-radius:50%; flex:none; background:var(--t4); margin:0 4px}
+.row .st.live{background:var(--on)}
+.row .st.none{visibility:hidden}
+.row.dim .fi,.row.dim .nm{color:var(--t3)}
+.row.dim .fi{opacity:.6}
+.sw[disabled]{opacity:.45; cursor:not-allowed}
+.grp{height:24px; background:transparent; border-bottom:0}
+.line{height:36px; padding:0 12px 0 14px}
+.note{margin:0; padding:2px 14px 8px; font-size:11px; line-height:1.6; color:var(--t3)}
+.line .act{flex:none; height:22px; padding:0 9px; border:1px solid var(--hair2); background:var(--win);
+           color:var(--t2); font-size:11px; cursor:pointer; font-family:inherit}
+.line .act:hover{background:var(--fill)}
+.ex .meta{margin-top:6px; font-size:11px; color:var(--t3); font-family:var(--mono)}
+.delro{display:inline-block; margin-top:6px; font-size:11px; color:var(--t3)}
+.stage{overflow-x:auto}
+.stage .panel[data-page]{width:480px; max-width:none; flex:none}
+.stage::-webkit-scrollbar{height:8px}
+.modebar{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin:0 0 18px;
+         padding:10px 12px; border-radius:10px; background:rgba(255,255,255,.04);
+         box-shadow:inset 0 0 0 1px rgba(255,255,255,.10)}
+.modebar .mlb{font-size:11px; letter-spacing:.1em; color:var(--ink-3)}
+.mseg{display:flex; gap:2px; padding:2px; background:rgba(255,255,255,.06); border-radius:8px}
+.mseg button{border:0; background:transparent; color:var(--ink-2); font-size:12px; padding:5px 12px;
+             border-radius:6px; cursor:pointer; font-family:inherit}
+.mseg button[aria-pressed="true"]{background:#34D07A; color:#08130D; font-weight:650}
+.modehint{font-size:11.5px; color:var(--ink-2); font-family:var(--mono)}
+.toast{position:fixed; left:50%; bottom:26px; transform:translateX(-50%); z-index:60;
+       display:flex; align-items:center; gap:12px; padding:10px 14px; border-radius:10px;
+       background:#0D1210; color:#E8EFEA; font-size:12.5px;
+       box-shadow:0 10px 30px rgba(0,0,0,.45), inset 0 0 0 1px rgba(255,255,255,.14)}
+.toast button{border:0; background:transparent; color:#34D07A; font-size:12.5px;
+              cursor:pointer; font-weight:650; font-family:inherit}
+
+.theme-light{--hi:#FFFFFF}
+.theme-dark{--hi:#121A15}
+::-webkit-scrollbar{width:10px; height:10px}
+::-webkit-scrollbar-track{background:#080B0A}
+::-webkit-scrollbar-thumb{background:#23402F; border-radius:5px; border:2px solid #080B0A}
+::-webkit-scrollbar-thumb:hover{background:#34D07A}
 </style>
 </head>
 <body>
@@ -223,6 +285,7 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
   <symbol id="i-block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M2.8 7.2h12.4v12.2H2.8Z M2.8 11.4h12.4 M17.6 3.4l4 4 M21.6 3.4l-4 4"/></symbol>
   <symbol id="i-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M2.8 4.8h18.4v11.6H2.8Z M9 20.2h6 M12 16.4v3.8 M6.4 12.6L9 9.6l2.2 2.2 3.2-3.8 3 3.2"/></symbol>
   <symbol id="i-bin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M4.6 6.8h14.8 M9.4 6.8V4.4h5.2v2.4 M6.4 6.8l1 13h9.2l1-13 M10 10.4v6 M14 10.4v6"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M6 11h12v10H6Z M9 11V8l1.2-3h3.6L15 8v3"/></symbol>
 </svg>
 
 <header>
@@ -238,6 +301,7 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
     <span class="tag">chrome custom</span>
     <span class="tag">api 1</span>
     <span class="tag">26 token / 浅深两套</span>
+    <span class="tag" style="background:rgba(52,208,122,.14); color:#8FE9B6">v2.19 UI 对齐</span>
   </div>
 </header>
 
@@ -245,11 +309,21 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
 
 <section>
   <div class="sec-head"><h2>真机尺寸预览</h2><span>480 × auto</span></div>
-  <p class="sec-note">下面四张面板按生产版极简档的实际尺寸还原（窗口基准宽 480、行高 40、标题栏 36、开关 36×18）。
-  行可以点开、开关可以拨——hover 与展开态的底色也是 skin.json 里的 <code>fill_2</code>。
-  底栏按你的圈注去掉了，守护状态改为设置页里的一行。</p>
+  <p class="sec-note">四张面板与 v2.19.2 生产版逐组对齐：标题栏的权限文字换成锁形状态图标（悬停看人话说明），
+  行右侧固定「版本 / 状态点 / 开关」三列——普通用户模式下管理员专属行整行置灰、开关禁用、状态点留空占位，
+  开关不会因模式切换而左右跳。设置页补齐「运行环境」组、24px 无底分组标题与 36px 行高。
+  上方「权限态」可实时切换两种模式对照；面板保持 480 真机宽，窄屏时舞台横向滚动。</p>
 
-  <div class="grid2">
+    <div class="modebar">
+    <span class="mlb">权限态</span>
+    <span class="mseg" id="modeSeg" role="group" aria-label="预览权限态">
+      <button data-mode="admin" aria-pressed="true">管理员</button>
+      <button data-mode="user" aria-pressed="false">普通用户</button>
+    </span>
+    <span class="modehint" id="modeHint">令牌已提权 · 全部能力可用</span>
+  </div>
+
+<div class="grid2">
     <div>
       <div class="col-head"><span class="dot" style="background:#0C8040"></span><b>浅色</b><i>light</i></div>
       <div class="pair">
@@ -300,7 +374,7 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
   <div class="sec-head"><h2>对比度实测</h2><span>WCAG 2.1 相对亮度</span></div>
   <p class="sec-note">按 <code>skins.flatten_tokens</code> 合成后的不透明色计算，不是设计稿里的半透明值。
   正文与次级都过 4.5:1；<code>t4</code> 只用于箭头这类纯装饰，不承载信息。</p>
-  <table>
+  <div class="tbl"><table>
     <thead><tr><th>前景 / 背景</th><th>浅色</th><th>深色</th><th>判定</th></tr></thead>
     <tbody>
       <tr><td>正文 fg / 窗口底</td><td class="n">16.54 : 1</td><td class="n">16.05 : 1</td><td class="ok">AAA</td></tr>
@@ -311,24 +385,24 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
       <tr><td>主色 / 窗口底</td><td class="n">4.96 : 1</td><td class="n">9.36 : 1</td><td class="ok">AA / AAA</td></tr>
       <tr><td>发丝线 / 窗口底（装饰）</td><td class="n">1.24 : 1</td><td class="n">1.20 : 1</td><td>装饰线，不参与判定</td></tr>
     </tbody>
-  </table>
+  </table></div>
 </section>
 
 <section>
   <div class="sec-head"><h2>26 个 token</h2><span>skin.json</span></div>
   <p class="sec-note">这张表就是交付物本身：改任何一个格子，面板对应部位的色就变。
   浅深两列都必须填满 26 个，缺一个 <code>skins.validate</code> 直接拒收。</p>
-  <table>
+  <div class="tbl"><table>
     <thead><tr><th style="width:26%">token</th><th>用在哪</th><th>浅色</th><th>深色</th></tr></thead>
     <tbody id="tok-body"></tbody>
-  </table>
+  </table></div>
 </section>
 
 <section>
   <div class="sec-head"><h2>B 案落地清单</h2><span>settings_gui.py</span></div>
   <p class="sec-note">上面四张面板已经是 B 案：字标、皮肤单选圈、明暗/窗口大小选中格、皮肤行右侧的「当前」全部吃主色。
   引擎不用新增 token——<code>on</code> 本来就是这套皮肤里唯一的强调色，选中态直接复用它，改动只在取色，不动一行布局。</p>
-  <table>
+  <div class="tbl"><table>
     <thead><tr><th style="width:34%">位置</th><th>现在</th><th>改成</th></tr></thead>
     <tbody>
       <tr><td class="tok">标题栏字标 WBOX</td><td class="n">fg</td><td class="n">on</td></tr>
@@ -336,7 +410,7 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
       <tr><td class="tok">明暗 · 窗口大小选中格</td><td class="n">fg 底 / 窗口底字</td><td class="n">on 底 / on_knob 字</td></tr>
       <tr><td class="tok">皮肤行右侧「当前」</td><td class="n">t3</td><td class="n">on</td></tr>
     </tbody>
-  </table>
+  </table></div>
   <p class="sec-note" style="margin-top:16px">按你的圈注，原预览里那行底栏（守护中 · 空闲 + 版本）已经去掉；
   守护状态改在设置页「启动与守护」组里显示一行，信息不丢位置更省。</p>
   <div class="ab" style="margin-top:8px">
@@ -344,7 +418,7 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
       <span class="ab-tag ab-b">B 案 · 浅色</span>
       <div class="stage theme-light">
         <div class="panel">
-          <div class="tb"><span class="mark">WBOX</span><div class="grow"></div>
+          <div class="tb"><span class="mark">WBOX</span><span class="mode admin" role="img" aria-label="管理员模式" title="管理员模式：令牌已提权，全部能力可用。"><svg><use href="#i-lock"/></svg></span><div class="grow"></div>
             <button class="txtbtn">设置</button><button class="close"><svg><use href="#i-close"/></svg></button></div>
           <div class="line"><span class="radio on"></span><span class="lb">酷安绿</span><span class="val accent">当前</span></div>
           <div class="line"><span class="lb">明暗</span>
@@ -357,7 +431,7 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
       <span class="ab-tag ab-b">B 案 · 深色</span>
       <div class="stage theme-dark">
         <div class="panel">
-          <div class="tb"><span class="mark">WBOX</span><div class="grow"></div>
+          <div class="tb"><span class="mark">WBOX</span><span class="mode admin" role="img" aria-label="管理员模式" title="管理员模式：令牌已提权，全部能力可用。"><svg><use href="#i-lock"/></svg></span><div class="grow"></div>
             <button class="txtbtn">设置</button><button class="close"><svg><use href="#i-close"/></svg></button></div>
           <div class="line"><span class="radio on"></span><span class="lb">酷安绿</span><span class="val accent">当前</span></div>
           <div class="line"><span class="lb">明暗</span>
@@ -386,94 +460,225 @@ footer{max-width:1180px; margin:0 auto; padding:0 24px 40px; font-size:11px; col
 <footer>WBOX 主题 01 · 酷安绿 v1.0.0 · 数据来源 design/themes/kuan-green/skin.json（经 skins.validate 校验通过）</footer>
 
 <script>
+/* ===== v2.19 面板镜像：权限状态图标 / 三态行 / 运行环境组 =====
+   与 src/settings_gui.py（v2.19.2）逐组对齐；权限态可在面板上方实时切换。 */
+const CURRENT_SKIN = '酷安绿';
 const PLUGINS = [
-  {ico:'i-plane', nm:'小飞机联动', on:true,
-   sub:[['一并管理帧率组件',true],['关不掉时强制结束',false]], val:['小飞机程序','留空 = 自动查找']},
-  {ico:'i-pulse', nm:'游戏加加联动', on:false,
-   sub:[['一并关闭子程序',true]], val:['游戏加加程序','留空 = 自动查找']},
-  {ico:'i-shield', nm:'ACE 防护', on:true,
-   sub:[['游戏期间降低占用',true]], val:['开始前等待','5 秒']},
-  {ico:'i-block', nm:'弹窗拦截', on:true,
-   sub:[['静默拦截不提示',false]], val:['每天最多拦截','20 次']},
-  {ico:'i-monitor', nm:'桌面监控', on:true,
-   sub:[['显示帧率',true]], val:['采样间隔','1000 ms']},
-  {ico:'i-bin', nm:'关机清理', on:true,
-   sub:[['等待窗口','最多 60 秒']], val:['清理范围','回收站']}
+  {ico:'i-plane', nm:'小飞机联动', ver:'1.4.2', req:false, lock:true, on:true,
+   sub:[['一并管理帧率组件',true,false],['关不掉时强制结束',false,true]],
+   vals:[['小飞机程序','留空 = 自动查找']]},
+  {ico:'i-pulse', nm:'游戏加加联动', ver:'0.9.1', req:false, lock:true, on:false,
+   sub:[['一并关闭子程序',true,true]],
+   vals:[['游戏加加程序','留空 = 自动查找']]},
+  {ico:'i-shield', nm:'ACE 防护', ver:'2.0.3', req:true, lock:false, on:true,
+   sub:[['游戏期间降低占用',true,true]],
+   vals:[['开始前等待','5 秒']]},
+  {ico:'i-block', nm:'弹窗拦截', ver:'1.1.0', req:false, lock:false, on:true,
+   sub:[['静默拦截不提示',false,false],['结束弹窗进程树',true,true]],
+   vals:[['每天最多拦截','20 次']]},
+  {ico:'i-monitor', nm:'桌面监控', ver:'0.6.2', req:false, lock:false, on:true,
+   sub:[['显示帧率',true,false]],
+   vals:[['采样间隔','1000 ms']]},
+  {ico:'i-bin', nm:'关机清理', ver:'1.0.4', req:false, lock:false, on:true,
+   sub:[],
+   vals:[['等待窗口','最多 60 秒'],['清理范围','回收站']]}
 ];
+let MODE = 'admin';
+let GUARD_ON = true;
+const SW = {};      // 面板idx:键 -> 用户拨过的值
+const OPEN = {};    // 面板idx -> 展开的行 id
+const PANELS = Array.prototype.slice.call(document.querySelectorAll('.panel[data-page]'));
 
 function svg(id, cls){
   return '<svg class="' + (cls||'') + '"><use href="#' + id + '"/></svg>';
 }
-
+function swGet(key, def){ return Object.prototype.hasOwnProperty.call(SW, key) ? SW[key] : def; }
+function modeIcon(){
+  const admin = MODE === 'admin';
+  const tip = admin ? '管理员模式：令牌已提权，全部能力可用。'
+                    : '非管理员模式：普通用户模式运行，管理员专属功能已禁用。';
+  return '<span class="mode ' + (admin ? 'admin' : 'user') + '" role="img" aria-label="' +
+         (admin ? '管理员模式' : '非管理员模式') + '" title="' + tip + '">' + svg('i-lock') + '</span>';
+}
 function titlebar(page){
   const left = page === 'set'
-    ? '<button class="ibtn">' + svg('i-back') + '</button><span class="mark">WBOX</span><span class="crumb">设置</span>'
-    : '<span class="mark">WBOX</span>';
+    ? '<button class="ibtn">' + svg('i-back') + '</button><span class="mark">WBOX</span>' +
+      modeIcon() + '<span class="crumb">设置</span>'
+    : '<span class="mark">WBOX</span>' + modeIcon();
   const right = page === 'set'
     ? '<button class="ibtn">' + svg('i-min') + '</button><button class="close">' + svg('i-close') + '</button>'
     : '<button class="txtbtn">设置</button><button class="ibtn">' + svg('i-plus') +
       '</button><button class="ibtn">' + svg('i-min') + '</button><button class="close">' + svg('i-close') + '</button>';
   return '<div class="tb">' + left + '<div class="grow"></div>' + right + '</div>';
 }
-
-function listBody(){
-  return PLUGINS.map(function(p, i){
-    const subs = p.sub.map(function(s){
+function rowState(p, idx){
+  if (MODE === 'user'){
+    if (p.req)  return {txt:'需管理员，已跳过', cls:'ver', dim:true, dis:true, on:false, dot:'none'};
+    if (p.lock) return {txt:'普通用户模式不可用', cls:'ver', dim:true, dis:true, on:false, dot:'none'};
+  }
+  const on = swGet(idx + ':' + p.ico, p.on);
+  return {txt:'v' + p.ver, cls:'ver ' + (on ? 'live' : 'off'), dim:false, dis:false, on:on, dot:on ? 'live' : ''};
+}
+function listBody(idx){
+  return PLUGINS.map(function(p){
+    const st = rowState(p, idx);
+    const open = (OPEN[idx] === undefined ? PLUGINS[0].ico : OPEN[idx]) === p.ico;
+    const subs = p.sub.map(function(s, si){
+      const sdis = MODE === 'user' && s[2];
+      const son = sdis ? false : swGet(idx + ':' + p.ico + ':' + si, s[1]);
       return '<div class="item"><span class="lb">' + s[0] + '</span>' +
-             '<button class="sw sm ' + (s[1] ? 'on' : '') + '" aria-checked="' + s[1] + '"></button></div>';
+             '<button class="sw sm ' + (son ? 'on' : '') + '" data-sw="' + idx + ':' + p.ico + ':' + si +
+             '" aria-checked="' + son + '"' + (sdis ? ' disabled' : '') + '></button></div>';
     }).join('');
-    const val = p.val
-      ? '<div class="item"><span class="lb">' + p.val[0] + '</span><span class="val">' + p.val[1] + '</span></div>'
-      : '';
-    return '<div class="row' + (i === 0 ? ' open' : '') + '">' + svg(p.ico, 'fi') +
-      '<span class="nm">' + p.nm + '</span>' +
-      '<button class="sw ' + (p.on ? 'on' : '') + '" aria-checked="' + p.on + '"></button>' +
+    const vals = p.vals.map(function(v){
+      return '<div class="item"><span class="lb">' + v[0] + '</span><span class="val">' + v[1] + '</span></div>';
+    }).join('');
+    const perm = (MODE === 'user' && p.req) ? '需管理员，已跳过'
+                 : (p.req ? '需要管理员权限' : '不需要管理员权限');
+    const meta = '<div class="meta">v' + p.ver + ' · 发布者 WBOX 官方 · ' + perm + '</div>';
+    const del = MODE === 'user'
+      ? '<span class="delro">卸载需管理员模式</span>'
+      : '<button class="del" data-del="' + p.ico + '">卸载此插件</button>';
+    return '<div class="row' + (open ? ' open' : '') + (st.dim ? ' dim' : '') + '" data-row="' + p.ico + '">' +
+      svg(p.ico, 'fi') + '<span class="nm">' + p.nm + '</span>' +
+      '<span class="' + st.cls + '" title="' + st.txt + '">' + st.txt + '</span>' +
+      '<span class="st ' + st.dot + '"></span>' +
+      '<button class="sw ' + (st.on ? 'on' : '') + '" data-sw="' + idx + ':' + p.ico +
+      '" aria-checked="' + st.on + '"' + (st.dis ? ' disabled' : '') + '></button>' +
       '<span class="more">' + svg('i-chev-r') + '</span></div>' +
-      '<div class="ex">' + subs + val + '<button class="del">卸载此插件</button></div>';
+      '<div class="ex">' + subs + vals + meta + del + '</div>';
   }).join('');
 }
-
 function seg(label, opts, cur){
   const b = opts.map(function(o){
     return '<button' + (o === cur ? ' aria-pressed="true"' : '') + '>' + o + '</button>';
   }).join('');
   return '<div class="line"><span class="lb">' + label + '</span><span class="seg">' + b + '</span></div>';
 }
-
-function setBody(){
-  return '<div class="grp">外观</div>' +
-    '<div class="line"><span class="radio"></span><span class="lb">默认</span><span class="val">最省</span></div>' +
-    '<div class="line"><span class="radio on"></span><span class="lb">酷安绿</span><span class="val accent">当前</span></div>' +
-    '<div class="line link"><span class="lb">从文件安装皮肤…</span><span class="val">.wbskin</span></div>' +
-    seg('明暗', ['跟随系统','浅色','深色'], '浅色') +
-    seg('窗口大小', ['小','中','大'], '小') +
-    '<div class="grp">启动与守护</div>' +
-    '<div class="line"><span class="lb">守护状态</span><span class="val accent">运行中 · 空闲待命</span></div>' +
-    '<div class="line"><span class="lb">开机自动启动</span><button class="sw on" aria-checked="true"></button></div>' +
-    '<div class="line"><span class="lb">启动后收进托盘</span><button class="sw on" aria-checked="true"></button></div>' +
-    '<div class="line"><span class="lb">游戏结束提示</span><button class="sw" aria-checked="false"></button></div>' +
-    '<div class="grp">内核</div>' +
-    '<div class="line"><span class="lb">游戏检测间隔</span><span class="val">2000 ms</span></div>' +
-    '<div class="line"><span class="lb">日志保留</span><span class="val">30 天</span></div>' +
-    '<div class="line link"><span class="lb">打开日志目录</span></div>' +
-    '<div class="grp">关于</div>' +
-    '<div class="line"><span class="lb">WBOX</span><span class="val">v2.14.1</span></div>';
+function line(label, val, opt){
+  opt = opt || {};
+  const cls = 'line' + (opt.link ? ' link' : '');
+  const v = val ? '<span class="val' + (opt.accent ? ' accent' : '') + '">' + val + '</span>' : '';
+  const act = opt.act ? '<button class="act">' + opt.act + '</button>' : '';
+  return '<div class="' + cls + '"><span class="lb">' + label + '</span>' + act + v + '</div>';
 }
-
-document.querySelectorAll('.panel[data-page]').forEach(function(el){
-  const page = el.dataset.page;
-  el.innerHTML = titlebar(page) + (page === 'set' ? setBody() : listBody());
-});
+function swLine(idx, key, label, def){
+  const on = swGet(idx + ':' + key, def);
+  return '<div class="line"><span class="lb">' + label + '</span>' +
+         '<button class="sw ' + (on ? 'on' : '') + '" data-sw="' + idx + ':' + key +
+         '" aria-checked="' + on + '"></button></div>';
+}
+function setBody(idx, theme){
+  const user = MODE === 'user';
+  const radios = ['默认', '酷安绿', '液态玻璃'].map(function(n){
+    const cur = n === CURRENT_SKIN;
+    return '<div class="line' + (cur ? '' : ' link') + '"><span class="radio' + (cur ? ' on' : '') +
+           '"></span><span class="lb">' + n + '</span><span class="val' + (cur ? ' accent' : '') + '">' +
+           (cur ? '当前' : '最省') + '</span></div>';
+  }).join('');
+  return '<div class="grp">外观</div>' + radios +
+    (user ? line('安装皮肤…', '需管理员模式')
+          : line('从文件安装皮肤…', '.wbskin / .zip', {link:true})) +
+    seg('明暗', ['跟随系统','浅色','深色'], theme === 'light' ? '浅色' : '深色') +
+    seg('窗口大小', ['小','中','大'], '小') +
+    seg('插件状态点', ['行内','角标','不显示'], '行内') +
+    '<div class="grp">启动与守护</div>' +
+    swLine(idx, 'boot', '开机自动启动', true) +
+    swLine(idx, 'tray', '启动后收进托盘', false) +
+    swLine(idx, 'notify', '游戏结束提示', false) +
+    line('守护状态', GUARD_ON ? '运行中 · 空闲待命' : '已停止',
+         {accent:true, act:GUARD_ON ? '停止' : '启动'}) +
+    line('进程事件', GUARD_ON ? '正常' : '通道关闭') +
+    line('插件健康', PLUGINS.length + ' / ' + PLUGINS.length) +
+    '<div class="grp">运行环境</div>' +
+    line('当前权限', user ? '非管理员模式' : '管理员模式', {accent:true}) +
+    line('启动模式', user ? '普通用户模式' : '管理员模式') +
+    line('数据目录', user ? '用户目录' : '程序目录', {link:true}) +
+    line('日志写入', '正常', {link:true}) +
+    (user ? '<p class="note">当前以普通用户模式运行：不需要管理员权限，数据保存在当前用户目录；管理员专属功能已禁用。</p>'
+          : '<p class="note">需要普通用户模式时，请从开始菜单打开「WBOX 设置（普通用户）」。</p>') +
+    '<div class="grp">内核</div>' +
+    line('游戏检测间隔', '2000 毫秒') +
+    line('日志保留', '30 天') +
+    '<div class="grp">关于</div>' +
+    line('WBOX', 'v2.19.2') +
+    line('打开日志目录', '', {link:true}) +
+    line('编辑配置文件', '', {link:true}) +
+    line('导出诊断', '', {link:true});
+}
+function renderAll(){
+  PANELS.forEach(function(el, idx){
+    const page = el.dataset.page;
+    const theme = el.closest('.stage').className.indexOf('theme-dark') >= 0 ? 'dark' : 'light';
+    el.innerHTML = titlebar(page) + (page === 'set' ? setBody(idx, theme) : listBody(idx));
+  });
+}
+let toastTimer = null;
+function toast(msg, undo){
+  let t = document.getElementById('pv-toast');
+  if (!t){
+    t = document.createElement('div');
+    t.id = 'pv-toast'; t.className = 'toast';
+    document.body.appendChild(t);
+  }
+  t.innerHTML = '<span>' + msg + '</span>' + (undo ? '<button id="pv-undo">撤销</button>' : '');
+  if (undo) document.getElementById('pv-undo').onclick = function(){ undo(); t.remove(); };
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function(){ t.remove(); }, 4200);
+}
+renderAll();
 
 document.addEventListener('click', function(e){
+  const mseg = e.target.closest('#modeSeg button');
+  if (mseg){
+    MODE = mseg.dataset.mode;
+    document.querySelectorAll('#modeSeg button').forEach(function(b){
+      b.setAttribute('aria-pressed', b === mseg ? 'true' : 'false');
+    });
+    document.getElementById('modeHint').textContent = MODE === 'admin'
+      ? '令牌已提权 · 全部能力可用' : '管理员专属功能已禁用 · 数据在当前用户目录';
+    renderAll();
+    return;
+  }
   const sw = e.target.closest('.sw');
   if (sw){
     e.stopPropagation();
+    if (sw.disabled) return;
     const on = sw.classList.toggle('on');
     sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    SW[sw.dataset.sw] = on;
+    const row = sw.closest('.row');
+    if (row){
+      const st = row.querySelector('.st');
+      const ver = row.querySelector('.ver');
+      if (st){ st.className = 'st ' + (on ? 'live' : ''); }
+      if (ver && ver.className.indexOf('ver') === 0 && ver.textContent[0] === 'v'){
+        ver.className = 'ver ' + (on ? 'live' : 'off');
+      }
+    }
     return;
   }
-  const btn = e.target.closest('.seg button');
+  const act = e.target.closest('.line .act');
+  if (act){
+    GUARD_ON = !GUARD_ON;
+    renderAll();
+    return;
+  }
+  const del = e.target.closest('.del');
+  if (del){
+    e.stopPropagation();
+    const id = del.dataset.del;
+    const at = PLUGINS.findIndex(function(p){ return p.ico === id; });
+    if (at < 0) return;
+    const removed = PLUGINS.splice(at, 1)[0];
+    renderAll();
+    toast('已卸载 ' + removed.nm + '（仅预览）', function(){
+      PLUGINS.splice(at, 0, removed);
+      renderAll();
+    });
+    return;
+  }
+  const btn = e.target.closest('.panel .seg button');
   if (btn){
     btn.parentNode.querySelectorAll('button').forEach(function(b){ b.removeAttribute('aria-pressed'); });
     btn.setAttribute('aria-pressed', 'true');
@@ -481,12 +686,13 @@ document.addEventListener('click', function(e){
   }
   const row = e.target.closest('.row');
   if (row){
+    const idx = PANELS.indexOf(row.closest('.panel'));
+    const id = row.dataset.row;
     const open = row.classList.contains('open');
     row.parentNode.querySelectorAll('.row.open').forEach(function(r){ r.classList.remove('open'); });
-    if (!open) row.classList.add('open');
+    if (!open){ row.classList.add('open'); OPEN[idx] = id; } else { OPEN[idx] = null; }
   }
 });
-
 const TOKENS = [
   ['fg','正文 / 标题 / 字标','#0A2216','#E7EFE9'],
   ['t2','次级文字、展开项标签','#40584A','#A2B4A9'],
@@ -497,9 +703,9 @@ const TOKENS = [
   ['fill','分段底、按下底','#E9F2EC','#16211B'],
   ['fill_2','悬停底、展开区底','#F3F9F5','#121A16'],
   ['press','按下反馈','#DCEAE2','#1F2C25'],
-  ['inset','分组标题条','#F3F9F5','#0F1613'],
+  ['inset','保留位（v2.19 分组标题无底）','#F3F9F5','#0F1613'],
   ['glass','窗口底色','#FCFEFD','#0C1310'],
-  ['glass_hi','顶部高光（Tk 退化为纯色）','#FCFEFD','#0C1310'],
+  ['glass_hi','标题栏高光（比窗底亮一档）','#FFFFFF','#121A15'],
   ['glass_line','窗口内描边','#DCE9E1','#1F2C25'],
   ['glass_edge','窗口外框','#9DB5A5','#2A3A31'],
   ['switch_off','开关关态轨道','#C2D2C6','#2C3D34'],

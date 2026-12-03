@@ -22,14 +22,10 @@ for name in ('icon-light.ico', 'icon-dark.ico'):
     if os.path.isfile(src):
         shutil.copy(src, os.path.join(TMP, name))
 with open(os.path.join(TMP, 'config.json'), 'w', encoding='utf-8') as f:
-    json.dump({'ui_skin': 'liquid-glass', 'ui_appearance': 'light'}, f)
+    json.dump({'ui_skin': 'plain', 'ui_appearance': 'light'}, f)
 os.environ['ABG_BASE'] = TMP
 sys.modules.pop('settings_gui', None)
 import settings_gui as sg  # noqa: E402
-import skinfix  # noqa: E402
-
-# v2.10.0：液态玻璃不再内置，本测试按 standard 档语义跑（fixture 用户皮肤）。
-skinfix.write_glass(TMP)
 
 FAILS = []
 
@@ -371,31 +367,29 @@ try:
               for sw in app.switches.values()),
           '只读态所有功能开关置灰且不可 Tab 聚焦')
     was_probe = app.probe
-    app.probe = False        # 让设置浮层真建出来（alpha=0 仍不显示）
-    app.on_plugin_settings(app.entries[0])
+    app.probe = False        # 让行内展开真建出来（alpha=0 仍不显示）
+    app.toggle_inline(app.entries[0])
     root.update()
-    check(any('需要管理员权限' in t for t in labels(app.plugin_body)),
-          '设置浮层底部写明为什么灰')
-    app.close_plugin_settings()
+    check(any('需要管理员权限' in t for t in labels(app.main)),
+          '行内展开底部写明为什么灰')
+    app.toggle_inline(app.entries[0])
     app.probe = was_probe
     app.readonly = False
     app.rebuild()
     root.update()
 
-    # ---------------- [10] 皮肤面板键盘 ----------------
-    print('[10] 皮肤面板：卡片 / 分段 / 安装入口都可键盘聚焦')
-    app.open_skin_settings()
+    # ---------------- [10] 设置页键盘 ----------------
+    print('[10] 设置页：配色 / 明暗 / 大小 / 状态点分段都可键盘聚焦')
+    app.toggle_pane()
     root.update()
-    schain = getattr(app.skin_win, '_focus_chain', [])
-    check(len(schain) >= 6, '皮肤面板 Tab 链 = 卡片 + 三明暗 + 安装（%d）'
-          % len(schain))
-    schain[0].focus_set()
+    chain = app._set_focusables
+    check(len(chain) >= 6, '设置页 Tab 链 = 配色 + 明暗 + 大小 + 状态点 + 工具行（%d）'
+          % len(chain))
+    chain[0].focus_set()
     root.update()
-    check(app.skin_win.focus_get() is schain[0], '卡片可聚焦')
-    app.skin_win.event_generate('<Escape>')
+    check(root.focus_get() is chain[0], '配色分段可聚焦')
+    app.toggle_pane()
     root.update()
-    check(app.skin_win is None and root.focus_get() is app.pane_btn,
-          'Esc 收皮肤面板且焦点回「设置」入口')
 finally:
     sg.start_guard = ORIG['start_guard']
     os.startfile = ORIG['startfile']

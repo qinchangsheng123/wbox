@@ -9,11 +9,14 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 from ctypes import wintypes
 
 import panel_env
+import runtime_mode
 
 BASE = panel_env.BASE
+INSTALL_BASE = panel_env.INSTALL_BASE
 CFG = panel_env.CFG
 PS = panel_env.PS
 TASKLIST = panel_env.TASKLIST
@@ -167,10 +170,15 @@ def elevate_settings(args):
     返回 True 表示已经把提权副本拉起来（本进程应立即退出）。返回 False 表示
     用户拒绝了 UAC（ShellExecuteW ≤ 32，含取消）或本次已是 --elevated 副本，
     调用方应以"置灰只读"模式正常打开面板。
+
+    v2.19.0：普通用户模式**绝不**自动提权——用户明确要求普通模式，再弹 UAC
+    就把模式意图推翻了。
     """
+    if runtime_mode.is_user():
+        return False
     if '--elevated' in args:
         return False            # 已经提权过一次仍然不可写：不再递归弹 UAC
-    params = '--settings --elevated'
+    params = '--settings --elevated --mode=admin'
     if not getattr(sys, 'frozen', False):
         # 源码调试时 sys.executable 是 python.exe，只传开关会变成"python --settings"，
         # 提权副本启动即报错退出；必须把入口脚本一起带上。
@@ -193,13 +201,40 @@ def elevate_settings(args):
     return bool(rc and rc > 32)
 
 
+def open_user_settings():
+    """以普通用户模式重新打开设置面板（不提权）。返回 (ok, 说明)。
+
+    **高完整性级别进程不能调用本函数**：Popen 会继承当前高令牌，子进程会
+    带着管理员令牌按 --mode=user 运行，标题却显示「非管理员模式」——这就是
+    伪降级。降级到标准用户需要 shell/explorer 或 CreateProcessWithTokenW，
+    两者都不能在所有环境下可靠保证，所以这里硬性拒绝，并引导用户走安装器
+    创建的开始菜单「WBOX 设置（普通用户）」快捷方式。
+    """
+    if runtime_mode.token_admin():
+        return False, ('当前进程是管理员权限，无法可靠降级为普通用户；'
+                       '请从开始菜单打开「WBOX 设置（普通用户）」。')
+    cmd = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        script = os.path.abspath(sys.argv[0] or '')
+        if not (os.path.isfile(script) and script.lower().endswith('.py')):
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  'abg_main.py')
+        cmd.append(script)
+    cmd.extend(runtime_mode.USER_SETTINGS_ARGS)
+    try:
+        subprocess.Popen(cmd, cwd=INSTALL_BASE, creationflags=NOWIN,
+                         close_fds=True)
+    except Exception as e:
+        return False, '%r' % (e,)
+    return True, ''
+
 
 # ---- 面板单实例 ----
 _PANEL_MUTEX = None
 PANEL_MUTEX_NAME = 'Local\\WBOXPanelSingleton'
 
 
-def panel_single_instance(name=PANEL_MUTEX_NAME):
+def panel_single_instance(name=None):
     """命名互斥体：同一会话只留一个面板。返回 True 表示本进程应继续运行。
 
     守护有 Local\\WBOXSingleton，面板此前没有互斥：连开两次就留下两个面板
@@ -211,6 +246,7 @@ def panel_single_instance(name=PANEL_MUTEX_NAME):
     ERROR_ALREADY_EXISTS，断言会被环境带偏，还会给真实面板发弹窗消息。
     """
     global _PANEL_MUTEX
+    name = name or runtime_mode.panel_mutex_name()
     try:
         k = ctypes.WinDLL('kernel32', use_last_error=True)
         k.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
@@ -232,8 +268,11 @@ def _notify_existing_panel():
     """让已有面板弹出：向其托盘消息窗模拟一次左键（走 CMD_OPEN 队列）。
 
     message-only 窗口收不到广播、FindWindowW 也找不到，必须用
-    FindWindowExW(HWND_MESSAGE, ...) 枚举。托盘没就绪（开机自启创建失败）
-    时退回按标题直接显示主窗口。
+    FindWindowExW(HWND_MESSAGE, ...) 枚举。托盘还没就绪时：
+      - 用户模式：只认同一 exe、命令行含 --mode=user 的既有面板主窗口；
+        绝不按 'WBOX' 标题兜底（两种模式主窗口同名，会跨模式唤醒），
+        找不到就给出可读提示，绝不无声退出；
+      - 管理员模式：保留旧的按标题显示兜底（与 v2.18 行为一致）。
     """
     try:
         import tray_icon
@@ -243,18 +282,159 @@ def _notify_existing_panel():
         u.FindWindowExW.restype = wintypes.HWND
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
                                  wintypes.WPARAM, wintypes.LPARAM]
-        hwnd = u.FindWindowExW(tray_icon.HWND_MESSAGE, None, None, 'WBOX Tray')
+        # 只引用 wintypes 常量：单元测试会把 ctypes 换成只带 windll 的替身，
+        # 这里若再读 ctypes.c_int 会在进入查找前就抛错并被兜底吞掉。
+        u.ShowWindow.argtypes = [wintypes.HWND, wintypes.INT]
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        hwnd = 0
+        # 托盘窗口是面板启动后才建的：重复启动恰好撞上创建过程时稍等片刻。
+        for _ in range(3):
+            hwnd = u.FindWindowExW(tray_icon.HWND_MESSAGE, None, None,
+                                   runtime_mode.tray_window_title())
+            if hwnd:
+                break
+            time.sleep(0.2)
         if hwnd:
             u.PostMessageW(hwnd, tray_icon.WM_TRAY, 1, tray_icon.WM_LBUTTONUP)
             return
+        if runtime_mode.is_user():
+            hwnd = _user_panel_hwnd()
+            if hwnd:
+                u.ShowWindow(hwnd, 9)            # SW_RESTORE
+                u.SetForegroundWindow(hwnd)
+                return
+            _panel_unreachable_notice()
+            return
         u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         u.FindWindowW.restype = wintypes.HWND
-        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        u.SetForegroundWindow.argtypes = [wintypes.HWND]
         hwnd = u.FindWindowW(None, 'WBOX')
         if hwnd:
             u.ShowWindow(hwnd, 5)         # SW_SHOW
             u.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _process_image_path(pid):
+    """按 pid 取映像路径（只读查询；失败返回空串）。"""
+    try:
+        k = ctypes.windll.kernel32
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                  wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        h = k.OpenProcess(0x1000, False, int(pid))   # QUERY_LIMITED_INFORMATION
+        if not h:
+            return ''
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value
+            return ''
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return ''
+
+
+def _process_cmdline(pid):
+    """按 pid 取命令行（WMI/CIM 只读查询；失败返回空串）。"""
+    try:
+        rc, out = ps_run('(Get-CimInstance Win32_Process -Filter '
+                         '"ProcessId=%d").CommandLine' % int(pid), timeout=5)
+    except Exception:
+        return ''
+    if rc != 0:
+        return ''
+    lines = (out or '').strip().splitlines()
+    return lines[0].strip() if lines else ''
+
+
+def _cmdline_is_user_mode(cmd):
+    argv = runtime_mode.split_windows_cmdline(cmd)
+    low = [str(a).lower() for a in argv]
+    mode = ''
+    for i, arg in enumerate(low):
+        if arg.startswith('--mode='):
+            mode = arg.split('=', 1)[1]
+        elif arg == '--mode' and i + 1 < len(low):
+            mode = low[i + 1]
+    return mode == 'user'
+
+
+def _same_user_panel_process(pid):
+    """该 pid 是否是本 exe 的普通模式面板（exe 路径 + --mode=user 双确认）。
+
+    只认命令行，不看令牌/标题：管理员面板也由同一 exe 启动（可能同一用户
+    SID），命令行里的 --mode 是唯一可靠区分；exe 路径相同则不会跨安装。
+    """
+    exe = _process_image_path(pid)
+    if not exe:
+        return False
+    try:
+        same = (os.path.normcase(os.path.abspath(exe))
+                == os.path.normcase(os.path.abspath(sys.executable)))
+    except Exception:
+        same = False
+    if not same:
+        return False
+    return _cmdline_is_user_mode(_process_cmdline(pid))
+
+
+def _user_panel_hwnd():
+    """找同一 exe、--mode=user 的既有面板主窗口（找不到返回 0）。"""
+    try:
+        u = ctypes.windll.user32
+        proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                   wintypes.LPARAM)
+        u.EnumWindows.argtypes = [proto, wintypes.LPARAM]
+        u.EnumWindows.restype = wintypes.BOOL
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                               ctypes.POINTER(wintypes.DWORD)]
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                    wintypes.INT]
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                     wintypes.INT]
+        found = []
+
+        def _cb(hwnd, _lp):
+            pid = wintypes.DWORD(0)
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return True
+            cls = ctypes.create_unicode_buffer(64)
+            u.GetClassNameW(hwnd, cls, 64)
+            if cls.value != 'TkTopLevel':
+                return True
+            title = ctypes.create_unicode_buffer(64)
+            u.GetWindowTextW(hwnd, title, 64)
+            if title.value != 'WBOX':        # 只认主窗口，不拉对话框
+                return True
+            if _same_user_panel_process(pid.value):
+                found.append(hwnd)
+                return False
+            return True
+
+        u.EnumWindows(proto(_cb), 0)
+        return found[0] if found else 0
+    except Exception:
+        return 0
+
+
+def _panel_unreachable_notice():
+    """唤醒失败时的可读提示：重复启动的实例不能一声不响地消失。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            'WBOX 设置已经在运行，但暂时没能切换到它的窗口。\n'
+            '请稍后再试，或从通知区（系统托盘）的 WBOX 图标打开。',
+            'WBOX', 0x40)                # MB_OK | MB_ICONINFORMATION
     except Exception:
         pass
 

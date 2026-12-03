@@ -29,6 +29,9 @@ u32 = ctypes.WinDLL('user32', use_last_error=True)
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 
 WM_CLOSE = 0x0010
+# 同一宿主进程结束失败时的日志节流窗口（秒）。监视期每 0.4s 扫一次，
+# 受保护进程会一直失败，不去重就是同一批 PID 刷屏数小时。
+KILL_FAIL_LOG_SEC = 60.0
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
 TH32CS_SNAPPROCESS = 0x00000002
@@ -249,6 +252,9 @@ class PopupGuard(object):
         self.observe_only = bool(self.cfg.get('observe_only', False))
         self.records = []          # 最近 20 条动作（进程名/标题/pid/规则/结果）
         self.record_seq = 0        # 变化计数，插件据此决定是否落盘
+        # v2.14.0：结束失败日志节流。key=(pid, exe, 创建时间)，带创建时间
+        # 是为了 PID 复用时当成新进程重新记一次；60s 内同键只打一条。
+        self._kill_fail_logged = {}
         self._path_cache = {}      # 单轮扫描内的 pid -> 路径（每轮清空，防 pid 复用）
 
     # ---------- 开关 ----------
@@ -289,6 +295,7 @@ class PopupGuard(object):
         self.early_attempts.clear()
         self.early_logged.clear()
         self.early_failed.clear()
+        self._kill_fail_logged.clear()
 
     def arm(self, now=None, procs=None):
         """游戏全部退出时调用：立刻清一轮进程，再拍窗口基线开始监视。"""
@@ -308,6 +315,7 @@ class PopupGuard(object):
         self.early_attempts.clear()
         self.early_logged.clear()
         self.early_failed.clear()
+        self._kill_fail_logged.clear()
         self._path_cache = {}
 
         # 关键一步：弹窗宿主在游戏启动时就已经拉起来了，退出那一刻直接清掉，
@@ -500,8 +508,15 @@ class PopupGuard(object):
                 self.log('%s：结束弹窗宿主 %s (pid %d) 及 %d 个子进程 —— %s' %
                          (why, exe, pid, sub_ok, path))
             else:
-                self.log('%s：结束弹窗宿主失败 %s (pid %d) —— %s' %
-                         (why, exe, pid, path))
+                # v2.14.0：失败日志节流。监视期每轮都会重扫到同一批受保护
+                # 宿主（打不开/权限不足），旧实现每轮打一条，同一批 PID 刷屏。
+                # key 带创建时间，PID 被复用成另一个进程时会重新记一次。
+                key = (pid, (exe or '').lower(), born)
+                now = time.time()
+                if now - self._kill_fail_logged.get(key, 0.0) >= KILL_FAIL_LOG_SEC:
+                    self._kill_fail_logged[key] = now
+                    self.log('%s：结束弹窗宿主失败 %s (pid %d) —— %s' %
+                             (why, exe, pid, path))
         if not hits and not quiet:
             self.log('%s：未发现弹窗宿主进程' % why)
         return done

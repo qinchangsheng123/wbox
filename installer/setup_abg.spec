@@ -126,7 +126,9 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=['vcruntime140.dll'],
+    # python38.dll 不压缩：与主程序 spec 同口径——共享运行时 68 项要求
+    # 安装器内嵌与 app\ 落地文件逐字节一致（v2.24.0 起，py-spy 也靠它）。
+    upx_exclude=['vcruntime140.dll', 'python38.dll'],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

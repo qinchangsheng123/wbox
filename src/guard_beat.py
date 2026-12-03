@@ -32,7 +32,11 @@ import threading
 import time
 from ctypes import wintypes
 
-PIPE_NAME = r'\\.\pipe\WBOXGuardBeat'
+import runtime_mode
+
+# v2.19.0：管理员模式沿用原名（与旧版逐字一致）；普通用户模式带用户 SID 后缀，
+# 避免管理员创建的高完整性管道对标准用户直接 ACCESS_DENIED。
+PIPE_NAME = runtime_mode.pipe_name()
 
 # ---- Win32 常量（只挑用到的，别整包抄） ----
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -92,8 +96,10 @@ class BeatServer(object):
     「守护没在运行」——心跳机制任何一环坏掉都必须以这种方式降级，不能卡死。
     """
 
-    def __init__(self, pipe_name=PIPE_NAME, provider=None):
-        self.pipe_name = pipe_name
+    def __init__(self, pipe_name=None, provider=None):
+        # 缺省取模块属性而不是默认参数：模式在 import 之后才确定、测试也会
+        # 直接改 guard_beat.PIPE_NAME，两种场景都要能生效。
+        self.pipe_name = pipe_name or PIPE_NAME
         self.provider = provider
         self._running = False
         self._thread = None
@@ -215,32 +221,53 @@ class BeatServer(object):
 
 # ============================================================ 客户端（面板）
 
-def read_status(pipe_name=None, deadline_ms=DEFAULT_DEADLINE_MS):
-    """连一次心跳管道，读一行状态。返回 dict 或 None。
+def _missing_reason(err):
+    """CreateFileW 打不开管道时的稳定原因码（重试与快速失败共用）。"""
+    if err == ERROR_ACCESS_DENIED:
+        return 'access_denied'
+    if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
+        return 'not_running'
+    return 'busy'
 
-    pipe_name 缺省取模块常量 PIPE_NAME（函数体内取值而不是默认参数：
-    测试要换测试管道名时改 guard_beat.PIPE_NAME 即可生效）。
 
-    None 的含义固定是"守护没在运行"（管道不存在 / 忙 / 超时 / 数据读不全）。
-    绝不抛异常、绝不无限阻塞：所有等待都受 deadline 约束，客户端句柄设了
-    PIPE_NOWAIT，ReadFile 拿不到数据立即返回。
+def read_status_detail(pipe_name=None, deadline_ms=DEFAULT_DEADLINE_MS,
+                       retry_missing=True):
+    """连一次心跳管道，返回 (payload | None, reason)。
+
+    reason 是给用户看原因的稳定代码，不让「读不到」一律伪装成「没运行」：
+      not_running   管道不存在（该模式的守护确实没起）
+      access_denied 管道存在但本进程无权打开（典型：跨模式 / 跨完整性级别）
+      busy          管道实例被占用（连发两次 / 服务端正忙）
+      timeout       连上了但 deadline 内没读到完整一行
+      empty         读到空行（服务端主动断开）
+      bad_json      读到的内容不是一行 JSON 对象
+      error_<n>     其他 Win32 错误
+    payload 非 None 时 reason 为 ''。
+
+    retry_missing=False：管道打不开就立刻返回原因，不在预算内空转。
+    只适用于「另一模式是否在跑」这类**仅作提示**的探测——它每次调用都拿不到
+    管道时会把整个 deadline 睡满（120 ms），v2.19.4 前正是它在设置页每 2 秒
+    冻住一次 UI。启动竞态（守护刚起）仍然走默认的重试路径。
     """
     k = _kernel()
     pipe_name = pipe_name or PIPE_NAME
     deadline = time.time() + max(0.05, deadline_ms / 1000.0)
     h = None
+    last_err = 0
     while True:
         h = k.CreateFileW(pipe_name, GENERIC_READ, 0, None, OPEN_EXISTING, 0, None)
         if h not in (None, INVALID_HANDLE_VALUE):
             break
         err = k.GetLastError()
+        last_err = err
         # 管道不存在 / 忙都允许在预算内重试：守护刚起、面板连发两次的竞态。
-        # 预算耗尽就按"没在运行"交卷。
         if err not in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
                        ERROR_PIPE_BUSY, ERROR_ACCESS_DENIED):
-            return None
+            return None, 'error_%d' % err
+        if not retry_missing:
+            return None, _missing_reason(err)
         if time.time() >= deadline:
-            return None
+            return None, _missing_reason(err)
         time.sleep(0.03)
     data = b''
     try:
@@ -269,9 +296,40 @@ def read_status(pipe_name=None, deadline_ms=DEFAULT_DEADLINE_MS):
             pass
     line = data.split(b'\n')[0].strip()
     if not line:
-        return None
+        return None, ('timeout' if time.time() >= deadline else 'empty')
     try:
         payload = json.loads(line.decode('utf-8', 'replace'))
     except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
+        return None, 'bad_json'
+    if not isinstance(payload, dict):
+        return None, 'bad_json'
+    return payload, ''
+
+
+def read_status(pipe_name=None, deadline_ms=DEFAULT_DEADLINE_MS):
+    """兼容入口：返回 dict 或 None（None = 读不到）。
+
+    需要区分「没运行 / 权限不足 / 超时」的调用方请用 read_status_detail()。
+    """
+    payload, _reason = read_status_detail(pipe_name, deadline_ms=deadline_ms)
+    return payload
+
+
+def reason_text(reason):
+    """把 read_status_detail 的原因代码翻成面板可展示的一句人话。"""
+    r = str(reason or '')
+    if r in ('', 'not_running'):
+        return '守护没在运行'
+    if r == 'access_denied':
+        return '无法读取状态（权限不足）'
+    if r == 'busy':
+        return '守护状态读取失败（通道忙）'
+    if r == 'timeout':
+        return '无法读取状态（超时）'
+    if r == 'empty':
+        return '无法读取状态（未收到数据）'
+    if r == 'bad_json':
+        return '无法读取状态（数据格式异常）'
+    if r.startswith('error_'):
+        return '无法读取状态（系统错误 %s）' % r[6:]
+    return '无法读取状态'

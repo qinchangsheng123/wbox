@@ -17,11 +17,12 @@ WM_SETTINGCHANGE / RedrawWindow / SHChangeNotify 也刷不掉，只有悬停或 
 """
 import atexit
 import ctypes
-import os
 import queue
 import threading
 import weakref
 from ctypes import wintypes
+
+import runtime_mode
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 1, 2, 4, 0x10
@@ -192,9 +193,12 @@ class TrayIcon(object):
     active 为 False 表示任何一环没起来，调用方应当作「没有托盘」继续跑。
     """
 
-    def __init__(self, icon_path, tip='WBOX'):
+    def __init__(self, icon_path, tip='WBOX', title=None):
         self.icon_path = icon_path
         self.tip = tip
+        # 消息窗标题必须按模式隔离：重复启动时 win_env 按标题找已有托盘，
+        # 两种模式同名会把对方的面板唤到前台。
+        self.title = title or runtime_mode.tray_window_title()
         self.commands = queue.Queue()
         self.active = False
         self.error = ''           # 起不来的原因，面板写日志用（不弹框）
@@ -331,7 +335,7 @@ class TrayIcon(object):
         if not u.RegisterClassW(ctypes.byref(wc)):
             self.error = 'RegisterClassW 失败（类名冲突）'
             return
-        hwnd = u.CreateWindowExW(0, cls_name, 'WBOX Tray', 0, 0, 0, 0, 0,
+        hwnd = u.CreateWindowExW(0, cls_name, self.title, 0, 0, 0, 0, 0,
                                  HWND_MESSAGE, None, hinst, None)
         if not hwnd:
             u.UnregisterClassW(cls_name, hinst)

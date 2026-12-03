@@ -1,6 +1,6 @@
 # WBOX 插件开发规范
 
-适用版本：**WBOX v2.18.0**，插件 API 版本 **`API_VERSION = 1`**
+适用版本：**WBOX v2.24.0**，插件 API 版本 **`API_VERSION = 1`**
 文档状态：与 `src/plugin_api.py`、`src/plugin_host.py`、`src/plugin_package.py`、
 `src/guard_core.py` 的实际行为逐条对齐（2026-11-17 校对，2026-11-18 同步
 v2.11.0 系统标识全量改名；同日 v2.11.3 补 `publisher` / `homepage` /
@@ -11,11 +11,18 @@ v2.11.0 系统标识全量改名；同日 v2.11.3 补 `publisher` / `homepage` /
 钩子耗时监测与卡顿降级（§5.6）、`ctx.spawn` 异步契约（§4.1 / §5.6）、
 `events` 进 `import_core` 白名单（§4.2）、结构化事件流与诊断包（§9.6）、
 配置统一校验与迁移留痕——**API_VERSION 与包格式不变，新增均为向后兼容扩展**；
-v2.18.0 删除齿轮浮层菜单与 `gui_menu_rows()` 契约，插件状态只由行尾状态点表达，
+v2.18.0 删除齿轮浮层菜单与 `gui_menu_rows()` 契约，插件状态只由行尾状态点表达；
+v2.19.0 管理员 / 普通用户双运行模式：`requires_admin` 的插件在普通模式下
+**import 前跳过**（§3 表）；v2.20.0 插件设置收敛为行内展开单轨（v2.17 口径
+不变）；v2.22.0 本体移除 gamepp 插件（插件仓库仍可单独下载，官方插件余七个）；
+v2.23.0 皮肤改为「整块面板」语义、面板内置三套配色，插件 API 不受影响；
+v2.24.0 全库死代码清理（`guard_core.run_capture` 删除——规范 API 表从未收录），
 **API_VERSION、包格式与已有钩子全部不变**）。
 面板操作说明按 WBOX 界面写成：**v2.17.0 起只有默认骨架**——左上角字标
 **WBOX** 只作身份标识（可拖窗，不绑点击），右上角「设置」是唯一的二级入口，
-同窗换页、不弹浮层。v2.18.0 起连齿轮气泡菜单也一并删除。v2.11.0 起系统标识（exe、安装目录、计划任务、注册表键、管道/互斥体、
+同窗换页、不弹浮层。v2.18.0 起连齿轮气泡菜单也一并删除。v2.23.0 起
+「皮肤」= 整块面板，默认面板内置三套配色（默认 / 暖灰 / 冷蓝），设置页直接选。
+v2.11.0 起系统标识（exe、安装目录、计划任务、注册表键、管道/互斥体、
 备份目录）也统一 WBOX——旧 Wingman 安装由安装器自动迁移。
 
 ---
@@ -52,8 +59,9 @@ v2.11.3 起安装框把可判断的东西摆出来（**都是线索，不是担�
 所以判断标准只有一条：**这个包的来源你是否信得过。** 没写 `publisher` 的包，
 界面会明说「来源不明」；`builtin: true` 不算任何担保（那个字段谁都能写）。
 
-如果你只是想让游戏联动某个程序，先看现有五个内置插件能不能改配置解决；
-写代码是最后手段。
+如果你只是想让游戏联动某个程序，先看插件仓库的七个官方插件
+（afterburner / ace / popup / desktop_hud / shutdown_bin / idle_shutdown /
+local_ai）能不能改配置解决；写代码是最后手段。
 
 ---
 
@@ -88,9 +96,8 @@ v2.11.3 起安装框把可判断的东西摆出来（**都是线索，不是担�
 ├─ config.json
 ├─ guard.log
 └─ plugins\
-   ├─ afterburner\             ← 内置插件
+   ├─ afterburner\             ← 官方插件（插件仓库装进来）
    ├─ ace\
-   ├─ gamepp\
    ├─ popup\
    └─ <你的 id>\               ← 插件目录名必须等于 manifest 的 id
       ├─ plugin.json           必填
@@ -111,7 +118,8 @@ v2.11.3 起安装框把可判断的东西摆出来（**都是线索，不是担�
 - **目录名必须与 `plugin.json` 的 `id` 完全一致**（打 zip 时强校验；
   直接放目录时不一致只告警，以 `manifest.id` 为准）。
 
-内置插件就是范例：`afterburner` / `ace` / `gamepp` / `popup`。
+官方插件就是范例：`afterburner` / `ace` / `popup` / `desktop_hud` 等，
+源码全部公开在插件仓库（v2.11.3 起本体不带插件）。
 不要用 `my-plugin`（连字符非法）、`MyPlugin`（大写非法）、`2fast`（数字开头非法）。
 
 ### 2.2 零插件也能跑
@@ -245,7 +253,7 @@ v2.11.3 起安装框把可判断的东西摆出来（**都是线索，不是担�
 #### `key` —— 点路径，落盘到 `config.json`
 
 - 语法：`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`，即点号分隔的
-  标识符序列，如 `gamepp.path`、`desktop_hud.show_cpu`。首段不允许数字开头。
+  标识符序列，如 `afterburner.path`、`desktop_hud.show_cpu`。首段不允许数字开头。
 - 面板保存时按点路径写 `config.json`（`demo_hello.count` 落盘为嵌套的
   `{"demo_hello": {"count": ...}}`），用户值优先于默认值，与 §7 的合并口径一致。
 - 请只用**自己插件声明过的**键（§7.1 的 `toggle` / `config.keys`）。宿主解析
@@ -386,7 +394,7 @@ core.run_hidden([core.TASKKILL, '/PID', str(pid), '/F'])
 
 | 名字 | 里面有什么 | 典型用途 |
 | --- | --- | --- |
-| `guard_core` | `snapshot()` / `process_path(pid)` / `run_hidden(args)` / `run_capture(args)` / `shell_execute_runas(path)` / `enable_debug_privilege()` / 常量 `TASKKILL` `TASKLIST` `POWERSHELL` `CREATE_NO_WINDOW` `RTSS_NAMES` | 启动/结束进程、提权、取路径 |
+| `guard_core` | `snapshot()` / `process_path(pid)` / `run_hidden(args)` / `shell_execute_runas(path)` / `enable_debug_privilege()` / 常量 `TASKKILL` `TASKLIST` `POWERSHELL` `CREATE_NO_WINDOW` `RTSS_NAMES` | 启动/结束进程、提权、取路径 |
 | `ace_native` | ACE 清理的原生实现（四道闸门在内） | ACE 相关动作 |
 | `popup_guard` | 弹窗拦截的原生实现（窗口枚举 / WM_CLOSE / 进程树） | 弹窗相关动作 |
 | `game_lib` | Steam / Epic / WeGame / GOG / Ubisoft 库扫描 | 找游戏目录 |
@@ -573,8 +581,7 @@ log   cfg    sun    moon    check  close  plus  trash  folder  admin
 - 想加新图标**不是插件侧能解决的事**：要同时改 `design/generate_icons.py`
   与 `settings_gui.Glyph.draw` 两处并重新出图，属于内核改动。
 
-现有 4 个内置插件的选择可作参考：`afterburner=plane`、`gamepp=pulse`、
-`ace=shield`、`popup=block`。
+现有官方插件的选择可作参考：`afterburner=plane`、`ace=shield`、`popup=block`。
 
 ---
 
@@ -723,11 +730,11 @@ C:\Python38\python.exe tools\pack.py --check dist\demo_hello-v1.0.0.zip
   把备份搬回；首发安装被打断则用完整暂存目录补完；两者都不行才报"需要重装"。
   孤儿暂存目录（`.plugin-staging-*`，超过 6 小时无人认领）一并清掉。
 - **卸载**：点插件整行展开 → 展开块底部「卸载此插件」。目录移到
-  `%LOCALAPPDATA%\WBOX\removed-plugins-<时间戳>\`。内置插件也允许删。
+  `%LOCALAPPDATA%\WBOX\removed-plugins-<时间戳>\`。官方插件也允许删。
 - **生效**：面板写 `plugins_reload.flag`；守护在**会话 idle** 时重建宿主，
   最多 2 秒延迟。游戏会话中安装的插件从**下一局**开始接管。
-- **升级安装包不会覆盖用户插件**：安装器只覆盖 `afterburner/ace/gamepp/popup/desktop_hud`
-  五个内置目录，其它目录在升级/卸载前会先备份。
+- **升级安装不覆盖任何插件**：v2.11.3 起本体不带插件，安装器对 `plugins\`
+  目录整份原样保留（先暂存、装完还原），你的插件跨版本升级不受影响。
 
 ---
 
@@ -877,7 +884,6 @@ class Plugin(WBOXPlugin):
 
 | 插件 | 位置 | 值得看的地方 |
 | --- | --- | --- |
-| `gamepp` | `plugins\gamepp\plugin.py` | 最简洁的完整例子：所有权语义（只关自己拉起的）、`retry_close` 用法、注册表探测 |
 | `afterburner` | `plugins\afterburner\plugin.py` | 父子进程树处理、RTSS 家族 |
 | `ace` | `plugins\ace\plugin.py` | `ctx.import_core('ace_native')` + 四道闸门的正确调用姿势 |
 | `popup` | `plugins\popup\plugin.py` | `request_fast_poll` 登记快节拍、`protect_names` 保护名单 |

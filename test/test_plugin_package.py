@@ -96,15 +96,31 @@ def main():
     plugins = os.path.join(base, 'plugins')
     os.makedirs(plugins)
     try:
-        print('[1] 真实插件能用 pack_plugin 打出规范包，且自检通过')
+        print('[1] 真实插件打成规范 zip 后通过校验，且自检通过')
         out_dir = os.path.join(tmp, 'dist')
         src_root = _plugin_src.plugins_root()
         zp = ''
         if not src_root:
             print('  skip 未找到插件源码（../wbox-plugins 或 WBOX_PLUGINS_SRC）')
         else:
-            for pid in ('afterburner', 'ace', 'popup', 'gamepp'):
-                zp = plugin_package.pack_plugin(os.path.join(src_root, pid), out_dir)
+            # v2.19.5：src/plugin_package.pack_plugin 已删（打包走
+            # wbox-plugins\tools\pack.py 与 installer\pack_plugin.py），
+            # 这里直接按 wbox-plugin-zip-v1 布局手工打包验证校验器。
+            import zipfile as _zf
+            for pid in ('afterburner', 'ace', 'popup'):
+                src_dir = os.path.join(src_root, pid)
+                zp = os.path.join(out_dir, pid + '-v.zip')
+                os.makedirs(out_dir, exist_ok=True)
+                with _zf.ZipFile(zp, 'w') as z:
+                    for dp, dns, fns in os.walk(src_dir):
+                        dns[:] = [d for d in dns if d != '__pycache__']
+                        for fn in fns:
+                            if fn.endswith(('.pyc', '.pyo')):
+                                continue
+                            fp = os.path.join(dp, fn)
+                            # wbox-plugin-zip-v1：单一顶层目录 <id>/…
+                            rel = os.path.relpath(fp, src_dir).replace('\\', '/')
+                            z.write(fp, pid + '/' + rel)
                 info = plugin_package.inspect_zip(zp)
                 # v2.11.3：本体不带插件，连官方包也不再算"内置"（builtin=False），
                 # 但 publisher 与 id 命中时信任等级仍是 official。
@@ -112,7 +128,8 @@ def main():
                       and info['trust'] == 'official',
                       '%s-v.zip 通过校验（%d 文件 / %d B，非内置 / 官方）'
                       % (pid, len(info['members']), info['total_bytes']))
-            check(os.path.isfile(zp + '.sha256'), '打包同时产出 .sha256 侧车')
+            check(not os.path.isfile(zp + '.sha256'),
+                  '手工打包不产出 .sha256 侧车（该职责在打包工具）')
 
         print('[2] 安装 -> 宿主发现 -> 内容逐字节一致')
         zp = write_zip(os.path.join(tmp, 'demo.zip'), good_entries())
