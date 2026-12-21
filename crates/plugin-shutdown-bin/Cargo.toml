@@ -1,0 +1,24 @@
+[package]
+name = "plugin-shutdown-bin"
+version = "0.8.0"
+edition = "2021"
+description = "WBOX Rust zip 插件：shutdown_bin"
+license = "MIT"
+
+[lib]
+name = "plugin_shutdown_bin"
+crate-type = ["cdylib"]
+
+[dependencies]
+wbox-core = { path = "../wbox-core", default-features = false }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+serde_json = "1"

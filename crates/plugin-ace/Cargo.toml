@@ -1,0 +1,14 @@
+[package]
+name = "plugin-ace"
+version = "0.8.0"
+edition = "2021"
+description = "WBOX Rust zip 插件：ace"
+license = "MIT"
+
+[lib]
+name = "plugin_ace"
+crate-type = ["cdylib"]
+
+[dependencies]
+wbox-core = { path = "../wbox-core", default-features = false, features = ["ace-service"] }
+serde_json = "1"

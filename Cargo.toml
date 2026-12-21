@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[package]
+name = "wbox-rs"
+version = "1.0.0-rc.13"
+edition = "2021"
+description = "WBOX Rust 守护内核（闸门/事件/托盘/插件宿主）+ CPUI 轻量设置面板"
+license = "MIT"
+
+[dependencies]
+# 插件/内核共享库（workspace 成员）
+wbox-core = { path = "crates/wbox-core" }
+# Win32 API：类型化 COM / 命名管道 / 进程操作 / 原生文件对话框
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_System_Com",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_UI_HiDpi",
+    "Win32_System_Registry",
+] }
+# 托盘图标
+tray-icon = "0.27"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 皮肤包 zip 解压 + 托盘 ICO 内嵌 PNG 解码
+flate2 = "1"
+# zip 插件：动态加载 Rust cdylib + 解压安装包 + 来源指纹
+libloading = "0.8"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+# 插件包签名验证（v0.9.2）：公钥编译进内核，zip 内 DLL 验签通过才加载
+minisign-verify = "0.3.0"
+# CPUI 面板（纯 CPU 渲染，钉死版本防 0.2.x API 漂移）
+cpui = { version = "=0.2.0" }
+
+# v0.9.4：exe 资源（图标 / VERSIONINFO / DPI manifest），只参与构建
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

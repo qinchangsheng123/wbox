@@ -1,0 +1,99 @@
+[package]
+name = "gtk-sys"
+links = "gtk-3"
+build = "build.rs"
+description = "FFI bindings to libgtk-3"
+keywords = ["gtk", "ffi", "gtk-rs", "gnome"]
+
+[package.version]
+workspace = true
+
+[package.authors]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+features = []
+rustc-args = ["--cfg", "docsrs"]
+
+[package.metadata.system-deps."gtk+_3_0"]
+name = "gtk+-3.0"
+version = "3.22"
+
+[package.metadata.system-deps."gtk+_3_0".v3_24]
+version = "3.24"
+
+[package.metadata.system-deps."gtk+_3_0".v3_24_1]
+version = "3.24.1"
+
+[package.metadata.system-deps."gtk+_3_0".v3_24_8]
+version = "3.24.8"
+
+[package.metadata.system-deps."gtk+_3_0".v3_24_9]
+version = "3.24.9"
+
+[package.metadata.system-deps."gtk+_3_0".v3_24_11]
+version = "3.24.11"
+
+[package.metadata.system-deps."gtk+_3_0".v3_24_30]
+version = "3.24.30"
+
+[lib]
+name = "gtk_sys"
+
+[dependencies]
+libc = "0.2"
+
+[dependencies.atk-sys]
+workspace = true
+
+[dependencies.cairo-sys]
+workspace = true
+
+[dependencies.gdk-pixbuf-sys]
+workspace = true
+
+[dependencies.gdk-sys]
+workspace = true
+
+[dependencies.gio-sys]
+workspace = true
+
+[dependencies.glib-sys]
+workspace = true
+
+[dependencies.gobject-sys]
+workspace = true
+
+[dependencies.pango-sys]
+workspace = true
+
+[build-dependencies]
+system-deps = "9"
+
+[dev-dependencies]
+shell-words = "1.0.0"
+tempfile = "3"
+
+[features]
+v3_24 = []
+v3_24_8 = ["v3_24_1"]
+v3_24_9 = ["v3_24_8"]
+v3_24_11 = ["v3_24_9"]
+v3_24_30 = ["v3_24_11"]
+v3_24_1 = ["v3_24"]

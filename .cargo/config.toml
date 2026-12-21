@@ -1,0 +1,8 @@
+# v0.9.1: crates.io 依赖固化到 vendor/，构建离线可复现。
+# cpui 0.2.0 是与 Winc 同源的新 crate（2026-12-09 发布），以管理员权限运行，
+# 不允许构建时临时拉取远端源码。新增依赖必须重新 cargo vendor 并提交。
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

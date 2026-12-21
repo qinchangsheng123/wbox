@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WBOX-RS 插件开发指南（Rust DLL）</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --card:#ffffff; --text:#20242a; --muted:#5d6673; --line:#dfe3e8; --accent:#0b63c5; --code:#f1f3f6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#15181c; --card:#1e2329; --text:#e9edf2; --muted:#9aa5b1; --line:#343b44; --accent:#6aa9ff; --code:#161b20; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.7 "Segoe UI", "Microsoft YaHei", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { margin: 0 0 6px; font-size: 30px; }
+  h2 { margin-top: 34px; padding-bottom: 6px; border-bottom: 1px solid var(--line); font-size: 21px; }
+  h3 { margin-top: 24px; font-size: 17px; }
+  p, li { color: var(--text); }
+  .lead { color: var(--muted); margin-top: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px 22px; margin: 18px 0; }
+  code, pre { font-family: Consolas, "Cascadia Mono", monospace; background: var(--code); border-radius: 5px; }
+  code { padding: 1px 5px; }
+  pre { padding: 12px 14px; overflow: auto; border: 1px solid var(--line); }
+  pre code { padding: 0; }
+  table { width:100%; border-collapse: collapse; margin: 12px 0; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--code); }
+  .note { border-left: 4px solid var(--accent); padding: 8px 14px; background: var(--card); }
+  a { color: var(--accent); }
+  ol.steps li { margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>WBOX-RS 插件开发指南</h1>
+  <p class="lead">适用于 WBOX-RS 1.0.0-rc.13+，ABI 版本 2。当前生态只支持纯 Rust DLL 插件与 minisign 签名；不支持 Python 插件/面板，也不提供普通用户模式。</p>
+
+  <div class="card note">
+    <strong>先看结论：</strong>一个插件就是一个 zip，根目录放 <code>plugin.json</code> 和一个入口 DLL；
+    DLL 必须用 <code>wbox_core::export_plugin!</code> 导出三个 ABI v2 函数，并由 WBOX 发布密钥对 DLL 字节签名。
+    加载器在内置公钥验签通过后才会调用插件。
+  </div>
+
+  <h2>1. 目录结构</h2>
+<pre><code>hello-0.1.0.zip
+├─ plugin.json
+└─ plugin_hello.dll</code></pre>
+  <p>不能把文件再套一层目录。zip 里不能有绝对路径、<code>..</code> 或符号链接条目，否则加载器会拒绝整包。</p>
+
+  <h2>2. 最小清单</h2>
+<pre><code>{
+  "id": "hello",
+  "name": "你好插件",
+  "version": "0.1.0",
+  "api": 1,
+  "icon": "pulse",
+  "order": 900,
+  "publisher": "Your Name",
+  "permissions": [],
+  "tip": "一个最小的 Rust 插件示例。",
+  "description": "演示插件生命周期。",
+  "settings": [],
+  "config": { "keys": [] },
+  "entry": "plugin_hello.dll",
+  "signature": "&lt;minisign 文本签名&gt;"
+}</code></pre>
+  <p>加载器只强制要求 <code>id</code>、<code>entry</code> 与 <code>signature</code>；
+  其余字段用于设置页展示、排序和来源确认。完整字段表见
+  <a href="PLUGIN-SPEC.md">PLUGIN-SPEC.md</a>。</p>
+
+  <h2>3. 导出 ABI</h2>
+  <p>DLL 采用 <code>cdylib</code>。ABI v2 由 <code>wbox_core::export_plugin!</code> 统一生成
+  <code>wbox_abi_version</code> / <code>wbox_plugin_new</code> / <code>wbox_plugin_drop</code>，
+  不要手写 ABI v1 的三个符号：</p>
+<pre><code>mod hello;
+
+wbox_core::export_plugin!(hello::build);</code></pre>
+  <ul>
+    <li><code>wbox_abi_version</code> 返回 <code>wbox_core::abi::ABI_VERSION</code>（当前为 2）。</li>
+    <li>构造与析构都包在 <code>catch_unwind</code> 内；<code>wbox_plugin_new</code> 失败返回空指针。</li>
+    <li>内核把 <code>wbox_plugin_new</code> 的返回指针当作 <code>Box&lt;dyn Plugin&gt;</code>
+      的裸指针（<code>Box&lt;Box&lt;dyn Plugin&gt;&gt;::into_raw</code> 的结果），卸载前调用
+      插件 DLL 自己的 <code>wbox_plugin_drop</code> 释放（跨 DLL 堆安全）；不要在宿主侧
+      <code>Box::from_raw</code>。</li>
+  </ul>
+  <p>ABI 版本不匹配或缺少任一导出符号都会被拒绝，但不会影响其他插件和内核启动。
+  清单里的 <code>api: 1</code> 是清单结构版本；二进制 ABI 是 2，两者不是同一个版本号。</p>
+
+  <h2>4. 实现 Plugin trait</h2>
+<pre><code>use wbox_core::config::Config;
+use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+
+pub struct HelloPlugin { enabled: bool }
+
+pub fn build() -&gt; Box&lt;dyn Plugin&gt; {
+    Box::new(HelloPlugin { enabled: true })
+}
+
+impl Plugin for HelloPlugin {
+    fn id(&amp;self) -&gt; &amp;'static str { "hello" }
+    fn version(&amp;self) -&gt; &amp;'static str { "0.1.0" } // 第三方 id 无内置版本表
+    fn enabled(&amp;self) -&gt; bool { self.enabled }
+
+    fn on_config(&amp;mut self, _cfg: &amp;Config) {}
+    fn on_session(&amp;mut self, _ev: SessionEvent, _env: &amp;mut TickEnv) {}
+    fn on_tick(&amp;mut self, _env: &amp;mut TickEnv) {}
+
+    fn on_start(&amp;mut self, _env: &amp;mut TickEnv) {}
+    fn on_exit(&amp;mut self, _reason: &amp;str, _log: &amp;dyn Fn(&amp;str)) {}
+}</code></pre>
+  <ul>
+    <li>钩子由内核 <code>catch_unwind</code> 隔离，但不要依赖 panic 做控制流。</li>
+    <li>不要在钩子中阻塞；需要采样/COM/窗口时请自行创建工作线程并负责回收。</li>
+    <li><code>on_exit</code> 应在 2 秒内返回。</li>
+    <li>第三方插件不在内置版本表里，必须覆盖 <code>version()</code>，否则状态里会显示 <code>0.0.0</code>。</li>
+  </ul>
+
+  <h2>5. 构建模板</h2>
+  <p><code>plugin-template/</code> 是一个可复制的最小 Rust crate：</p>
+  <ol class="steps">
+    <li>把 <code>docs/plugin-template/</code> 复制到源码仓库的 <code>crates/plugin-hello/</code>。
+      模板自带 <code>[workspace]</code>，会作为独立 crate 构建；如果要并入根 workspace，
+      删除这一行。</li>
+    <li>检查模板 <code>Cargo.toml</code> 的 <code>wbox-core</code> 路径，按所在层级调整；
+      位于 <code>crates/plugin-hello</code> 时应为 <code>../wbox-core</code>。</li>
+    <li>把 <code>plugin.json</code> 的 <code>entry</code> 改成实际 DLL 名；DLL 文件名由
+      <code>Cargo.toml</code> 的 <code>[lib] name</code> 决定。</li>
+    <li>执行 <code>cargo build --manifest-path crates\plugin-hello\Cargo.toml --release --offline</code>
+      （或进入该目录后 <code>cargo build --release --offline</code>）。</li>
+    <li>把 manifest 与 DLL 放进 zip 根目录，提交 WBOX 发布流程签名并补 <code>signature</code>。</li>
+  </ol>
+  <p>必须与宿主使用兼容的 Rust 工具链/目标（当前为 Windows 的
+  <code>x86_64-pc-windows-gnu</code> 构建）；跨 Rust 版本混用 <code>dyn Plugin</code>
+  vtable 可能崩溃。ABI 版本升级时需用新 ABI 重新编译。</p>
+
+  <h2>6. 签名与分发</h2>
+  <p><code>signature</code> 是入口 DLL 原始字节的 minisign 文本签名。内核只信任固化的发布公钥：</p>
+  <ul>
+    <li>不能用作者自己的密钥直接自签名进入当前版本；第三方包需经 WBOX 审核并由发布密钥签名。</li>
+    <li>修改 DLL 后旧签名立即失效；缺签名、坏签名、DLL 被替换都会被拒绝加载。</li>
+    <li>插件签名只覆盖 DLL 字节；zip 内除清单与入口 DLL 外不应依赖其他未被信任的文件。</li>
+  </ul>
+  <p>插件库：<a href="https://github.com/qinchangsheng123/wbox-plugins">wbox-plugins</a>。</p>
+
+  <h2>7. 安装与热重载</h2>
+<pre><code>wbox-rs.exe plugin-install hello-0.1.0.zip</code></pre>
+  <p>也可以在设置页点击「安装插件…」。安装成功后插件会进入
+  <code>plugins/</code>，守护进程通过热重载标记重新加载；重新启动守护进程同样生效。
+  卸载时插件 zip 会先备份到 <code>data\removed-plugins-&lt;epoch&gt;\</code>。</p>
+
+  <h2>8. 发布前检查清单</h2>
+  <ul>
+    <li>zip 根目录只有 <code>plugin.json</code> 和入口 DLL（可带文档，但不依赖未签名代码）。</li>
+    <li><code>entry</code> 与 DLL 文件名一致，DLL 已用发布密钥签名，<code>signature</code> 已写入。</li>
+    <li><code>version</code> 与 <code>Plugin::version()</code> 一致，id 不与已装插件重复。</li>
+    <li>在设置页安装、重载、禁用/启用、退出守护均不 panic，钩子不阻塞。</li>
+    <li>卸载或升级后没有残留的服务、线程或未释放的系统句柄。</li>
+  </ul>
+
+  <div class="card">
+    <strong>更细的字段和 ABI 契约：</strong>见同目录
+    <a href="PLUGIN-SPEC.md">PLUGIN-SPEC.md</a>；示例源码见
+    <a href="plugin-template/">plugin-template/</a>。
+  </div>
+</main>
+</body>
+</html>

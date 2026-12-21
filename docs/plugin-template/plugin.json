@@ -1,0 +1,22 @@
+{
+  "id": "hello",
+  "name": "你好插件",
+  "version": "0.1.0",
+  "api": 1,
+  "icon": "pulse",
+  "order": 900,
+  "home": false,
+  "toggle": [],
+  "requires_admin": false,
+  "publisher": "Your Name",
+  "homepage": "https://example.com/hello",
+  "permissions": [],
+  "tip": "一个最小的 Rust 插件示例。",
+  "description": "演示插件生命周期。",
+  "config": {
+    "keys": []
+  },
+  "settings": [],
+  "entry": "plugin_hello.dll",
+  "signature": ""
+}

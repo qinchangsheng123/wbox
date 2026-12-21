@@ -1,0 +1,33 @@
+/target
+Cargo.lock
+*.log
+*.log.1
+*.log.2
+*.log.3
+
+# 运行时状态（守护生成，非源码）
+/data/
+*.bak-v*
+
+# 诊断产物：保留脚本，忽略截图/trace/临时输出
+verify/*.png
+verify/*.bmp
+verify/*.txt
+verify/*.json
+verify/tr*/
+verify/stab/
+verify/.diag-*
+
+# 字体子集化的完整源字体备份（35MB，可由系统字体重建）
+tools/font-full/
+# 子集字体是生成产物（tools/subset_fonts.py 可复现），不入库
+assets/*.sub.ttf
+# 插件签名私钥：本机签发用，绝不入库（公钥固化在内核）
+tools/minisign.key
+# v0.8.0 zip 插件运行时（安装位与解压缓存都是本机产物）
+/plugins/
+/dist/
+build_err.txt
+__pycache__/
+*.pyc
+tools/__pycache__/

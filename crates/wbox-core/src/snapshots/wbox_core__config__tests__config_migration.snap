@@ -1,0 +1,197 @@
+---
+source: crates/wbox-core/src/config.rs
+expression: cfg.to_json()
+---
+{
+  "grace_sec": 42,
+  "ace_age_sec": 300,
+  "quiet_sec": 30,
+  "cooldown_sec": 600,
+  "tick_sec": 60,
+  "exit_grace_sec": 8,
+  "notify_game_end": true,
+  "pipe_name": "\\\\.\\pipe\\wbox-rs-beat",
+  "watch_exes": [
+    "crossfire.exe",
+    "TGame.exe",
+    "jkchess_hd.exe"
+  ],
+  "afterburner": {
+    "enabled": false,
+    "path": "C:/ab.exe",
+    "args": "",
+    "processes": [
+      "custom.exe"
+    ],
+    "manage_family": false,
+    "force_close": true,
+    "close_wait_sec": 9,
+    "relaunch_sec": 0
+  },
+  "gamepp": {
+    "enabled": true,
+    "path": "C:/gp.exe",
+    "args": "",
+    "processes": [],
+    "manage_family": true,
+    "force_close": true,
+    "close_wait_sec": 6,
+    "relaunch_sec": 30
+  },
+  "idle_shutdown": {
+    "enabled": false,
+    "window": "night",
+    "idle_minutes": 5,
+    "countdown_sec": 30,
+    "probe_processes": [
+      "workbuddy.exe",
+      "qoder.exe",
+      "doubaowork.exe",
+      "python.exe",
+      "pythonw.exe"
+    ],
+    "require_activity": true,
+    "require_idle_input": true,
+    "watch_workbuddy": true,
+    "watch_qoder": true,
+    "watch_doubao": true,
+    "nas_shutdown": true,
+    "dry_run": false,
+    "poll_sec": 30,
+    "cpu_max": 8.0,
+    "nas_helper": "",
+    "shutdown_reason": "WorkBuddy/Qoder 任务已完成，按计划关机"
+  },
+  "popup_guard": {
+    "enabled": true,
+    "watch_sec": 90,
+    "scan_interval_sec": 0,
+    "early_close_enabled": true,
+    "early_max_tries": 8,
+    "kill_tree": true,
+    "process_names": [
+      "clientbrowser.exe"
+    ],
+    "path_hints": [
+      "\\clientbrowser2\\"
+    ],
+    "title_keywords": [
+      "直播",
+      "赛事",
+      "zhibo",
+      "live"
+    ],
+    "path_keywords": [
+      "wegame",
+      "txgame",
+      "wegameapps",
+      "tencent",
+      "tcls"
+    ],
+    "protect_names": [
+      "explorer.exe",
+      "wegame.exe",
+      "wegame_env.exe",
+      "tcls_core.exe",
+      "tgame.exe",
+      "qq.exe",
+      "wechat.exe",
+      "weixin.exe",
+      "tim.exe",
+      "qqprotect.exe"
+    ],
+    "log_all_new": false,
+    "observe_only": false
+  },
+  "ace_cleanup": {
+    "enabled": true,
+    "grace_sec": 180,
+    "min_ace_age_sec": 300,
+    "quiet_after_update_sec": 30,
+    "cooldown_sec": 600,
+    "eval_interval_sec": 60,
+    "max_idle_sec": 1200,
+    "dry_run": false,
+    "ace_processes": [
+      "SGuard64.exe",
+      "SGuardSvc64.exe",
+      "ACE-Service64.exe",
+      "ACE-Tray.exe",
+      "ACE-Helper.exe",
+      "ACE-Base64.exe"
+    ],
+    "ace_services": [
+      "AntiCheatExpert Service",
+      "AntiCheatExpert Protection"
+    ],
+    "blockers": [
+      "SGuardUpdate64.exe",
+      "ACE-Setup64.exe",
+      "TASLogin.exe",
+      "TP3Helper.exe",
+      "GameLoader.exe",
+      "ACE-Helper.exe"
+    ]
+  },
+  "ace_throttle": {
+    "enabled": true,
+    "processes": [
+      "SGuard64.exe",
+      "SGuardSvc64.exe",
+      "ACE-Service64.exe"
+    ],
+    "update_processes": [
+      "SGuardUpdate64.exe",
+      "SGuardUpdate.exe",
+      "ACE-Update.exe",
+      "ACE-Update64.exe"
+    ],
+    "delay_sec": 20,
+    "io_priority": 0,
+    "affinity_last_core": false
+  },
+  "shutdown_bin": {
+    "enabled": false,
+    "max_wait_sec": 20
+  },
+  "local_ai": {
+    "enabled": true,
+    "exe_path": "C:/Tools/llama.cpp/bin/llama-server.exe",
+    "model_path": "C:/Tools/llama.cpp/models/qwen3.5-9b/Qwen3.5-9B-Q5_K_M.gguf",
+    "mmproj_path": "C:/Tools/llama.cpp/models/qwen3.5-9b/mmproj-F16.gguf",
+    "port": 8080,
+    "ctx_size": 8192,
+    "n_gpu_layers": 999,
+    "idle_timeout_sec": 120,
+    "startup_timeout_sec": 120,
+    "probe_interval_sec": 2.0,
+    "signal_path": "C:/Users/Default/.workbuddy/scripts/local_ai_request.json"
+  },
+  "desktop_hud": {
+    "enabled": true,
+    "show_cpu": true,
+    "show_gpu": true,
+    "show_vram": true,
+    "show_ram": true,
+    "show_cpu_freq": true,
+    "show_gpu_freq": false,
+    "pause_in_game": true,
+    "desktop_only": true,
+    "click_through": false,
+    "position": "top-right",
+    "refresh_ms": 1000,
+    "opacity": 215,
+    "margin": 16,
+    "font_size": 14
+  },
+  "game_lib": {
+    "enabled": true,
+    "rescan_hours": 6,
+    "steam": true,
+    "epic": true,
+    "wegame": true,
+    "gog": true,
+    "ubisoft": true
+  },
+  "exclude_processes": []
+}

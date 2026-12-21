@@ -1,0 +1,32 @@
+[package]
+documentation = "https://gtk-rs.org/gtk3-rs/stable/latest/docs/gtk3_macros/"
+categories.workspace = true
+license.workspace = true
+description = "proc-macro crate for the GTK 3 library Rust bindings"
+homepage.workspace = true
+name = "gtk3-macros"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+keywords = ["gtk", "gtk3", "gtk-rs", "gnome", "GUI"]
+repository.workspace = true
+exclude = [
+    "gir-files/*",
+    "src/composite_template.ui"
+]
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+proc-macro-crate.workspace = true
+
+[dev-dependencies]
+# path-only on purpose: a versioned dev-dependency on gtk would make
+# publishing gtk3-macros require gtk, which depends on gtk3-macros.
+# Cargo drops dev-dependencies that carry no version when packaging.
+gtk = { path = "../gtk" }

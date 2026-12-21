@@ -1,0 +1,21 @@
+[package]
+name = "plugin-idle-shutdown"
+version = "0.8.0"
+edition = "2021"
+description = "WBOX Rust zip 插件：idle_shutdown"
+license = "MIT"
+
+[lib]
+name = "plugin_idle_shutdown"
+crate-type = ["cdylib"]
+
+[dependencies]
+wbox-core = { path = "../wbox-core", default-features = false }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

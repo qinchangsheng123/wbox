@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "plugin-hello"
+version = "0.1.0"
+edition = "2021"
+description = "WBOX-RS 最小 Rust DLL 插件模板"
+license = "MIT"
+
+[lib]
+name = "plugin_hello"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 在 docs/plugin-template 原位构建时指向源码仓库的 crates/wbox-core。
+# 复制到 crates/plugin-hello 后改成 path = "../wbox-core"。
+wbox-core = { path = "../../crates/wbox-core" }

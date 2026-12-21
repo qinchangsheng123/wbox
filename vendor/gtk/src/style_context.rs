@@ -1,0 +1,17 @@
+// Take a look at the license at the top of the repository in the LICENSE file.
+
+use crate::StateFlags;
+use crate::StyleContext;
+use crate::prelude::*;
+use pango::FontDescription;
+
+pub trait StyleContextExtManual: IsA<StyleContext> + 'static {
+    #[doc(alias = "get_font")]
+    fn font(&self, state: StateFlags) -> FontDescription {
+        self.style_property_for_state("font", state)
+            .get()
+            .expect("font property is not pango::FontDescription")
+    }
+}
+
+impl<O: IsA<StyleContext>> StyleContextExtManual for O {}

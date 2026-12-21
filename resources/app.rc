@@ -1,0 +1,35 @@
+#include <windows.h>
+
+IDI_ICON1 ICON "../assets/icon.ico"
+
+// 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST
+1 24 "app.manifest"
+
+// WBOX-RS 1.0.0-rc.13 (Windows numeric version 1.0.0.0)
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "WBOX-RS Experiment"
+            VALUE "FileDescription", "WBOX Rust guard and panel"
+            VALUE "FileVersion", "1.0.0-rc.13"
+            VALUE "InternalName", "wbox-rs"
+            VALUE "OriginalFilename", "wbox-rs.exe"
+            VALUE "ProductName", "WBOX-RS"
+            VALUE "ProductVersion", "1.0.0-rc.13"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

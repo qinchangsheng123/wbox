@@ -1,0 +1,40 @@
+[package]
+name = "wbox-core"
+version = "0.8.0"
+edition = "2021"
+description = "WBOX 守护内核共享库：配置/事件/进程/GPU/闸门/插件宿主治理"
+license = "MIT"
+
+[features]
+# P3/C38：主程序默认启用全部模块；各 zip 插件按需开启最小 feature，避免静态链入未用的 wmi/sysinfo/winreg/windows-service。
+# Config / Plugin / TickEnv / ProcSnapshot 结构体布局完全不受 feature 影响（ABI 100% 冻结）。
+default = ["wmi", "ace-service", "sysinfo-procs", "game-lib", "gpu"]
+wmi = ["dep:wmi"]
+ace-service = ["dep:windows-service"]
+sysinfo-procs = ["dep:sysinfo"]
+game-lib = ["dep:winreg"]
+gpu = []
+
+[dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Performance",
+] }
+wmi = { version = "0.18", optional = true }
+# ACE 服务状态查询（仅主程序与 plugin-ace 用）
+windows-service = { version = "0.8", optional = true }
+sysinfo = { version = "0.40", optional = true }
+winreg = { version = "0.55", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# v0.9.5：配置迁移 / plugins_state 落盘格式 golden 快照（资料第三梯队 insta）
+insta = { version = "1.49.0", features = ["json"] }

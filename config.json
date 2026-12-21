@@ -1,0 +1,190 @@
+{
+  "_说明": "WBOX-rs 测试版配置。键名与生产 app/config.json 一致，Rust 守护内部做兼容映射。",
+  "ab_relaunch_sec": 30,
+  "ace_age_sec": 300,
+  "ace_cleanup": {
+    "ace_dirs": [
+      "C:\\Program Files\\AntiCheatExpert",
+      "C:\\Windows\\system32\\drivers"
+    ],
+    "ace_processes": [
+      "SGuard64.exe",
+      "SGuardSvc64.exe",
+      "ACE-Service64.exe",
+      "ACE-Tray.exe",
+      "ACE-Helper.exe",
+      "ACE-Base64.exe"
+    ],
+    "ace_services": [
+      "AntiCheatExpert Service",
+      "AntiCheatExpert Protection"
+    ],
+    "blockers": [
+      "SGuardUpdate64.exe",
+      "ACE-Setup64.exe",
+      "TASLogin.exe",
+      "TP3Helper.exe",
+      "GameLoader.exe",
+      "ACE-Helper.exe"
+    ],
+    "cooldown_sec": 600,
+    "dry_run": false,
+    "enabled": true,
+    "eval_interval_sec": 60,
+    "grace_sec": 180,
+    "max_idle_sec": 1200,
+    "min_ace_age_sec": 300,
+    "quiet_after_update_sec": 30
+  },
+  "ace_throttle": {
+    "affinity_last_core": false,
+    "delay_sec": 20,
+    "enabled": true,
+    "io_priority": 0,
+    "processes": [
+      "SGuard64.exe",
+      "SGuardSvc64.exe",
+      "ACE-Service64.exe"
+    ],
+    "update_processes": [
+      "SGuardUpdate64.exe",
+      "SGuardUpdate.exe",
+      "ACE-Update.exe",
+      "ACE-Update64.exe"
+    ]
+  },
+  "afterburner_enabled": true,
+  "afterburner_path": "C:/Tools/MSI Afterburner/MSIAfterburner.exe",
+  "close_wait_sec": 6,
+  "cooldown_sec": 600,
+  "desktop_hud": {
+    "click_through": false,
+    "desktop_only": true,
+    "pause_in_game": true,
+    "position": "bottom-center",
+    "refresh_ms": 1000,
+    "show_cpu": true,
+    "show_cpu_freq": true,
+    "show_gpu": true,
+    "show_gpu_freq": true,
+    "show_ram": true,
+    "show_vram": true
+  },
+  "desktop_hud_enabled": true,
+  "force_close": true,
+  "gamepp": {
+    "close_wait_sec": 6,
+    "enabled": false,
+    "force_close": true,
+    "manage_children": true,
+    "path": "C:/Tools/GamePP/GamePP/GamePP.exe"
+  },
+  "grace_sec": 180,
+  "idle_shutdown": {
+    "cpu_max": 8.0,
+    "dry_run": false,
+    "grace_sec": 60,
+    "idle_min": 10,
+    "nas_helper": "",
+    "nas_shutdown": false,
+    "poll_sec": 30,
+    "probe_processes": [
+      "workbuddy.exe",
+      "qoder.exe",
+      "doubaowork.exe",
+      "python.exe",
+      "pythonw.exe"
+    ],
+    "require_activity": true,
+    "require_idle_input": true,
+    "shutdown_reason": "WorkBuddy/Qoder/豆包工作 任务已完成，按计划关机",
+    "watch_doubao": true,
+    "watch_qoder": true,
+    "watch_workbuddy": true,
+    "window": "night"
+  },
+  "idle_shutdown_enabled": true,
+  "local_ai": {
+    "ctx_size": 8192,
+    "exe_path": "C:/Tools/llama.cpp/bin/llama-server.exe",
+    "idle_timeout_sec": 120,
+    "mmproj_path": "C:/Tools/llama.cpp/models/qwen3.5-9b/mmproj-F16.gguf",
+    "model_path": "C:/Tools/llama.cpp/models/qwen3.5-9b/Qwen3.5-9B-Q5_K_M.gguf",
+    "n_gpu_layers": 999,
+    "port": 8080,
+    "probe_interval_sec": 2.0,
+    "signal_path": "C:/Users/Default/.workbuddy/scripts/local_ai_request.json",
+    "startup_timeout_sec": 120
+  },
+  "local_ai_enabled": true,
+  "manage_rtss": true,
+  "notify_game_end": false,
+  "pipe_name": "\\\\.\\pipe\\wbox-rs-beat",
+  "popup_guard": {
+    "early_close_enabled": true,
+    "early_max_tries": 8,
+    "enabled": true,
+    "kill_tree": true,
+    "log_all_new": false,
+    "observe_only": false,
+    "path_hints": [
+      "\\clientbrowser2\\"
+    ],
+    "path_keywords": [
+      "wegame",
+      "txgame",
+      "wegameapps",
+      "tencent",
+      "tcls"
+    ],
+    "process_names": [
+      "clientbrowser.exe"
+    ],
+    "protect_names": [
+      "explorer.exe",
+      "wegame.exe",
+      "wegame_env.exe",
+      "tcls_core.exe",
+      "tgame.exe",
+      "qq.exe",
+      "wechat.exe",
+      "weixin.exe",
+      "tim.exe",
+      "qqprotect.exe"
+    ],
+    "scan_interval_sec": 0,
+    "title_keywords": [
+      "直播",
+      "赛事",
+      "zhibo",
+      "live"
+    ],
+    "watch_sec": 90
+  },
+  "quiet_sec": 30,
+  "rtss_processes": [
+    "desktopoverlayhost.exe",
+    "desktopoverlayhost64.exe",
+    "desktopoverlayhostloader.exe",
+    "encoderserver.exe",
+    "encoderserver64.exe",
+    "rtss.exe",
+    "rtsshooksloader.exe",
+    "rtsshooksloader64.exe"
+  ],
+  "shutdown_bin": {
+    "max_wait_sec": 20
+  },
+  "shutdown_bin_enabled": true,
+  "start_in_tray": true,
+  "tick_sec": 60,
+  "ui_plugin_dot": "row",
+  "ui_size": "medium",
+  "ui_skin": "kuan",
+  "ui_theme": "light",
+  "watch_exes": [
+    "crossfire.exe",
+    "TGame.exe",
+    "jkchess_hd.exe"
+  ]
+}

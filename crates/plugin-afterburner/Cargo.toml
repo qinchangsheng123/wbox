@@ -1,0 +1,13 @@
+[package]
+name = "plugin-afterburner"
+version = "0.8.0"
+edition = "2021"
+description = "WBOX Rust zip 插件：afterburner"
+license = "MIT"
+
+[lib]
+name = "plugin_afterburner"
+crate-type = ["cdylib"]
+
+[dependencies]
+wbox-core = { path = "../wbox-core", default-features = false }
