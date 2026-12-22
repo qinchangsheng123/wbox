@@ -196,7 +196,7 @@ impl CPApp {
                 self.page = Page::Settings(SettingsSub::Home);
             } else if !settings && hit(plus_r) {
                 // ＋：生产是安装插件——v0.8.0 对齐：原生文件对话框选 zip，
-                // 拷入 plugins/ 并解压验证，坏包当场报错；重启守护生效
+                // 拷入 plugins/ 并解压验证，坏包当场报错；守护空闲时按热重载标记生效
                 self.choose_install_plugin();
             }
             }

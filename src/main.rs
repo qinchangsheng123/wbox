@@ -409,7 +409,7 @@ fn cmd_diag() -> Result<(), String> {
     Ok(())
 }
 
-/// 安装 zip 插件包（拷入 plugins/ 并解压验证；重启守护生效）
+/// 安装 zip 插件包（拷入 plugins/ 并解压验证；写热重载标记，守护空闲时自动生效）
 fn cmd_plugin_install(zip: &str) -> Result<(), String> {
     if zip.is_empty() {
         return Err("用法: wbox-rs plugin-install <zip 路径>".into());
