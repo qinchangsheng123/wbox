@@ -132,28 +132,43 @@ pub struct PluginHost {
 impl PluginHost {
     /// 由加载器组装（内置 build_all 已被 zip 化取代）
     pub fn with_plugins(plugins: Vec<Box<dyn Plugin>>) -> Self {
-        let stats = plugins
-            .iter()
-            .map(|p| PluginStat::new(p.id(), p.version(), p.enabled()))
-            .collect();
-        PluginHost {
-            plugins,
-            stats,
+        let mut host = PluginHost {
+            plugins: Vec::new(),
+            stats: Vec::new(),
             tick_seq: 0,
             notices: Vec::new(),
             last_state_json: std::sync::Mutex::new(String::new()),
+        };
+        for p in plugins {
+            if let Err(e) = host.push(p) {
+                host.notices.push(format!("插件元数据读取失败（已跳过）: {}", e));
+            }
         }
+        host
     }
 
     pub fn ids(&self) -> Vec<String> {
-        self.plugins.iter().map(|p| p.id().to_string()).collect()
+        self.plugins
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match plugin_call_id(&**p) {
+                Ok(id) => id.to_string(),
+                // 元数据方法 panic 时回退到 push 时保存的 id，避免再次穿透到调用方。
+                Err(_) => self.stats.get(i).map(|s| s.id.clone()).unwrap_or_default(),
+            })
+            .collect()
     }
 
-    /// 追加插件并按其自报 id/version/enabled 建运行状态
-    pub fn push(&mut self, p: Box<dyn Plugin>) {
-        let st = PluginStat::new(p.id(), p.version(), p.enabled());
+    /// 追加插件并按其自报 id/version/enabled 建运行状态。
+    /// 第三方插件的这几个方法也可能 panic；任一失败则不加入宿主并返回 Err。
+    pub fn push(&mut self, p: Box<dyn Plugin>) -> Result<(), String> {
+        let id = plugin_call_id(&*p)?;
+        let version = plugin_call_version(&*p)?;
+        let enabled = plugin_call_enabled(&*p)?;
+        let st = PluginStat::new(id, version, enabled);
         self.stats.push(st);
         self.plugins.push(p);
+        Ok(())
     }
 
     /// 以 manifest (`plugin.json`) 版本号作为单一正文来源；非空且非 "0.0.0" 时无条件同步
@@ -183,7 +198,10 @@ impl PluginHost {
     }
 
     pub fn get(&mut self, id: &str) -> Option<&mut Box<dyn Plugin>> {
-        self.plugins.iter_mut().find(|p| p.id() == id)
+        let idx = self.plugins.iter().position(|p| {
+            matches!(plugin_call_id(&**p), Ok(pid) if pid == id)
+        })?;
+        self.plugins.get_mut(idx)
     }
 
     pub fn dispatch_config(&mut self, cfg: &Config) {
@@ -194,12 +212,17 @@ impl PluginHost {
             let t = Instant::now();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_config(cfg))) {
                 Ok(()) => {
-                    st.enabled = p.enabled();
                     st.tick_fails = 0;
                 }
                 Err(e) => {
-                    st.enabled = p.enabled();
                     record_error(st, "on_config", &panic_text(&e));
+                }
+            }
+            match plugin_call_enabled(&**p) {
+                Ok(v) => st.enabled = v,
+                Err(e) => {
+                    st.enabled = false;
+                    record_error(st, "enabled", &e);
                 }
             }
             let cost = t.elapsed().as_secs_f64();
@@ -211,7 +234,7 @@ impl PluginHost {
         for i in 0..plugins.len() {
             let p = &mut plugins[i];
             let st = &mut stats[i];
-            if !p.enabled() {
+            if !enabled_or_record(&**p, st) {
                 continue;
             }
             let t = Instant::now();
@@ -231,7 +254,7 @@ impl PluginHost {
         for i in 0..plugins.len() {
             let p = &mut plugins[i];
             let st = &mut stats[i];
-            if !p.enabled() {
+            if !enabled_or_record(&**p, st) {
                 continue;
             }
             let t = Instant::now();
@@ -271,7 +294,7 @@ impl PluginHost {
         for i in 0..plugins.len() {
             let p = &mut plugins[i];
             let st = &mut stats[i];
-            if !p.enabled() {
+            if !enabled_or_record(&**p, st) {
                 continue;
             }
             // 降频：连败后每 TICK_SKIP_ROUNDS 轮才试一次
@@ -370,6 +393,34 @@ impl PluginHost {
     }
 }
 
+/// 插件元数据方法（id / version / enabled）是第三方代码，统一在 catch_unwind 内调用。
+fn plugin_call_id(p: &dyn Plugin) -> Result<&'static str, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.id()))
+        .map_err(|e| format!("id() panic: {}", panic_text(&e)))
+}
+
+fn plugin_call_version(p: &dyn Plugin) -> Result<&'static str, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.version()))
+        .map_err(|e| format!("version() panic: {}", panic_text(&e)))
+}
+
+fn plugin_call_enabled(p: &dyn Plugin) -> Result<bool, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.enabled()))
+        .map_err(|e| format!("enabled() panic: {}", panic_text(&e)))
+}
+
+/// dispatch 前的 enabled() 守卫：panic 只记错误并按禁用处理，不穿透。
+fn enabled_or_record(p: &dyn Plugin, st: &mut PluginStat) -> bool {
+    match plugin_call_enabled(p) {
+        Ok(v) => v,
+        Err(e) => {
+            st.enabled = false;
+            record_error(st, "enabled", &e);
+            false
+        }
+    }
+}
+
 fn session_hook_name(ev: SessionEvent) -> &'static str {
     match ev {
         SessionEvent::Start => "on_session_start",
@@ -412,6 +463,8 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     /// 会 panic 的假插件：验证 panic 不穿透 dispatch
     struct BoomPlugin {
@@ -431,6 +484,45 @@ mod tests {
             self.ticks.set(self.ticks.get() + 1);
             panic!("boom on_tick");
         }
+    }
+
+    /// id/version/enabled 这三个元数据方法会 panic 的插件，用于验证边界保护。
+    struct MetaPanicPlugin {
+        mode: &'static str,
+        panic_enabled: Arc<AtomicBool>,
+    }
+
+    impl MetaPanicPlugin {
+        fn new(mode: &'static str) -> Self {
+            MetaPanicPlugin {
+                mode,
+                panic_enabled: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl Plugin for MetaPanicPlugin {
+        fn id(&self) -> &'static str {
+            if self.mode == "id" {
+                panic!("boom id");
+            }
+            "meta"
+        }
+        fn version(&self) -> &'static str {
+            if self.mode == "version" {
+                panic!("boom version");
+            }
+            "1.0.0"
+        }
+        fn enabled(&self) -> bool {
+            if self.mode == "enabled" || self.panic_enabled.load(Ordering::SeqCst) {
+                panic!("boom enabled");
+            }
+            true
+        }
+        fn on_config(&mut self, _cfg: &Config) {}
+        fn on_session(&mut self, _ev: SessionEvent, _env: &mut TickEnv) {}
+        fn on_tick(&mut self, _env: &mut TickEnv) {}
     }
 
     /// v0.9.5：plugins_state.json 行结构 golden 快照。覆盖 ok / degraded / error 三态，
@@ -486,6 +578,65 @@ mod tests {
         assert_eq!(host.stats[0].tick_fails, 3);
         assert!(host.stats[0].tick_skipped >= 1, "降频生效后应有跳过轮次");
         assert!(host.drain_notices().iter().any(|n| n.contains("降频")));
+    }
+
+    #[test]
+    fn metadata_panics_are_caught_in_push_and_with_plugins() {
+        let mut host = PluginHost::with_plugins(vec![
+            Box::new(MetaPanicPlugin::new("id")),
+            Box::new(MetaPanicPlugin::new("version")),
+            Box::new(MetaPanicPlugin::new("enabled")),
+        ]);
+        assert_eq!(host.stats.len(), 0, "元数据 panic 的插件不能加入宿主");
+        assert_eq!(host.ids().len(), 0);
+        assert_eq!(host.drain_notices().len(), 3, "三个插件都必须记录跳过原因");
+
+        let mut host = PluginHost::with_plugins(Vec::new());
+        let err = host.push(Box::new(MetaPanicPlugin::new("id"))).unwrap_err();
+        assert!(err.contains("id() panic"), "{}", err);
+        let err = host.push(Box::new(MetaPanicPlugin::new("version"))).unwrap_err();
+        assert!(err.contains("version() panic"), "{}", err);
+        let err = host.push(Box::new(MetaPanicPlugin::new("enabled"))).unwrap_err();
+        assert!(err.contains("enabled() panic"), "{}", err);
+        assert_eq!(host.stats.len(), 0);
+    }
+
+    #[test]
+    fn enabled_panic_is_caught_during_dispatch() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let plugin = MetaPanicPlugin {
+            mode: "ok",
+            panic_enabled: Arc::clone(&flag),
+        };
+        let mut host = PluginHost::with_plugins(vec![Box::new(plugin)]);
+        assert_eq!(host.stats.len(), 1, "初始 enabled=true 应能正常加入");
+
+        let snap = ProcSnapshot { entries: Vec::new() };
+        let dir = std::env::temp_dir().join("wbox-rs-test-plugin-meta-panic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = EventLog::new(&dir);
+        let mut env = env_for(&snap, &log, &dir);
+
+        flag.store(true, Ordering::SeqCst);
+        host.dispatch_config(&Config::default());
+        assert!(
+            host.stats[0].last_error.contains("enabled() panic"),
+            "dispatch_config 的 enabled() panic 必须被隔离: {}",
+            host.stats[0].last_error
+        );
+        let errors_after_config = host.stats[0].error_count;
+        assert!(errors_after_config >= 1);
+        assert!(!host.stats[0].enabled, "enabled panic 后按禁用处理");
+
+        host.dispatch_session(SessionEvent::Start, &mut env);
+        host.dispatch_on_start(&mut env);
+        host.dispatch_tick(&mut env);
+        assert!(
+            host.stats[0].error_count > errors_after_config,
+            "session/on_start/tick 的 enabled() panic 也必须计数且不穿透"
+        );
+        assert!(host.stats[0].last_error.contains("enabled() panic"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

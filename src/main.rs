@@ -497,11 +497,18 @@ fn cmd_plugin(ids_arg: &str) -> Result<(), String> {
         }
         for id in &ids {
             if let Some(p) = host.get(id) {
-                p.on_config(&cfg); // 热加载后重注入（对齐 cmd_run 的 dispatch_config）
-                if let Some(ev) = transition {
-                    p.on_session(ev, &mut env);
+                // 实验入口同样隔离第三方钩子 panic，避免调试/真机实验进程被带走。
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_config(&cfg))).is_err() {
+                    eprintln!("[plugin-run] {} on_config panic，已隔离", id);
                 }
-                p.on_tick(&mut env);
+                if let Some(ev) = transition {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_session(ev, &mut env))).is_err() {
+                        eprintln!("[plugin-run] {} on_session panic，已隔离", id);
+                    }
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_tick(&mut env))).is_err() {
+                    eprintln!("[plugin-run] {} on_tick panic，已隔离", id);
+                }
             }
         }
         if tick % 12 == 0 {
