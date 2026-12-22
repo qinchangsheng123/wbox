@@ -1,5 +1,7 @@
 /target
+# 主程序是交付二进制的 workspace：只提交根 Cargo.lock；vendor/ 等嵌套锁文件仍忽略
 Cargo.lock
+!/Cargo.lock
 *.log
 *.log.1
 *.log.2
