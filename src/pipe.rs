@@ -1,14 +1,32 @@
 // 命名管道心跳：对齐 guard_beat.py 的管道模型（服务端 accept → 读 → 回 pong → 断开）
 // 注意 WBOX 铁律：ConnectNamedPipe 不能跨线程 Disconnect（死锁），停机走自连接唤醒
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+use std::time::{Duration, Instant};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+
+/// 命名管道 DACL：仅 SYSTEM、Administrators 与管道属主可完全访问；配合
+/// PIPE_REJECT_REMOTE_CLIENTS 拒绝其它本地用户和远程客户端。
+const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
+/// 连接后等待首个请求的 deadline；超时主动断开并重建监听，防止连上不发数据的客户端堵死心跳线程。
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const READ_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// 写完响应后等待客户端读完并关闭的 deadline（替代可能无限阻塞的 FlushFileBuffers）。
+const SERVER_RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -16,18 +34,37 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn create_server_pipe(name: &str) -> Result<HANDLE, String> {
     let w = wide(name);
+    let sddl = wide(PIPE_SDDL);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR::from_raw(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateNamedPipeW 安全描述符失败: {}", e))?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: BOOL(0),
+    };
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR::from_raw(w.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             4096,
             4096,
             0,
-            None as Option<*const SECURITY_ATTRIBUTES>,
+            Some(&sa),
         )
     };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
     if h == INVALID_HANDLE_VALUE {
         Err("CreateNamedPipeW 失败".into())
     } else {
@@ -35,35 +72,94 @@ fn create_server_pipe(name: &str) -> Result<HANDLE, String> {
     }
 }
 
+/// 以 deadline 轮询入站字节数（PeekNamedPipe 不会阻塞）；只有确认有数据后才 ReadFile，
+/// 因此连上不发数据的客户端最多占用 SERVER_READ_TIMEOUT。相比全链路 overlapped 改造，改动更小。
+fn wait_for_request(pipe: HANDLE, timeout: Duration) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut avail = 0u32;
+        // 客户端关闭/断开时 Peek 会返回错误，直接按本轮失败处理。
+        unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }
+            .map_err(|e| format!("PeekNamedPipe: {}", e))?;
+        if avail > 0 {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("等待管道请求超时（{}ms）", timeout.as_millis()));
+        }
+        std::thread::sleep(READ_POLL_INTERVAL.min(deadline - now));
+    }
+    let mut buf = [0u8; 256];
+    let mut got = 0u32;
+    unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut got), None) }
+        .map_err(|e| format!("ReadFile: {}", e))?;
+    Ok(buf[..got as usize].to_vec())
+}
+
+/// 客户端读完响应后通常立即关闭句柄；以 deadline 等待 Peek 报断开，代替会无限等待客户端读取的
+/// FlushFileBuffers。超时则放弃未读数据，直接进入 Disconnect 恢复监听。
+fn wait_for_client_close(pipe: HANDLE, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut avail = 0u32;
+        if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }.is_err() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep(CLOSE_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+/// 管道里收到的任意文本写日志前清洗为单行：控制字符（含 CR/LF/NUL）和 Unicode 行分隔符
+/// 一律替换为空格，防止本地任意进程伪造日志行。
+pub fn sanitize_log_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// 阻塞服务一轮：等一个客户端 → 读 → 回 "pong"（请求 "status" 时回运行时快照 JSON）。
 /// R9/B4：客户端若在 CreateNamedPipeW 与 ConnectNamedPipe 之间先连入，Win32 返回
 /// ERROR_PIPE_CONNECTED（并非错误），须视为已连接继续服务，避免丢弃合法请求。
 pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<String, String> {
-    unsafe {
-        if let Err(e) = ConnectNamedPipe(pipe, None) {
-            if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
-                return Err(format!("ConnectNamedPipe: {}", e));
+    let result = (|| -> Result<String, String> {
+        unsafe {
+            if let Err(e) = ConnectNamedPipe(pipe, None) {
+                if e.code() != ERROR_PIPE_CONNECTED.to_hresult() {
+                    return Err(format!("ConnectNamedPipe: {}", e));
+                }
             }
         }
-    }
-    let mut buf = [0u8; 256];
-    let mut got = 0u32;
-    let _ = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut got), None) };
-    let text = String::from_utf8_lossy(&buf[..got as usize]).to_string();
-    let text = text.trim_end_matches(['\0', '\n', '\r']).to_string();
-    let reply = if text == "status" {
-        format!("{}\0", status())
-    } else {
-        "pong\0".to_string()
-    };
-    let mut sent = 0u32;
+        let raw = wait_for_request(pipe, SERVER_READ_TIMEOUT)?;
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let text = text.trim_end_matches(['\0', '\n', '\r']).to_string();
+        let reply = if text == "status" {
+            format!("{}\0", status())
+        } else {
+            "pong\0".to_string()
+        };
+        let mut sent = 0u32;
+        unsafe {
+            WriteFile(pipe, Some(reply.as_bytes()), Some(&mut sent), None).ok();
+        }
+        // 等客户端读完并关闭再断开：DisconnectNamedPipe 会丢弃未读数据（status 响应曾因此恒空）。
+        wait_for_client_close(pipe, SERVER_RESPONSE_DRAIN_TIMEOUT);
+        Ok(text)
+    })();
     unsafe {
-        WriteFile(pipe, Some(reply.as_bytes()), Some(&mut sent), None).ok();
-        // 等客户端读完再断开：DisconnectNamedPipe 会丢弃管道里未读数据（status 响应曾因此恒空）
-        let _ = windows::Win32::Storage::FileSystem::FlushFileBuffers(pipe);
         let _ = DisconnectNamedPipe(pipe);
     }
-    Ok(text)
+    result
 }
 
 /// 心跳服务线程：循环 serve_one_round；句柄由本线程持有与关闭（对齐铁律 10）。
@@ -147,6 +243,43 @@ pub fn client_ping(pipe_name: &str, msg: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn unique_pipe(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(r"\\.\pipe\wbox-rs-{}-{}-{}", tag, std::process::id(), nanos)
+    }
+
+    fn open_raw(pipe: &str) -> std::fs::File {
+        for _ in 0..100 {
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+                return f;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("无法连接测试管道: {}", pipe);
+    }
+
+    #[test]
+    fn server_pipe_rejects_second_first_instance() {
+        let pipe = unique_pipe("first-instance");
+        let first = create_server_pipe(&pipe).expect("首实例应创建成功");
+        let second = create_server_pipe(&pipe);
+        assert!(second.is_err(), "FILE_FLAG_FIRST_PIPE_INSTANCE 必须拒绝第二实例");
+        unsafe {
+            let _ = CloseHandle(first);
+        }
+    }
+
+    #[test]
+    fn sanitize_log_text_strips_line_breaks_and_controls() {
+        let raw = "ok\nforged\r\nline\u{2028}next\0tail\tend";
+        let clean = sanitize_log_text(raw);
+        assert!(!clean.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+        assert_eq!(clean, "ok forged  line next tail end");
+    }
+
     #[test]
     fn client_timeout_is_between_1_and_10_seconds() {
         // 太短会把正常 status 查询误判超时（服务端一轮一建 + 打开重试最多 500ms），
@@ -182,5 +315,32 @@ mod tests {
             let s = client_ping(&pipe, "status").expect("紧跟 ping 的 status 不应因 BUSY 失败");
             assert!(s.contains(r#""total":8"#), "第 {i} 次 status 响应异常: {s}");
         }
+    }
+
+    #[test]
+    fn serve_forever_times_out_silent_client_and_recovers() {
+        let pipe = unique_pipe("silent-client");
+        serve_forever(&pipe, |_| {}, || "{}".to_string());
+        // 连上但不发数据，并保持连接；服务端必须在 deadline 后主动断开并恢复监听。
+        let _silent = open_raw(&pipe);
+        std::thread::sleep(SERVER_READ_TIMEOUT + Duration::from_millis(200));
+        let reply = client_ping(&pipe, "ping").expect("沉默客户端超时后，新请求必须成功");
+        assert_eq!(reply, "pong");
+    }
+
+    #[test]
+    fn serve_forever_times_out_client_that_never_reads_and_recovers() {
+        use std::io::Write;
+        let pipe = unique_pipe("non-reading-client");
+        serve_forever(&pipe, |_| {}, || "{}".to_string());
+        let mut stubborn = open_raw(&pipe);
+        stubborn.write_all(b"ping").expect("写入 ping");
+        // 客户端已发请求但一直不读响应；服务端不能卡在 FlushFileBuffers/等待读。
+        std::thread::sleep(
+            SERVER_READ_TIMEOUT + SERVER_RESPONSE_DRAIN_TIMEOUT + Duration::from_millis(250),
+        );
+        let reply = client_ping(&pipe, "ping").expect("不读响应的客户端超时后，新请求必须成功");
+        assert_eq!(reply, "pong");
+        drop(stubborn);
     }
 }

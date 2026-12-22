@@ -586,7 +586,8 @@ fn cmd_run() -> Result<(), String> {
             &cfg.pipe_name,
             move |text| {
                 if text != "status" && text != "ping" {
-                    log_beat.write("beat", &format!("beat: {}", text));
+                    let safe = pipe::sanitize_log_text(&text);
+                    log_beat.write("beat", &format!("beat: {}", safe));
                 }
             },
             move || {
