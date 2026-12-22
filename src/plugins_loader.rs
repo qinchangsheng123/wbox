@@ -6,17 +6,26 @@
 // 同一台机器同一 rustc 编出来的 core 与插件，Box<dyn Plugin> 胖指针布局一致；
 // 版本不匹配一律拒载（守护照常起，只记日志），坏包不带走内核。
 //
-// 卸载策略：进程生命周期内不 FreeLibrary（插件起线程/窗口，安全卸载做不到，
-// 生产 Python 版同口径——装/换插件后重启守护生效）。
+// 卸载策略：进程生命周期内不 FreeLibrary（插件起线程/窗口，安全卸载做不到）。
+// 安装/卸载会写 plugins_reload.flag：守护空闲时重建插件宿主（先给旧宿主 on_exit("reload")），
+// 游戏会话中等待本局结束（idle）后重载；重启守护进程同样会按当前 plugins/ 重新加载。
 
 use crate::events::EventLog;
 use sha2::{Digest, Sha256};
 use std::ffi::c_void;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use wbox_core::plugin::{Plugin, PluginHost};
 
 /// 解压目录名（相对 app_dir/plugins）
 pub const CACHE_DIR: &str = "cache";
+
+// zip 解压限流（与 skinpack.rs 同口径）：先限包体积与条目数，再按实际写出的字节总数限流。
+// 不信任条目头声明的 uncompressed size；所有入口（启动 sync_cache / 安装 install_zip）
+// 都走 extract_zip，因此未签名/恶意 zip 不会无限解爆磁盘。
+const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 64;
+const MAX_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct Loaded {
     pub host: PluginHost,
@@ -156,10 +165,19 @@ fn sync_cache(plugins_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String>
     Ok((dirs, errors))
 }
 
-/// zip 解压（enclosed_name 防 zip-slip：拒绝 .. 与绝对路径条目）
+/// zip 解压（enclosed_name 防 zip-slip：拒绝 .. 与绝对路径条目）。
+/// 三道闸：包文件 ≤16MB、条目数 ≤64、实际解压总量 ≤32MB（Read::take 计数）。
 fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<(), String> {
     let f = std::fs::File::open(zip_path).map_err(|e| format!("{}: {}", zip_path.display(), e))?;
+    let size = f.metadata().map_err(|e| e.to_string())?.len();
+    if size > MAX_ARCHIVE_BYTES {
+        return Err(format!("插件包超过 16MB 上限（{} 字节）", size));
+    }
     let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+    if z.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("包内文件数 {} 超过上限 {}", z.len(), MAX_ZIP_ENTRIES));
+    }
+    let mut total: u64 = 0;
     for i in 0..z.len() {
         let mut e = z.by_index(i).map_err(|e| e.to_string())?;
         let rel = match e.enclosed_name() {
@@ -174,7 +192,13 @@ fn extract_zip(zip_path: &Path, out_dir: &Path) -> Result<(), String> {
                 std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
             let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
-            std::io::copy(&mut e, &mut out).map_err(|e| e.to_string())?;
+            let remain = MAX_EXTRACTED_BYTES.saturating_sub(total);
+            let written = std::io::copy(&mut (&mut e).take(remain + 1), &mut out)
+                .map_err(|e| e.to_string())?;
+            if written > remain {
+                return Err("包内解压总量超过 32MB 上限".into());
+            }
+            total += written;
         }
     }
     Ok(())
@@ -679,6 +703,68 @@ mod tests {
         let err = extract_zip(&z, &out).unwrap_err();
         assert!(err.contains("不安全路径"), "应拒载 zip-slip: {}", err);
         assert!(!d.join("escape.txt").exists());
+    }
+
+    #[test]
+    fn extract_rejects_too_many_entries() {
+        let d = tdir("too-many-entries");
+        let z = d.join("many.zip");
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES)
+            .map(|i| format!("f{}.txt", i))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+        make_zip(&z, &entries);
+        let err = extract_zip(&z, &d.join("out")).unwrap_err();
+        assert!(err.contains("文件数") && err.contains("上限"), "应拒载超量条目: {}", err);
+    }
+
+    #[test]
+    fn extract_rejects_total_uncompressed_over_limit() {
+        let d = tdir("too-many-bytes");
+        let z = d.join("big.zip");
+        // 实际解压出 32MB+1 字节，即使压缩后很小也必须按写出字节数拒绝。
+        let data = vec![0u8; (MAX_EXTRACTED_BYTES + 1) as usize];
+        make_zip(&z, &[("big.bin", data.as_slice())]);
+        let err = extract_zip(&z, &d.join("out")).unwrap_err();
+        assert!(err.contains("解压总量") && err.contains("32MB"), "应拒载超总量包: {}", err);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extract_rejects_archive_over_size_limit() {
+        let d = tdir("too-big-archive");
+        let z = d.join("huge.zip");
+        let f = std::fs::File::create(&z).unwrap();
+        f.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        let err = extract_zip(&z, &d.join("out")).unwrap_err();
+        assert!(err.contains("16MB"), "应拒载超体积包: {}", err);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_cache_skips_over_limit_zip_and_keeps_healthy() {
+        let d = tdir("over-limit-isolate");
+        let plugins = d.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES)
+            .map(|i| format!("f{}.txt", i))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+        make_zip(&plugins.join("a-too-many.zip"), &entries);
+        make_zip(
+            &plugins.join("b-good.zip"),
+            &[("plugin.json", &manifest_id_only("good", "1.0.0"))],
+        );
+        let (dirs, errs) = sync_cache(&plugins).unwrap();
+        assert_eq!(dirs.len(), 1, "超限包不能连累健康插件解压");
+        assert!(dirs[0].ends_with("b-good"));
+        assert_eq!(errs.len(), 1, "超限包必须走解压失败跳过路径");
+        assert!(errs[0].contains("a-too-many.zip") && errs[0].contains("已跳过"));
+        assert!(
+            !plugins.join(CACHE_DIR).join("a-too-many").exists(),
+            "超限包的残缺缓存目录应被清理"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
