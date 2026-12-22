@@ -12,6 +12,7 @@
 
 use crate::events::EventLog;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -559,28 +560,88 @@ pub fn load_all(app_dir: &Path, log: &EventLog) -> Loaded {
             });
         }
     });
+    // 同 id 的候选按 zip 文件名升序分组；组内依次尝试，先成功加载者胜出。
+    // 若先发现的候选验签通过但加载失败，后面的同 id 候选仍会被尝试。
+    let (groups, failures) = group_verified_by_id(verified);
+    for e in failures {
+        log.write("plugins", &format!("拒载: {}", e));
+    }
     let mut ok = 0usize;
-    for res in verified {
-        match res.and_then(|(id, version, dll)| load_verified(id, version, &dll)) {
-            Ok((id, version, p, lib)) => {
+    let mut dup_skipped = 0usize;
+    for group in groups {
+        let mut loaded = false;
+        for (id, version, dll) in group {
+            if loaded {
+                let name = dll
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                dup_skipped += 1;
                 log.write(
                     "plugins",
-                    &format!("已加载 {} v{}（zip）", id, version),
+                    &format!(
+                        "跳过重复 id 插件 {}：{} v{}（同 id 仅保留先加载成功的一份）",
+                        id, name, version
+                    ),
                 );
-                host.push(p);
-                // manifest 版本补位（第三方插件不在 plugin_versions 表里）
-                host.fix_version(&id, &version);
-                libs.push(lib);
-                ok += 1;
+                continue;
             }
-            Err(e) => log.write("plugins", &format!("拒载: {}", e)),
+            match load_verified(id.clone(), version.clone(), &dll) {
+                Ok((id, version, p, lib)) => match host.push(p) {
+                    Ok(()) => {
+                        log.write("plugins", &format!("已加载 {} v{}（zip）", id, version));
+                        // manifest 版本补位（第三方插件不在 plugin_versions 表里）
+                        host.fix_version(&id, &version);
+                        libs.push(lib);
+                        loaded = true;
+                        ok += 1;
+                    }
+                    Err(e) => log.write(
+                        "plugins",
+                        &format!("拒载: 插件 {} v{} 元数据读取失败: {}", id, version, e),
+                    ),
+                },
+                Err(e) => log.write("plugins", &format!("拒载: {}", e)),
+            }
         }
+    }
+    if dup_skipped > 0 {
+        log.write(
+            "plugins",
+            &format!("同 id 重复插件已跳过 {} 个（仅保留先加载成功的一份）", dup_skipped),
+        );
     }
     log.write(
         "plugins",
         &format!("zip 插件加载完成: {}/{}", ok, dirs.len()),
     );
     Loaded { host, libs }
+}
+
+/// 按首次出现顺序把同 id 候选分组；每组内保持 zip 文件名升序（`dirs` 来自 `zips.sort()`）。
+/// 选择「先成功加载者」而非比较版本号：顺序确定、无需解析任意第三方版本字符串；
+/// 安装器升级同 id 时本就会先移除旧包，因此重复只会来自手动同时放入多个 zip。
+fn group_verified_by_id(
+    verified: Vec<Result<(String, String, PathBuf), String>>,
+) -> (Vec<Vec<(String, String, PathBuf)>>, Vec<String>) {
+    let mut groups: Vec<Vec<(String, String, PathBuf)>> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut failures = Vec::new();
+    for item in verified {
+        match item {
+            Ok((id, version, dir)) => {
+                if let Some(&gi) = index.get(&id) {
+                    groups[gi].push((id, version, dir));
+                } else {
+                    index.insert(id.clone(), groups.len());
+                    groups.push(vec![(id, version, dir)]);
+                }
+            }
+            Err(e) => failures.push(e),
+        }
+    }
+    (groups, failures)
 }
 
 /// 安装/升级：zip 校验后落到 plugins/，同 id 旧包先备份到
@@ -765,6 +826,41 @@ mod tests {
             "超限包的残缺缓存目录应被清理"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn groups_verified_by_id_preserves_order_and_failures() {
+        let verified = vec![
+            Ok((
+                "demo".to_string(),
+                "1.0.0".to_string(),
+                PathBuf::from(r"D:\cache\demo-1.0.0"),
+            )),
+            Ok((
+                "demo".to_string(),
+                "2.0.0".to_string(),
+                PathBuf::from(r"D:\cache\demo-2.0.0"),
+            )),
+            Ok((
+                "demo".to_string(),
+                "3.0.0".to_string(),
+                PathBuf::from(r"D:\cache\demo-3.0.0"),
+            )),
+            Ok((
+                "other".to_string(),
+                "1.0.0".to_string(),
+                PathBuf::from(r"D:\cache\other-1.0.0"),
+            )),
+            Err("bad zip".to_string()),
+        ];
+        let (groups, failures) = group_verified_by_id(verified);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0][0].0, "demo");
+        let versions: Vec<&str> = groups[0].iter().map(|(_, v, _)| v.as_str()).collect();
+        assert_eq!(versions, vec!["1.0.0", "2.0.0", "3.0.0"]);
+        assert_eq!(groups[1].len(), 1);
+        assert_eq!(groups[1][0].0, "other");
+        assert_eq!(failures, vec!["bad zip".to_string()]);
     }
 
     #[test]
