@@ -42,7 +42,15 @@ def build() -> None:
     env["PATH"] = os.pathsep.join(tool_bins) + os.pathsep + env.get("PATH", "")
     # v0.9.0 起 workspace cdylib 会走 dlltool；rustup self-contained 的 gcc-shim
     # 找不到 mingw crt，必须显式用真 mingw gcc 当链接驱动。
-    env["RUSTFLAGS"] = "-C linker=C:/Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+    # 2026-12-23：C:\Tools 已不存在（12-16 盘符整理），按候选顺序取第一个存在的 gcc。
+    gcc_candidates = [
+        "C:/Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe",
+        "D:/01-Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe",
+    ]
+    gcc = next((p for p in gcc_candidates if Path(p).exists()), None)
+    if gcc is None:
+        raise SystemExit(f"缺 mingw gcc 链接器，候选都不存在: {gcc_candidates}")
+    env["RUSTFLAGS"] = f"-C linker={gcc}"
     for crate_dir in sorted(CRATES.iterdir()):
         if not (crate_dir / "plugin.json").exists():
             continue

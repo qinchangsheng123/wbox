@@ -1,7 +1,7 @@
 {
   "id": "idle_shutdown",
   "name": "任务后自动关机",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "api": 1,
   "icon": "moon",
   "order": 80,
@@ -14,11 +14,9 @@
   "homepage": "https://github.com/qinchangsheng123/wbox-plugins",
   "permissions": [
     "process.watch",
-    "files.any",
-    "shell.run",
-    "network"
+    "files.any"
   ],
-  "tip": "夜间等 WorkBuddy / Qoder / 豆包工作 任务跑完，再自动关机；可选先关飞牛 NAS。\n默认 00:00–08:00，且必须先观察到任务在忙。倒计时用 Windows 自带窗口，可取消。",
+  "tip": "夜间等 WorkBuddy / Qoder / 反重力 / dsh / Orca 任务跑完，再自动关机。\n默认 00:00–08:00，且必须先观察到任务在忙。倒计时用 Windows 自带窗口，可取消。",
   "config": {
     "keys": [
       "idle_shutdown_enabled",
@@ -28,17 +26,14 @@
       "idle_shutdown.grace_sec",
       "idle_shutdown.cpu_max",
       "idle_shutdown.require_activity",
-      "idle_shutdown.watch_doubao",
       "idle_shutdown.require_idle_input",
       "idle_shutdown.watch_workbuddy",
       "idle_shutdown.watch_qoder",
-      "idle_shutdown.nas_shutdown",
       "idle_shutdown.dry_run",
-      "idle_shutdown.nas_helper",
       "idle_shutdown.shutdown_reason"
     ]
   },
-  "description": "把本机零点后自动关机脚本移植为 WBOX 插件：会话 jsonl 静默 + WorkBuddy/Qoder 进程组 CPU 低 + 键鼠空闲，时间窗内且确实见到过任务才关机；支持倒计时取消与飞牛 NAS 联动。",
+  "description": "把本机零点后自动关机脚本移植为 WBOX 插件：会话文件静默 + WorkBuddy/Qoder/反重力/dsh/Orca 进程组 CPU 低 + 键鼠空闲，时间窗内且确实见到过任务才关机；支持倒计时取消。",
   "settings": [
     {
       "key": "idle_shutdown_enabled",
@@ -91,18 +86,6 @@
       "type": "bool",
       "label": "必须先见到任务在跑",
       "hint": "防止整晚没人用机器时被误关；默认开"
-    },
-    {
-      "key": "idle_shutdown.watch_doubao",
-      "type": "bool",
-      "label": "同时监视豆包工作",
-      "hint": "豆包工作的会话在写盘或进程吃 CPU 时，不算空闲、不发起关机"
-    },
-    {
-      "key": "idle_shutdown.nas_shutdown",
-      "type": "bool",
-      "label": "关机前先关飞牛 NAS",
-      "hint": "调用旧脚本目录的 nas_poweroff.py，口令不进插件包"
     }
   ],
   "requires": [],

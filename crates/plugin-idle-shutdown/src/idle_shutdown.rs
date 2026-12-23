@@ -2,17 +2,19 @@
 //   - 默认只在 00:00-08:00 动作（窗口外只待命）
 //   - 默认 require_activity：没观察到任务在忙就绝不关机（armed）
 //   - 三路判闲（生产 plugin.py:649-707）：进程组 CPU 差分 < cpu_max、
-//     会话文件（~/.workbuddy/projects、~/.qoder/projects）最新 mtime 龄 ≥ 阈值、
+//     会话文件（~/.workbuddy/projects、~/.qoder/projects、~/.gemini/antigravity/conversations、
+//     ~/.dsh/sessions、~/orca/projects）最新 mtime 龄 ≥ 阈值、
 //     键鼠空闲 ≥ 阈值（require_idle_input 控制），三者同时满足才算闲
 //   - 时长制：quiet_since 起持续 ≥ max(60, idle_min×60) 才关；单轮忙不清零，连续两轮忙才归零
 //   - 探测失败一律按「忙」处理，宁可不关
 //   - 取消口：app_dir 下出现 stop.flag / .cancelled -> AbortSystemShutdownW
 //   - 倒计时交给 Windows 关机倒计时（InitiateSystemShutdownExW）
+//   - v1.3.0：删豆包工作监视与飞牛 NAS 联动；新增反重力 Antigravity / dsh(DeepSeek Harness) / Orca
+//     进程组 CPU + 会话目录监视（三路固定开，无开关）
 
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use wbox_core::config::IdleShutdownConf;
 use std::collections::HashMap;
-use std::os::windows::process::CommandExt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::System::Shutdown::{AbortSystemShutdownW, InitiateSystemShutdownExW};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
@@ -134,9 +136,8 @@ fn cpu_count() -> f64 {
     std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0)
 }
 
-/// 会话目录最新文件 mtime 龄（秒）；递归 6 层（豆包工作的 trajectory.jsonl 在
-/// .sessions/<会话>/agents/<agent>/system/ 这层，比 WorkBuddy/Qoder 深两级）。
-/// 单个会话目录的最新文件龄（递归 6 层，豆包工作的 trajectory.jsonl 在第 5 层）；
+/// 会话目录最新文件 mtime 龄（秒）；递归 6 层（dsh 的 session.v4.jsonl.zstd 在
+/// sessions/<工作区>/<会话>/ 这层）。
 /// 目录不存在返回 None，目录存在但没文件返回 Some(u64::MAX)。
 fn age_of_dir(root: &std::path::Path) -> Option<u64> {
     let mut newest: Option<SystemTime> = None;
@@ -170,29 +171,34 @@ fn age_of_dir(root: &std::path::Path) -> Option<u64> {
     )
 }
 
-/// 三路会话目录的活动龄（WB / Qoder / 豆包工作），None = 该路没开或目录不存在。
-fn activity_ages(watch_workbuddy: bool, watch_qoder: bool, watch_doubao: bool)
-    -> (Option<u64>, Option<u64>, Option<u64>) {
+/// 五路会话目录的活动龄（WB / Qoder / 反重力 / dsh / Orca），None = 该路没开或目录不存在。
+/// v1.3.0：豆包工作路移除；反重力/dsh/Orca 三路固定监视（无开关）。
+fn activity_ages(watch_workbuddy: bool, watch_qoder: bool)
+    -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let home = std::env::var("USERPROFILE").ok().map(std::path::PathBuf::from);
     let wb = if watch_workbuddy {
-        std::env::var("USERPROFILE").ok()
-            .map(|h| std::path::PathBuf::from(h).join(".workbuddy").join("projects"))
+        home.as_ref()
+            .map(|h| h.join(".workbuddy").join("projects"))
             .and_then(|p| age_of_dir(&p))
     } else { None };
     let qd = if watch_qoder {
-        std::env::var("USERPROFILE").ok()
-            .map(|h| std::path::PathBuf::from(h).join(".qoder").join("projects"))
+        home.as_ref()
+            .map(|h| h.join(".qoder").join("projects"))
             .and_then(|p| age_of_dir(&p))
     } else { None };
-    let db = if watch_doubao {
-        // 豆包工作的 Agent 会话工作区：agent 在跑时 trajectory.jsonl 每轮落盘，
-        // 目录很小（本机 6 会话 3.5MB），按 mtime 判活最直接
-        std::env::var("LOCALAPPDATA").ok()
-            .map(|l| std::path::PathBuf::from(l)
-                .join("DoubaoWork").join("User Data").join("Default")
-                .join(".doubaowork").join("agent_mode").join("workspace").join(".sessions"))
-            .and_then(|p| age_of_dir(&p))
-    } else { None };
-    (wb, qd, db)
+    // 反重力（Antigravity IDE）：agent 会话按对话落 SQLite，任务在跑时持续写盘
+    let ag = home.as_ref()
+        .map(|h| h.join(".gemini").join("antigravity").join("conversations"))
+        .and_then(|p| age_of_dir(&p));
+    // dsh（DeepSeek Harness）：每轮会话写 session.v4.jsonl.zstd
+    let dsh = home.as_ref()
+        .map(|h| h.join(".dsh").join("sessions"))
+        .and_then(|p| age_of_dir(&p));
+    // Orca：projects 目录与 WorkBuddy/Qoder 同构
+    let orca = home.as_ref()
+        .map(|h| h.join("orca").join("projects"))
+        .and_then(|p| age_of_dir(&p));
+    (wb, qd, ag, dsh, orca)
 }
 
 pub struct IdleShutdown {
@@ -207,8 +213,8 @@ pub struct IdleShutdown {
     shutdown_fail: Option<(Instant, u32)>,
     /// 上一次判定的三路明细（cpu, 会话文件, 键鼠），只在状态翻转时写日志
     last_flags: (bool, bool, bool),
-    /// 上一次三路会话目录的活动龄（WB / Qoder / 豆包工作），同一行日志里点名
-    last_ages: (Option<u64>, Option<u64>, Option<u64>),
+    /// 上一次五路会话目录的活动龄（WB / Qoder / 反重力 / dsh / Orca），同一行日志里点名
+    last_ages: (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>),
     last_busy: Option<bool>,
     last_poll: Option<Instant>,
 }
@@ -224,7 +230,7 @@ impl IdleShutdown {
             shutdown_pending: false,
             shutdown_fail: None,
             last_flags: (false, false, false),
-            last_ages: (None, None, None),
+            last_ages: (None, None, None, None, None),
             last_busy: None,
             last_poll: None,
         }
@@ -316,25 +322,20 @@ impl IdleShutdown {
         } else if self.cpu_prev.is_none() {
             self.cpu_prev = Some((now, cur));
         }
-        // 2) 会话文件龄（WB / Qoder / 豆包工作三路取最新那条）
+        // 2) 会话文件龄（WB / Qoder / 反重力 / dsh / Orca 五路取最新那条）
         let ages = activity_ages(
             self.conf.watch_workbuddy,
             self.conf.watch_qoder,
-            self.conf.watch_doubao,
         );
         self.last_ages = ages;
         let mut newest: Option<u64> = None;
-        for a in [ages.0, ages.1, ages.2].into_iter().flatten() {
+        for a in [ages.0, ages.1, ages.2, ages.3, ages.4].into_iter().flatten() {
             newest = Some(newest.map(|m| m.min(a)).unwrap_or(a));
         }
-        let watching = self.conf.watch_workbuddy || self.conf.watch_qoder || self.conf.watch_doubao;
-        let jsonl_busy = if !watching {
-            false // 一路都不看会话文件 = 该路不判忙
-        } else {
-            match newest {
-                Some(age) => age < threshold,
-                None => true, // 都开着却一个目录都读不到 = 探测失败 = 忙
-            }
+        // v1.3.0：反重力/dsh/Orca 三路固定监视，会话路永远在判
+        let jsonl_busy = match newest {
+            Some(age) => age < threshold,
+            None => true, // 一个目录都读不到 = 探测失败 = 忙
         };
         // 3) 键鼠空闲
         let input_busy = self.conf.require_idle_input && Self::idle_secs() < threshold;
@@ -375,25 +376,6 @@ impl IdleShutdown {
 
     /// 发起关机。返回 true = 已受理（或 dry_run）；false = 失败（写告警 + 升级日志）。
     fn trigger_shutdown(&mut self, env: &TickEnv) -> bool {
-        // 生产 nas_shutdown：关机前调旧脚本目录的 nas_poweroff.py（口令不进插件包）
-        if !self.conf.dry_run && self.conf.nas_shutdown && !self.conf.nas_helper.is_empty() {
-            let helper = std::path::PathBuf::from(&self.conf.nas_helper);
-            if helper.exists() {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let app_log = env.log.clone();
-                std::thread::spawn(move || {
-                    match std::process::Command::new("python")
-                        .arg(&helper)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                    {
-                        Ok(o) if o.status.success() => app_log.write("idle_shutdown", "飞牛 NAS 已关闭"),
-                        Ok(o) => app_log.write("idle_shutdown", &format!("NAS 关机异常: {}", String::from_utf8_lossy(&o.stderr))),
-                        Err(e) => app_log.write("idle_shutdown", &format!("NAS 关机异常: {}", e)),
-                    }
-                });
-            }
-        }
         if self.conf.dry_run {
             env.log.write("idle_shutdown", "观察模式：只记录，不发起关机");
             return true;
@@ -498,20 +480,19 @@ impl Plugin for IdleShutdown {
         }
         let busy = self.probe_busy(env);
         // 状态翻转才写一条：排查「为什么没关机 / 为什么关了」时不用现场加日志。
-        // 豆包工作单独点名，方便确认它确实进了判据（v0.7.6 新增）。
+        // 五路会话目录单独点名，方便确认各自确实进了判据（v1.3.0 扩到五路）。
         if self.last_busy != Some(busy) {
             let (c, j, i) = self.last_flags;
-            let (wb, qd, db) = self.last_ages;
+            let (wb, qd, ag, dsh, orca) = self.last_ages;
             let f = |a: Option<u64>| match a {
                 Some(v) if v == u64::MAX => "无文件".to_string(),
                 Some(v) => format!("{}s前", v),
                 None => "无目录".to_string(),
             };
             env.log.write("idle_shutdown", &format!(
-                "判忙翻转: {}｜CPU={} 会话={} 键鼠={}｜会话龄 WB {} / Qoder {} / 豆包工作 {}{}",
+                "判忙翻转: {}｜CPU={} 会话={} 键鼠={}｜会话龄 WB {} / Qoder {} / 反重力 {} / dsh {} / Orca {}",
                 if busy { "忙（不关机）" } else { "闲（开始计时）" },
-                c, j, i, f(wb), f(qd), f(db),
-                if self.conf.watch_doubao { "" } else { "（豆包工作未监视）" }
+                c, j, i, f(wb), f(qd), f(ag), f(dsh), f(orca)
             ));
             self.last_busy = Some(busy);
         }
@@ -716,7 +697,6 @@ mod tests {
         };
         let mut p = IdleShutdown::new();
         p.conf.dry_run = false;
-        p.conf.nas_shutdown = false;
         p.conf.countdown_sec = 3600; // 即使撤销失败也绝不在这台机器上 1 秒内真关机
         p.conf.shutdown_reason = "P11 unit test; aborts immediately".into();
 
@@ -752,6 +732,20 @@ mod tests {
         drop(f);
         assert_eq!(age_of_dir(&dir), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1.3.0：会话监视扩到五路（WB / Qoder / 反重力 / dsh / Orca）。
+    /// 反重力/dsh/Orca 三路固定开：不随 watch_workbuddy/watch_qoder 开关变化；
+    /// WB/Qoder 关掉时对应路必须回 None。豆包工作路已删除（无第六路）。
+    #[test]
+    fn activity_ages_five_routes_fixed_three_independent_of_toggles() {
+        let off = activity_ages(false, false);
+        let on = activity_ages(true, true);
+        assert!(off.0.is_none(), "watch_workbuddy=false 时 WB 路必须 None");
+        assert!(off.1.is_none(), "watch_qoder=false 时 Qoder 路必须 None");
+        assert_eq!(off.2, on.2, "反重力路固定监视，不受开关影响");
+        assert_eq!(off.3, on.3, "dsh 路固定监视，不受开关影响");
+        assert_eq!(off.4, on.4, "Orca 路固定监视，不受开关影响");
     }
 
     #[test]
