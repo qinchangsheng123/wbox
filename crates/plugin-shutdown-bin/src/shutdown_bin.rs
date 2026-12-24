@@ -1,4 +1,4 @@
-// 关机清回收站插件 v1.1.4：原生并行限时直删 + 20s 安全封顶 + 泵消息等待
+// 关机清回收站插件 v1.1.5：原生并行限时直删 + 20s 安全封顶 + Junction 卸载修复 + 泵消息等待
 //
 // 为什么在 v1.1.3 基础上进一步改为直删引擎：
 //   海量小文件（实测 29,209 项 / 6 GB）下，Shell COM `SHEmptyRecycleBinW` 单线程遍历元信息
@@ -59,6 +59,7 @@ const SHUTDOWN_LEVEL: u32 = 0x3FF;
 const SHERB_FLAGS: u32 = 0x1 | 0x2 | 0x4; // NOCONFIRMATION | NOPROGRESSUI | NOSOUND
 const HR_ALREADY_EMPTY: u32 = 0x8000_FFFF;
 const DRIVE_FIXED: u32 = 3;
+const FILE_ATTR_DIR: u32 = 0x0010;
 const FILE_ATTR_REPARSE: u32 = 0x0400;
 const WORKER_THREADS_MAX: usize = 4;
 
@@ -345,7 +346,8 @@ fn delete_tree_budgeted(
         Err(_) => return Err(()),
     };
     let attrs = meta.file_attributes();
-    if meta.is_dir() && (attrs & FILE_ATTR_REPARSE) != 0 {
+    let is_attr_dir = (attrs & FILE_ATTR_DIR) != 0;
+    if is_attr_dir && (attrs & FILE_ATTR_REPARSE) != 0 {
         return match remove_path_retry(root, true) {
             Ok(()) => {
                 *dirs += 1;
@@ -355,7 +357,7 @@ fn delete_tree_budgeted(
             Err(_) => Err(()),
         };
     }
-    if !meta.is_dir() {
+    if !is_attr_dir {
         return match remove_path_retry(root, false) {
             Ok(()) => {
                 *files += 1;
@@ -407,9 +409,10 @@ fn delete_tree_budgeted(
                 continue;
             };
             let cattrs = cm.file_attributes();
-            if cm.is_dir() && (cattrs & FILE_ATTR_REPARSE) == 0 {
+            let child_is_attr_dir = (cattrs & FILE_ATTR_DIR) != 0;
+            if child_is_attr_dir && (cattrs & FILE_ATTR_REPARSE) == 0 {
                 stack.push((child, false));
-            } else if cm.is_dir() {
+            } else if child_is_attr_dir {
                 match remove_path_retry(&child, true) {
                     Ok(()) => *dirs += 1,
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -1230,5 +1233,42 @@ mod tests {
         assert!(shared_ref.stopping.load(Ordering::SeqCst));
         assert!(p.shared.is_none(), "禁用后 shared 引用必须清理");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_clean_unlinks_junction_without_touching_target() {
+        let root = std::env::temp_dir().join(format!("wbox-sb-junc-{}", std::process::id()));
+        let bin_dir = root.join("bin");
+        let target_dir = root.join("target");
+        let junc = bin_dir.join("$RJUNC1");
+        let _ = std::fs::remove_dir(&junc);
+        cleanup_temp_dir(&root);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep.txt"), b"safe").unwrap();
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J 启动失败");
+        assert!(st.success(), "mklink /J 失败");
+        std::fs::write(bin_dir.join("$IJUNC1"), b"meta").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let r = clean_bin_dirs_budgeted(&[bin_dir.clone()], Instant::now() + Duration::from_secs(10), &cancel);
+        assert_eq!(r.failed_units, 0);
+        assert_eq!(r.deleted_units, 1);
+        assert_eq!(r.remaining_units, 0);
+        assert!(!junc.exists(), "Junction 本身应已卸载");
+        assert!(!bin_dir.join("$IJUNC1").exists(), "配对 $I 应已删除");
+        assert!(target_dir.join("keep.txt").exists(), "绝不得穿透删除 Junction 目标目录内容");
+
+        let _ = std::fs::remove_dir(&junc);
+        cleanup_temp_dir(&root);
     }
 }

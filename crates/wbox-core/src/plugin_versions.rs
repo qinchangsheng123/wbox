@@ -35,7 +35,7 @@ pub const DESKTOP_HUD: &str = "1.2.11";
 // 失败退避重试 + 告警文件（*.tmp）点亮面板红点，不再静默。
 // idle_shutdown 1.4.1（2026-12-24）：动态扫描本机 Agent + 进程树 CPU 归属 + 短活动窗 + 首拍基线不误点亮。
 pub const IDLE_SHUTDOWN: &str = "1.4.1";
-pub const SHUTDOWN_BIN: &str = "1.1.4";
+pub const SHUTDOWN_BIN: &str = "1.1.5";
 pub const LOCAL_AI: &str = "1.0.3";
 
 pub fn of(id: &str) -> &'static str {
