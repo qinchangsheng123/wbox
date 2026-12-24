@@ -171,7 +171,28 @@ fn parse_setting(raw: &Value, defaults: &Value) -> Option<SettingSpec> {
     })
 }
 
-fn parse_meta(raw: &Value, defaults: &Value) -> Option<PluginMeta> {
+fn load_dynamic_settings(app_dir: &Path, rel: &str, defaults: &Value) -> Vec<SettingSpec> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.contains(':') || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Vec::new();
+    }
+    let rel_path = Path::new(trimmed);
+    if !rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(app_dir.join(rel_path)) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    v.get("settings")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|s| parse_setting(s, defaults)).collect())
+        .unwrap_or_default()
+}
+
+fn parse_meta(raw: &Value, defaults: &Value, app_dir: Option<&Path>) -> Option<PluginMeta> {
     let id = text(raw, "id");
     if id.is_empty() {
         return None;
@@ -198,11 +219,18 @@ fn parse_meta(raw: &Value, defaults: &Value) -> Option<PluginMeta> {
     if toggle.is_empty() {
         toggle.push(format!("{}_enabled", id));
     }
-    let settings = raw
+    let mut settings: Vec<SettingSpec> = raw
         .get("settings")
         .and_then(|x| x.as_array())
         .map(|arr| arr.iter().filter_map(|s| parse_setting(s, defaults)).collect())
         .unwrap_or_default();
+    if let (Some(dir), Some(rel)) = (app_dir, raw.get("dynamic_settings_file").and_then(|x| x.as_str())) {
+        for spec in load_dynamic_settings(dir, rel, defaults) {
+            if !settings.iter().any(|s| s.key == spec.key) {
+                settings.push(spec);
+            }
+        }
+    }
     Some(PluginMeta {
         id,
         name,
@@ -250,7 +278,7 @@ pub fn load(app_dir: &Path) -> Vec<PluginMeta> {
     let defaults = defaults_value();
     let mut metas: Vec<PluginMeta> = crate::plugins_loader::manifests(app_dir)
         .iter()
-        .filter_map(|raw| parse_meta(raw, defaults))
+        .filter_map(|raw| parse_meta(raw, defaults, Some(app_dir)))
         .collect();
     metas.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
     metas
@@ -279,7 +307,7 @@ mod tests {
     #[test]
     fn parses_manifest_metadata_and_settings_defaults() {
         let defaults = Config::production_defaults();
-        let m = parse_meta(&manifest("demo"), &defaults).unwrap();
+        let m = parse_meta(&manifest("demo"), &defaults, None).unwrap();
         assert_eq!(m.id, "demo");
         assert_eq!(m.version, "1.2.3");
         assert!(m.requires_admin);
@@ -294,7 +322,7 @@ mod tests {
     #[test]
     fn missing_name_and_icon_fall_back() {
         let defaults = Config::production_defaults();
-        let m = parse_meta(&serde_json::json!({"id": "third_party"}), &defaults).unwrap();
+        let m = parse_meta(&serde_json::json!({"id": "third_party"}), &defaults, None).unwrap();
         assert_eq!(m.name, "third_party");
         assert_eq!(m.icon, "dot");
         assert_eq!(m.toggle, vec!["third_party_enabled"]);
@@ -340,6 +368,45 @@ mod tests {
         let snap = crate::store::Snapshot::new(&p);
         assert!(!plugin_enabled_from_cfg(&snap, &["desktop_hud_enabled".into()]));
         assert!(!plugin_enabled_from_cfg(&snap, &["shutdown_bin_enabled".into()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_settings_file_appends_and_dedups() {
+        let dir = std::env::temp_dir().join(format!("wbox-reg-dyn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(
+            dir.join("data").join("agents.json"),
+            serde_json::json!({
+                "settings": [
+                    {"key": "manage_rtss", "type": "bool", "label": "重复键应跳过"},
+                    {"key": "idle_shutdown.watch_codex", "type": "bool", "default": true, "label": "监视 Codex"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut raw = manifest("demo");
+        raw["dynamic_settings_file"] = serde_json::json!("data/agents.json");
+        let defaults = Config::production_defaults();
+        let m = parse_meta(&raw, &defaults, Some(&dir)).unwrap();
+        assert_eq!(m.settings.len(), 5);
+        assert_eq!(m.settings[1].label, "开关");
+        assert_eq!(m.settings[4].key, "idle_shutdown.watch_codex");
+        assert_eq!(m.settings[4].default, "true");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_settings_file_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("wbox-reg-trav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let defaults = Config::production_defaults();
+        for bad in ["../escape.json", "C:\\abs.json", "/etc/passwd", ""] {
+            assert!(load_dynamic_settings(&dir, bad, &defaults).is_empty(), "bad={bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

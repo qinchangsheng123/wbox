@@ -2442,6 +2442,7 @@ dependencies = [
 name = "plugin-idle-shutdown"
 version = "0.8.0"
 dependencies = [
+ "serde_json",
  "wbox-core",
  "windows 0.101.0",
 ]
@@ -3502,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "wbox-rs"
-version = "1.0.0-rc.13"
+version = "1.0.0-rc.14"
 dependencies = [
  "cpui",
  "embed-resource",

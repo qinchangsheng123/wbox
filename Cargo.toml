@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [package]
 name = "wbox-rs"
-version = "1.0.0-rc.13"
+version = "1.0.0-rc.14"
 edition = "2021"
 description = "WBOX Rust 守护内核（闸门/事件/托盘/插件宿主）+ CPUI 轻量设置面板"
 license = "MIT"

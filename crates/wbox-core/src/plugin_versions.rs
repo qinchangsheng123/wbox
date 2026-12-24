@@ -35,7 +35,7 @@ pub const DESKTOP_HUD: &str = "1.2.10";
 // 失败退避重试 + 告警文件（*.tmp）点亮面板红点，不再静默。
 // idle_shutdown 1.3.0（2026-12-23）：删豆包工作监视与飞牛 NAS 联动两个设置项；
 // 监控名单新增 反重力 Antigravity / dsh(DeepSeek Harness) / Orca（进程 CPU + 会话目录）。
-pub const IDLE_SHUTDOWN: &str = "1.3.0";
+pub const IDLE_SHUTDOWN: &str = "1.4.0";
 pub const SHUTDOWN_BIN: &str = "1.1.2";
 pub const LOCAL_AI: &str = "1.0.2";
 

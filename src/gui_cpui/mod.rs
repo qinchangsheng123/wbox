@@ -641,11 +641,13 @@ impl CPApp {
     }
 
     fn expand(&mut self, meta: &PluginMeta) {
-        if self.expanded.as_deref() == Some(meta.id.as_str()) {
+        let target_id = meta.id.clone();
+        if self.expanded.as_deref() == Some(target_id.as_str()) {
             self.expanded = None;
             self.show_all = false;
         } else {
-            self.expanded = Some(meta.id.clone());
+            self.plugins = registry::load(&self.base);
+            self.expanded = Some(target_id);
             self.show_all = false;
             self.editing_path = None;
         }

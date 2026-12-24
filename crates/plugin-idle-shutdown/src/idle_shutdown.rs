@@ -1,45 +1,405 @@
-// idle_shutdown 插件：任务静默后自动关机（安全边界继承 WBOX idle_shutdown v1.0.0）
+// idle_shutdown 插件 v1.4.0：动态扫描本机 AI Agent + 勾选隔离 + 进程树 CPU 归属 + 短活动窗
 //   - 默认只在 00:00-08:00 动作（窗口外只待命）
 //   - 默认 require_activity：没观察到任务在忙就绝不关机（armed）
-//   - 三路判闲（生产 plugin.py:649-707）：进程组 CPU 差分 < cpu_max、
-//     会话文件（~/.workbuddy/projects、~/.qoder/projects、~/.gemini/antigravity/conversations、
-//     ~/.dsh/sessions、~/orca/projects）最新 mtime 龄 ≥ 阈值、
-//     键鼠空闲 ≥ 阈值（require_idle_input 控制），三者同时满足才算闲
-//   - 时长制：quiet_since 起持续 ≥ max(60, idle_min×60) 才关；单轮忙不清零，连续两轮忙才归零
-//   - 探测失败一律按「忙」处理，宁可不关
+//   - 动态扫描本机已安装的 Agent（WorkBuddy/Qoder/反重力/dsh/Orca/豆包工作/Codex 及常见扩展），
+//     落盘 data/idle_shutdown_agents.json 供面板动态列举与逐项勾选，全部取消勾选时绝不关机
+//   - 进程树 CPU 差分（PPID 子树归属）：只跟踪已勾选 Agent 自身及其拉起的子进程，不误伤无关脚本
+//   - 会话文件与键鼠采用短活动窗 max(90s, poll_sec*3)，消除「idle_min × 2」双倍等待
 //   - 取消口：app_dir 下出现 stop.flag / .cancelled -> AbortSystemShutdownW
-//   - 倒计时交给 Windows 关机倒计时（InitiateSystemShutdownExW）
-//   - v1.3.0：删豆包工作监视与飞牛 NAS 联动；新增反重力 Antigravity / dsh(DeepSeek Harness) / Orca
-//     进程组 CPU + 会话目录监视（三路固定开，无开关）
 
-use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::config::IdleShutdownConf;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use wbox_core::config::IdleShutdownConf;
+use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+use wbox_core::proc_win::proc_rows_ppid;
+use wbox_core::win_util::atomic_write_bytes;
+use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::Shutdown::{AbortSystemShutdownW, InitiateSystemShutdownExW};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
-use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 /// 关机失败重试退避（秒）。失败不再永久卡死：每 300s 自动重试一次。
 const SHUTDOWN_RETRY_SEC: u64 = 300;
 /// 关机失败告警文件（*.tmp 后缀：观察窗文件数判据天然排除；守护 status 回合读取点亮面板红点）。
 const SHUTDOWN_ALERT_FILE: &str = "shutdown_alert.tmp";
+/// 本机已安装 Agent 动态清单路径（供宿主 registry.rs 读取并在设置页渲染）。
+const AGENTS_CATALOG_REL: &str = "data/idle_shutdown_agents.json";
+/// 后台周期重扫已安装 Agent 的间隔（30 分钟）。
+const AGENT_RESCAN_SECS: u64 = 1800;
+
+/// 内置 Agent 特征表。仅本机实际检出的条目会写入动态清单并展示在设置面板。
+#[derive(Clone, Copy)]
+pub struct AgentSpec {
+    pub id: &'static str,
+    pub display: &'static str,
+    pub short: &'static str,
+    pub procs: &'static [&'static str],
+    pub install_hints: &'static [&'static str],
+    pub reg_names: &'static [&'static str],
+    pub sessions: &'static [&'static str],
+}
+
+pub const AGENT_CATALOG: &[AgentSpec] = &[
+    AgentSpec {
+        id: "workbuddy",
+        display: "WorkBuddy",
+        short: "WB",
+        procs: &["workbuddy.exe", "WorkBuddy-app.exe"],
+        install_hints: &["HOME:.workbuddy", "LOCAL:WorkBuddy"],
+        reg_names: &["WorkBuddy"],
+        sessions: &["HOME:.workbuddy\\projects"],
+    },
+    AgentSpec {
+        id: "qoder",
+        display: "Qoder",
+        short: "Qoder",
+        procs: &["qoder.exe"],
+        install_hints: &["HOME:.qoder", "LOCAL:Qoder"],
+        reg_names: &["Qoder"],
+        sessions: &["HOME:.qoder\\projects"],
+    },
+    AgentSpec {
+        id: "antigravity",
+        display: "反重力 (Antigravity)",
+        short: "反重力",
+        procs: &["Antigravity.exe"],
+        install_hints: &[
+            "HOME:.gemini\\antigravity",
+            "LOCAL:Programs\\antigravity",
+            "LOCAL:Programs\\Antigravity IDE",
+        ],
+        reg_names: &["Antigravity"],
+        sessions: &["HOME:.gemini\\antigravity\\conversations"],
+    },
+    AgentSpec {
+        id: "dsh",
+        display: "dsh (DeepSeek Harness)",
+        short: "dsh",
+        procs: &["DeepSeek Harness.exe", "dsh-cua-windows.exe"],
+        install_hints: &["HOME:.dsh", "LOCAL:DeepSeekHarness"],
+        reg_names: &["DeepSeek Harness"],
+        sessions: &["HOME:.dsh\\sessions"],
+    },
+    AgentSpec {
+        id: "orca",
+        display: "Orca",
+        short: "Orca",
+        procs: &["Orca.exe"],
+        install_hints: &["HOME:orca", "LOCAL:Orca"],
+        reg_names: &["Orca"],
+        sessions: &["HOME:orca\\projects"],
+    },
+    AgentSpec {
+        id: "doubao",
+        display: "豆包工作",
+        short: "豆包",
+        procs: &["DoubaoWork.exe"],
+        install_hints: &["LOCAL:DoubaoWork", "HOME:.doubaowork"],
+        reg_names: &["豆包工作", "DoubaoWork"],
+        sessions: &[
+            "LOCAL:DoubaoWork\\User Data\\Default\\.doubaowork\\agent_mode\\workspace\\.sessions",
+        ],
+    },
+    AgentSpec {
+        id: "codex",
+        display: "Codex",
+        short: "Codex",
+        // 刻意不把 codex-windows-sandbox-service.exe 列入监视，避免后台常驻服务阻止关机
+        procs: &[
+            "Codex.exe",
+            "codex.exe",
+            "codex-computer-use.exe",
+            "codex-command-runner.exe",
+        ],
+        install_hints: &["HOME:.codex", "LOCAL:Codex"],
+        reg_names: &["OpenAI Codex", "Codex"],
+        sessions: &[
+            "HOME:.codex\\sessions",
+            "HOME:.codex\\state_5.sqlite-wal",
+            "HOME:.codex\\logs_2.sqlite-wal",
+        ],
+    },
+    AgentSpec {
+        id: "cursor",
+        display: "Cursor",
+        short: "Cursor",
+        procs: &["Cursor.exe", "cursor.exe"],
+        install_hints: &["HOME:.cursor", "LOCAL:Programs\\cursor"],
+        reg_names: &["Cursor"],
+        sessions: &["HOME:.cursor\\projects"],
+    },
+    AgentSpec {
+        id: "trae",
+        display: "Trae",
+        short: "Trae",
+        procs: &["Trae.exe", "Trae CN.exe"],
+        install_hints: &[
+            "HOME:.trae",
+            "HOME:.trae-cn",
+            "LOCAL:Programs\\Trae",
+            "LOCAL:Programs\\Trae CN",
+        ],
+        reg_names: &["Trae"],
+        sessions: &["HOME:.trae", "ROAMING:Trae"],
+    },
+    AgentSpec {
+        id: "claude",
+        display: "Claude Code",
+        short: "Claude",
+        procs: &["claude.exe", "Claude.exe"],
+        install_hints: &["HOME:.claude", "LOCAL:AnthropicClaude"],
+        reg_names: &["Claude"],
+        sessions: &["HOME:.claude\\projects"],
+    },
+    AgentSpec {
+        id: "windsurf",
+        display: "Windsurf",
+        short: "Windsurf",
+        procs: &["Windsurf.exe"],
+        install_hints: &["HOME:.codeium\\windsurf", "LOCAL:Programs\\Windsurf"],
+        reg_names: &["Windsurf"],
+        sessions: &["HOME:.codeium\\windsurf\\memories"],
+    },
+    AgentSpec {
+        id: "kiro",
+        display: "Kiro",
+        short: "Kiro",
+        procs: &["Kiro.exe"],
+        install_hints: &["HOME:.kiro", "LOCAL:Programs\\Kiro"],
+        reg_names: &["Kiro"],
+        sessions: &["HOME:.kiro"],
+    },
+];
+
+fn resolve_env_path(spec: &str) -> Option<PathBuf> {
+    if let Some(rest) = spec.strip_prefix("HOME:") {
+        return std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(rest));
+    }
+    if let Some(rest) = spec.strip_prefix("LOCAL:") {
+        return std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(rest));
+    }
+    if let Some(rest) = spec.strip_prefix("ROAMING:") {
+        return std::env::var_os("APPDATA").map(|r| PathBuf::from(r).join(rest));
+    }
+    Some(PathBuf::from(spec))
+}
+
+fn uninstall_display_names() -> Vec<String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
+    };
+
+    let mut names = Vec::new();
+    let targets: [(HKEY, PCWSTR); 3] = [
+        (
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        ),
+    ];
+
+    unsafe {
+        for (root, sub) in targets {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(root, sub, Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                continue;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut key_buf = [0u16; 256];
+                let rc = RegEnumKeyW(hkey, idx, Some(&mut key_buf));
+                if rc != ERROR_SUCCESS {
+                    break;
+                }
+                idx += 1;
+                let mut val_buf = [0u16; 256];
+                let mut bytes = (val_buf.len() * 2) as u32;
+                let vrc = RegGetValueW(
+                    hkey,
+                    PCWSTR::from_raw(key_buf.as_ptr()),
+                    w!("DisplayName"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(val_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    Some(&mut bytes),
+                );
+                if vrc == ERROR_SUCCESS && bytes >= 2 {
+                    let chars = (bytes as usize / 2).saturating_sub(1);
+                    let s = String::from_utf16_lossy(&val_buf[..chars]);
+                    if !s.trim().is_empty() {
+                        names.push(s);
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    names
+}
+
+/// 扫描本机已安装的 AI Agent（命中安装目录、Uninstall 注册表 DisplayName 或运行中进程任一即列入）。
+fn scan_installed_agents(snap_names: &HashSet<String>) -> Vec<&'static AgentSpec> {
+    let reg_names: Vec<String> = uninstall_display_names()
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let mut found = Vec::new();
+    for spec in AGENT_CATALOG {
+        let dir_hit = spec
+            .install_hints
+            .iter()
+            .filter_map(|p| resolve_env_path(p))
+            .any(|p| p.exists());
+        let reg_hit = !dir_hit
+            && spec.reg_names.iter().any(|needle| {
+                let low = needle.to_lowercase();
+                reg_names.iter().any(|dn| dn.contains(&low))
+            });
+        let proc_hit = !dir_hit
+            && !reg_hit
+            && spec
+                .procs
+                .iter()
+                .any(|p| snap_names.contains(&p.to_lowercase()));
+        if dir_hit || reg_hit || proc_hit {
+            found.push(spec);
+        }
+    }
+    found
+}
+
+fn build_agents_catalog_json(detected: &[&AgentSpec]) -> String {
+    let settings: Vec<serde_json::Value> = detected
+        .iter()
+        .map(|spec| {
+            serde_json::json!({
+                "key": format!("idle_shutdown.watch_{}", spec.id),
+                "type": "bool",
+                "default": true,
+                "label": format!("监视 {}", spec.display),
+                "hint": format!("{} 正在运行任务时阻止自动关机", spec.display),
+            })
+        })
+        .collect();
+    let ids: Vec<&str> = detected.iter().map(|s| s.id).collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "detected_ids": ids,
+        "settings": settings,
+    }))
+    .unwrap_or_else(|_| "{\"detected_ids\":[],\"settings\":[]}".into())
+}
+
+fn write_agents_catalog_if_changed(
+    app_dir: &Path,
+    detected: &[&AgentSpec],
+    cache: &mut String,
+) {
+    let body = build_agents_catalog_json(detected);
+    if body == *cache {
+        return;
+    }
+    let path = app_dir.join(AGENTS_CATALOG_REL);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if existing == body {
+            *cache = body;
+            return;
+        }
+    }
+    if atomic_write_bytes(&path, body.as_bytes()).is_ok() {
+        *cache = body;
+    }
+}
+
+fn default_watch_for(id: &str, conf: &IdleShutdownConf) -> bool {
+    match id {
+        "workbuddy" => conf.watch_workbuddy,
+        "qoder" => conf.watch_qoder,
+        "doubao" => conf.watch_doubao,
+        _ => true,
+    }
+}
+
+fn load_agent_watches(
+    app_dir: &Path,
+    detected: &[&AgentSpec],
+    conf: &IdleShutdownConf,
+) -> HashMap<String, bool> {
+    let raw_section = std::fs::read_to_string(app_dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("idle_shutdown").cloned());
+    let mut map = HashMap::with_capacity(detected.len());
+    for spec in detected {
+        let key = format!("watch_{}", spec.id);
+        let val = raw_section
+            .as_ref()
+            .and_then(|sec| sec.get(&key))
+            .and_then(|x| x.as_bool())
+            .unwrap_or_else(|| default_watch_for(spec.id, conf));
+        map.insert(spec.id.to_string(), val);
+    }
+    map
+}
+
+/// 收集指定根进程名及其整棵后代子进程树的 PID（BFS，防 PID 环）。
+fn collect_descendant_pids(rows: &[(u32, String, u32)], root_exes: &[&str]) -> HashSet<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+
+    for &(pid, ref exe, ppid) in rows {
+        children.entry(ppid).or_default().push(pid);
+        if root_exes.iter().any(|r| r.eq_ignore_ascii_case(exe)) && visited.insert(pid) {
+            queue.push_back(pid);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children.get(&cur) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// 短活动窗秒数：max(90, poll_sec × 3)，上限不超过 idle_min 阈值。
+/// 消除此前会话/键鼠阈值与 quiet_since 阈值叠加造成的「设 10 分钟实等 20 分钟」问题。
+fn activity_window_secs(poll_sec: u64, threshold_secs: u64) -> u64 {
+    poll_sec.saturating_mul(3).max(90).min(threshold_secs)
+}
 
 /// 启用 SeShutdownPrivilege（v0.9.14，P10 根因修复）。
-/// 提权令牌里该权限默认 present-disabled，不启用直接调 InitiateSystemShutdownExW
-/// 必报 0x80070005（2026-12-11 会话/Highest 任务双上下文实证，见 §22）。
 fn enable_shutdown_privilege() -> Result<(), String> {
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
+    };
     use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES,
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &mut token)
-            .map_err(|e| format!("OpenProcessToken: {}", e))?;
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut token,
+        )
+        .map_err(|e| format!("OpenProcessToken: {}", e))?;
         let mut luid = LUID::default();
         if let Err(e) = LookupPrivilegeValueW(
             windows::core::PCWSTR::null(),
@@ -51,14 +411,15 @@ fn enable_shutdown_privilege() -> Result<(), String> {
         }
         let tp = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
         };
         let r = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
-        // 必须在 CloseHandle(token) 之前读取 GetLastError，避免被后续 Win32 调用覆写
         let last_err = GetLastError();
         let _ = CloseHandle(token);
         r.map_err(|e| format!("AdjustTokenPrivileges: {}", e))?;
-        // 该 API 成功返回也可能 ERROR_NOT_ALL_ASSIGNED（令牌根本没持有此权限）
         if last_err == ERROR_NOT_ALL_ASSIGNED {
             return Err("ERROR_NOT_ALL_ASSIGNED（令牌未持有该权限）".into());
         }
@@ -69,10 +430,10 @@ fn enable_shutdown_privilege() -> Result<(), String> {
 /// 时间窗判定（纯函数，可测）。start==end 表示全天。
 pub fn in_window(window: &str, hour: u32, minute: u32) -> bool {
     let (start, end): (u32, u32) = match window {
-        "night" => (0, 8 * 60),        // 00:00 - 08:00
-        "evening" => (20 * 60, 23 * 60 + 59), // 20:00 - 23:59
+        "night" => (0, 8 * 60),
+        "evening" => (20 * 60, 23 * 60 + 59),
         "always" => return true,
-        _ => return false, // 未知窗口 = 不动作（宁可不关）
+        _ => return false,
     };
     if start == end {
         return true;
@@ -115,7 +476,9 @@ pub fn decide(
 
 /// 进程内核+用户时间（100ns 单位），OpenProcess(0x1000) 低权限查询
 fn process_times(pid: u32) -> Option<(u64, u64)> {
-    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut c = windows::Win32::Foundation::FILETIME::default();
@@ -127,23 +490,28 @@ fn process_times(pid: u32) -> Option<(u64, u64)> {
         if !ok {
             return None;
         }
-        let conv = |ft: windows::Win32::Foundation::FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+        let conv = |ft: windows::Win32::Foundation::FILETIME| {
+            ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+        };
         Some((conv(k), conv(u)))
     }
 }
 
 fn cpu_count() -> f64 {
-    std::thread::available_parallelism().map(|n| n.get() as f64).unwrap_or(1.0)
+    std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0)
 }
 
-/// 会话目录最新文件 mtime 龄（秒）；递归 6 层（dsh 的 session.v4.jsonl.zstd 在
-/// sessions/<工作区>/<会话>/ 这层）。
+/// 会话目录最新文件 mtime 龄（秒）；递归 6 层。
 /// 目录不存在返回 None，目录存在但没文件返回 Some(u64::MAX)。
-fn age_of_dir(root: &std::path::Path) -> Option<u64> {
+fn age_of_dir(root: &Path) -> Option<u64> {
     let mut newest: Option<SystemTime> = None;
     let mut any_dir = false;
-    fn walk(dir: &std::path::Path, depth: u32, newest: &mut Option<SystemTime>, any_dir: &mut bool) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
+    fn walk(dir: &Path, depth: u32, newest: &mut Option<SystemTime>, any_dir: &mut bool) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
         *any_dir = true;
         for e in rd.filter_map(|e| e.ok()) {
             let Ok(ft) = e.file_type() else { continue };
@@ -166,39 +534,44 @@ fn age_of_dir(root: &std::path::Path) -> Option<u64> {
     }
     Some(
         newest
-            .map(|n| SystemTime::now().duration_since(n).map(|d| d.as_secs()).unwrap_or(0))
+            .map(|n| {
+                SystemTime::now()
+                    .duration_since(n)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            })
             .unwrap_or(u64::MAX),
     )
 }
 
-/// 五路会话目录的活动龄（WB / Qoder / 反重力 / dsh / Orca），None = 该路没开或目录不存在。
-/// v1.3.0：豆包工作路移除；反重力/dsh/Orca 三路固定监视（无开关）。
-fn activity_ages(watch_workbuddy: bool, watch_qoder: bool)
-    -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
-    let home = std::env::var("USERPROFILE").ok().map(std::path::PathBuf::from);
-    let wb = if watch_workbuddy {
-        home.as_ref()
-            .map(|h| h.join(".workbuddy").join("projects"))
-            .and_then(|p| age_of_dir(&p))
-    } else { None };
-    let qd = if watch_qoder {
-        home.as_ref()
-            .map(|h| h.join(".qoder").join("projects"))
-            .and_then(|p| age_of_dir(&p))
-    } else { None };
-    // 反重力（Antigravity IDE）：agent 会话按对话落 SQLite，任务在跑时持续写盘
-    let ag = home.as_ref()
-        .map(|h| h.join(".gemini").join("antigravity").join("conversations"))
-        .and_then(|p| age_of_dir(&p));
-    // dsh（DeepSeek Harness）：每轮会话写 session.v4.jsonl.zstd
-    let dsh = home.as_ref()
-        .map(|h| h.join(".dsh").join("sessions"))
-        .and_then(|p| age_of_dir(&p));
-    // Orca：projects 目录与 WorkBuddy/Qoder 同构
-    let orca = home.as_ref()
-        .map(|h| h.join("orca").join("projects"))
-        .and_then(|p| age_of_dir(&p));
-    (wb, qd, ag, dsh, orca)
+/// 支持文件或目录的活动龄查询；不存在或空目录返回 None。
+fn age_of_path(path: &Path) -> Option<u64> {
+    if !path.exists() {
+        return None;
+    }
+    if path.is_file() {
+        let md = std::fs::metadata(path).ok()?;
+        let m = md.modified().ok()?;
+        return Some(
+            SystemTime::now()
+                .duration_since(m)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+    }
+    age_of_dir(path).filter(|&v| v != u64::MAX)
+}
+
+fn agent_session_age(spec: &AgentSpec) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for raw in spec.sessions {
+        if let Some(p) = resolve_env_path(raw) {
+            if let Some(age) = age_of_path(&p) {
+                best = Some(best.map(|m| m.min(age)).unwrap_or(age));
+            }
+        }
+    }
+    best
 }
 
 pub struct IdleShutdown {
@@ -208,44 +581,58 @@ pub struct IdleShutdown {
     quiet_since: Option<Instant>,
     /// CPU 差分上一拍：(时刻, pid → kernel+user)
     cpu_prev: Option<(Instant, HashMap<u32, (u64, u64)>)>,
+    /// 上一次稳定 CPU 判忙（采样窗口 < 1.5s 时延续每 Agent 的状态）
+    last_agent_cpu_busy: HashMap<String, bool>,
     shutdown_pending: bool,
-    /// 关机失败退避：(首次失败时刻, 累计失败次数)。None = 无失败或退避到期。
     shutdown_fail: Option<(Instant, u32)>,
-    /// 上一次判定的三路明细（cpu, 会话文件, 键鼠），只在状态翻转时写日志
     last_flags: (bool, bool, bool),
-    /// 上一次五路会话目录的活动龄（WB / Qoder / 反重力 / dsh / Orca），同一行日志里点名
-    last_ages: (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>),
+    last_agent_summary: String,
     last_busy: Option<bool>,
     last_poll: Option<Instant>,
+    /// 动态扫描结果与开关
+    detected: Vec<&'static AgentSpec>,
+    last_scan: Option<Instant>,
+    catalog_cache: String,
+    watches: HashMap<String, bool>,
+    watches_dirty: bool,
+    zero_selected_logged: bool,
 }
 
 impl IdleShutdown {
     pub fn new() -> Self {
         IdleShutdown {
-            conf: IdleShutdownConf::default(), // enabled=false 占位，on_config 注入
+            conf: IdleShutdownConf::default(),
             armed: false,
             busy_streak: 0,
             quiet_since: None,
             cpu_prev: None,
+            last_agent_cpu_busy: HashMap::new(),
             shutdown_pending: false,
             shutdown_fail: None,
             last_flags: (false, false, false),
-            last_ages: (None, None, None, None, None),
+            last_agent_summary: String::new(),
             last_busy: None,
             last_poll: None,
+            detected: Vec::new(),
+            last_scan: None,
+            catalog_cache: String::new(),
+            watches: HashMap::new(),
+            watches_dirty: true,
+            zero_selected_logged: false,
         }
     }
 
-    /// 关机失败告警落盘（*.tmp）。守护 status 回合合并进 degraded/errors，面板圆点标红。
     fn write_alert(&self, env: &TickEnv, count: u32) {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let _ = std::fs::write(
             env.app_dir.join(SHUTDOWN_ALERT_FILE),
             format!("{{\"ts\":{},\"count\":{}}}", ts, count),
         );
     }
 
-    /// 关机失败升级日志行（纯函数，可测）：第 N 次 + 特权状态 + 退避秒数（P11-2a）。
     fn shutdown_fail_log_line(n: u32, err: &str, priv_msg: &str) -> String {
         format!(
             "关机请求失败(第{}次): {} | SeShutdownPrivilege: {} | {}s 后自动重试（面板标红直至成功，不再静默）",
@@ -253,18 +640,15 @@ impl IdleShutdown {
         )
     }
 
-    /// 记录一次关机失败：累计计数、置退避状态、升级日志、写告警文件。
-    /// 从 trigger_shutdown 抽出以便对失败路径做确定性单测（P11-2a）。
     fn record_shutdown_failure(&mut self, env: &TickEnv, err: &str, priv_msg: &str) -> bool {
         let n = self.shutdown_fail.map(|(_, n)| n).unwrap_or(0) + 1;
         self.shutdown_fail = Some((Instant::now(), n));
-        env.log.write("idle_shutdown", &Self::shutdown_fail_log_line(n, err, priv_msg));
+        env.log
+            .write("idle_shutdown", &Self::shutdown_fail_log_line(n, err, priv_msg));
         self.write_alert(env, n);
         false
     }
 
-    /// 退避到期判定（纯函数，可测）：无失败 = 可重试；失败已过 300s = 可重试。
-    /// 对应 on_tick 的退避门（P11-2c：一次失败不再永久锁）。
     fn retry_due(fail: &Option<(Instant, u32)>, now: Instant) -> bool {
         match fail {
             None => true,
@@ -276,72 +660,208 @@ impl IdleShutdown {
         (self.conf.idle_minutes * 60).max(60)
     }
 
-    /// 三路判忙：CPU 差分 / 会话文件龄 / 键鼠空闲，任一不满足即忙
-    fn probe_busy(&mut self, env: &TickEnv) -> bool {
-        // 快照为空 = 探测失败 = 忙（宁可不关）
-        if env.snapshot.entries.is_empty() {
-            return true;
+    fn refresh_agents(&mut self, env: &TickEnv, force_scan: bool) {
+        let need_scan = force_scan
+            || self.last_scan.is_none()
+            || self
+                .last_scan
+                .map(|t| t.elapsed().as_secs() >= AGENT_RESCAN_SECS)
+                .unwrap_or(true);
+        if need_scan {
+            let snap_names: HashSet<String> = env
+                .snapshot
+                .entries
+                .iter()
+                .map(|e| e.name.to_lowercase())
+                .collect();
+            let scanned = scan_installed_agents(&snap_names);
+            let old_ids: Vec<&str> = self.detected.iter().map(|s| s.id).collect();
+            let new_ids: Vec<&str> = scanned.iter().map(|s| s.id).collect();
+            if old_ids != new_ids || force_scan {
+                let names: Vec<&str> = scanned.iter().map(|s| s.short).collect();
+                env.log.write(
+                    "idle_shutdown",
+                    &format!("扫描本机 Agent ({} 个): {}", scanned.len(), names.join(" / ")),
+                );
+                self.watches_dirty = true;
+            }
+            self.detected = scanned;
+            self.last_scan = Some(Instant::now());
+            write_agents_catalog_if_changed(env.app_dir, &self.detected, &mut self.catalog_cache);
         }
+        if self.watches_dirty {
+            self.watches = load_agent_watches(env.app_dir, &self.detected, &self.conf);
+            self.watches_dirty = false;
+        }
+    }
+
+    fn selected_agents(&self) -> Vec<&'static AgentSpec> {
+        self.detected
+            .iter()
+            .copied()
+            .filter(|spec| self.watches.get(spec.id).copied().unwrap_or(true))
+            .collect()
+    }
+
+    /// 核心判忙逻辑（接受 PPID 进程表行，便于单测注入）：
+    /// 返回 None 表示「0 个 Agent 被勾选（永不自动关机兜底）」，Some(busy) 表示判忙结果。
+    fn probe_with_rows(&mut self, env: &TickEnv, rows: &[(u32, String, u32)]) -> Option<bool> {
+        if self.detected.is_empty() {
+            self.refresh_agents(env, true);
+        } else if self.watches_dirty {
+            self.watches = load_agent_watches(env.app_dir, &self.detected, &self.conf);
+            self.watches_dirty = false;
+        }
+
+        let selected = self.selected_agents();
+        if selected.is_empty() {
+            if !self.zero_selected_logged {
+                env.log.write(
+                    "idle_shutdown",
+                    "未勾选任何监控 Agent，当前待命绝不自动关机",
+                );
+                self.zero_selected_logged = true;
+            }
+            return None;
+        }
+        self.zero_selected_logged = false;
+
+        // 快照为空 = 探测失败 = 保守判忙
+        if env.snapshot.entries.is_empty() && rows.is_empty() {
+            return Some(true);
+        }
+
         let threshold = self.threshold_secs();
-        // 1) 进程组 CPU 差分（间隔 ≥1.5s 才判，对齐生产 1.5s 采样）
+        let act_win = activity_window_secs(self.conf.poll_sec, threshold);
         let now = Instant::now();
-        let mut cur: HashMap<u32, (u64, u64)> = HashMap::new();
-        for e in &env.snapshot.entries {
-            if self.conf.probe_processes.iter().any(|n| n.eq_ignore_ascii_case(&e.name)) {
-                if let Some(t) = process_times(e.pid) {
-                    cur.insert(e.pid, t);
-                }
+
+        // 1) 为每个已勾选 Agent 收集专属进程 + 整棵后代子进程树
+        let mut agent_trees: Vec<(&'static AgentSpec, HashSet<u32>)> =
+            Vec::with_capacity(selected.len());
+        let mut all_pids = HashSet::new();
+        for spec in &selected {
+            let tree = collect_descendant_pids(rows, spec.procs);
+            for &pid in &tree {
+                all_pids.insert(pid);
+            }
+            agent_trees.push((*spec, tree));
+        }
+
+        let mut cur_times: HashMap<u32, (u64, u64)> = HashMap::with_capacity(all_pids.len());
+        for pid in &all_pids {
+            if let Some(t) = process_times(*pid) {
+                cur_times.insert(*pid, t);
             }
         }
-        let mut cpu_busy = match &self.cpu_prev {
-            None => !cur.is_empty(),
-            Some(_) => self.last_flags.0,
-        };
-        let elapsed_ok = self.cpu_prev.as_ref()
-            .map(|(t0, _)| now.duration_since(*t0).as_secs_f64() >= 1.5)
-            .unwrap_or(false);
-        if elapsed_ok {
-            let (t0, prev) = self.cpu_prev.as_ref().unwrap();
-            let dt = now.duration_since(*t0).as_secs_f64();
-            let mut delta = 0u64;
-            let mut matched = false;
-            for (pid, t) in &cur {
-                if let Some(p) = prev.get(pid) {
-                    delta += (t.0.saturating_sub(p.0)) + (t.1.saturating_sub(p.1));
-                    matched = true;
+
+        let elapsed_dt = self
+            .cpu_prev
+            .as_ref()
+            .map(|(t0, _)| now.duration_since(*t0).as_secs_f64())
+            .filter(|&dt| dt >= 1.5);
+
+        let mut cpu_pcts: HashMap<&'static str, f64> = HashMap::new();
+        let mut any_cpu_busy = false;
+        let mut any_sess_busy = false;
+        let mut summary_parts: Vec<String> = Vec::with_capacity(self.detected.len());
+
+        if let Some(dt) = elapsed_dt {
+            let prev_map = &self.cpu_prev.as_ref().unwrap().1;
+            for (spec, tree) in &agent_trees {
+                let mut delta = 0u64;
+                let mut matched = false;
+                for pid in tree {
+                    if let (Some(c), Some(p)) = (cur_times.get(pid), prev_map.get(pid)) {
+                        delta += c.0.saturating_sub(p.0) + c.1.saturating_sub(p.1);
+                        matched = true;
+                    }
                 }
-            }
-            // 有目标进程但全是新 pid（上一拍不在）= 刚启动 = 忙
-            cpu_busy = if !cur.is_empty() && !matched {
-                true
-            } else {
                 let pct = 100.0 * (delta as f64 / 1e7) / dt / cpu_count();
-                pct >= self.conf.cpu_max
+                let busy_i = if !tree.is_empty() && !matched {
+                    true
+                } else {
+                    pct >= self.conf.cpu_max
+                };
+                self.last_agent_cpu_busy.insert(spec.id.to_string(), busy_i);
+                cpu_pcts.insert(spec.id, pct);
+                if busy_i {
+                    any_cpu_busy = true;
+                }
+            }
+            self.cpu_prev = Some((now, cur_times));
+        } else {
+            for (spec, tree) in &agent_trees {
+                let busy_i = if self.cpu_prev.is_none() {
+                    !tree.is_empty()
+                } else {
+                    self.last_agent_cpu_busy
+                        .get(spec.id)
+                        .copied()
+                        .unwrap_or(!tree.is_empty())
+                };
+                self.last_agent_cpu_busy.insert(spec.id.to_string(), busy_i);
+                if busy_i {
+                    any_cpu_busy = true;
+                }
+            }
+            if self.cpu_prev.is_none() {
+                self.cpu_prev = Some((now, cur_times));
+            }
+        }
+
+        // 2) 对全部扫出的 Agent 逐个汇总（勾选的参与判忙，未选的标明未选）
+        let mut selected_idx = 0usize;
+        for spec in &self.detected {
+            let watched = self.watches.get(spec.id).copied().unwrap_or(true);
+            if !watched {
+                summary_parts.push(format!("{}:未选", spec.short));
+                continue;
+            }
+            let tree_len = agent_trees
+                .get(selected_idx)
+                .map(|(_, t)| t.len())
+                .unwrap_or(0);
+            selected_idx += 1;
+            let cpu_b = self
+                .last_agent_cpu_busy
+                .get(spec.id)
+                .copied()
+                .unwrap_or(false);
+            let age = agent_session_age(spec);
+            let sess_b = age.map(|a| a < act_win).unwrap_or(false);
+            if sess_b {
+                any_sess_busy = true;
+            }
+            let st = if cpu_b || sess_b { "忙" } else { "闲" };
+            let detail = match (cpu_pcts.get(spec.id), age) {
+                (Some(p), Some(a)) => format!("{}pid/{:.1}%/{}s", tree_len, p, a),
+                (Some(p), None) => format!("{}pid/{:.1}%", tree_len, p),
+                (None, Some(a)) => format!("{}pid/{}s", tree_len, a),
+                (None, None) => format!("{}pid", tree_len),
             };
-            self.cpu_prev = Some((now, cur));
-        } else if self.cpu_prev.is_none() {
-            self.cpu_prev = Some((now, cur));
+            summary_parts.push(format!("{}:{}({})", spec.short, st, detail));
         }
-        // 2) 会话文件龄（WB / Qoder / 反重力 / dsh / Orca 五路取最新那条）
-        let ages = activity_ages(
-            self.conf.watch_workbuddy,
-            self.conf.watch_qoder,
-        );
-        self.last_ages = ages;
-        let mut newest: Option<u64> = None;
-        for a in [ages.0, ages.1, ages.2, ages.3, ages.4].into_iter().flatten() {
-            newest = Some(newest.map(|m| m.min(a)).unwrap_or(a));
+
+        // 3) 键鼠短活动窗
+        let input_busy = self.conf.require_idle_input && Self::idle_secs() < act_win;
+        let busy = any_cpu_busy || any_sess_busy || input_busy;
+        self.last_flags = (any_cpu_busy, any_sess_busy, input_busy);
+        self.last_agent_summary = summary_parts.join(" / ");
+        Some(busy)
+    }
+
+    fn probe_busy(&mut self, env: &TickEnv) -> Option<bool> {
+        let rows = proc_rows_ppid();
+        if rows.is_empty() && !env.snapshot.entries.is_empty() {
+            let fallback: Vec<(u32, String, u32)> = env
+                .snapshot
+                .entries
+                .iter()
+                .map(|e| (e.pid, e.name.to_lowercase(), 0))
+                .collect();
+            return self.probe_with_rows(env, &fallback);
         }
-        // v1.3.0：反重力/dsh/Orca 三路固定监视，会话路永远在判
-        let jsonl_busy = match newest {
-            Some(age) => age < threshold,
-            None => true, // 一个目录都读不到 = 探测失败 = 忙
-        };
-        // 3) 键鼠空闲
-        let input_busy = self.conf.require_idle_input && Self::idle_secs() < threshold;
-        let busy = cpu_busy || jsonl_busy || input_busy;
-        self.last_flags = (cpu_busy, jsonl_busy, input_busy);
-        busy
+        self.probe_with_rows(env, &rows)
     }
 
     fn local_hm() -> (u32, u32) {
@@ -364,24 +884,20 @@ impl IdleShutdown {
             if GetLastInputInfo(&mut li).as_bool() {
                 Self::idle_secs_from_ticks(GetTickCount(), li.dwTime)
             } else {
-                0 // 读不到 = 无法确认空闲 = 保守判忙
+                0
             }
         }
     }
 
     fn cancel_flag_exists(&self, env: &TickEnv) -> bool {
-        // v1.1.0 对齐：只认插件数据目录的取消标志，旧脚本目录兼容（legacy_stop_dir）已删除
         env.app_dir.join("stop.flag").exists() || env.app_dir.join(".cancelled").exists()
     }
 
-    /// 发起关机。返回 true = 已受理（或 dry_run）；false = 失败（写告警 + 升级日志）。
     fn trigger_shutdown(&mut self, env: &TickEnv) -> bool {
         if self.conf.dry_run {
             env.log.write("idle_shutdown", "观察模式：只记录，不发起关机");
             return true;
         }
-        // v0.9.14：先启用 SeShutdownPrivilege。0x80070005 根因 = 权限 present-disabled
-        // 且从未 AdjustTokenPrivileges（P10 双上下文实证）；启用后同 API 即成功。
         let priv_msg = match enable_shutdown_privilege() {
             Ok(()) => "已启用".to_string(),
             Err(e) => format!("启用失败({})", e),
@@ -399,13 +915,15 @@ impl IdleShutdown {
                 Ok(()) => {
                     env.log.write(
                         "idle_shutdown",
-                        &format!("已发起关机：{} 秒后（{}）", self.conf.countdown_sec, self.conf.shutdown_reason),
+                        &format!(
+                            "已发起关机：{} 秒后（{}）",
+                            self.conf.countdown_sec, self.conf.shutdown_reason
+                        ),
                     );
-                    // 成功即清告警，面板红点随下次 status 回合消失
                     let _ = std::fs::remove_file(env.app_dir.join(SHUTDOWN_ALERT_FILE));
                     true
                 }
-                Err(e) => self.record_shutdown_failure(env, &e.to_string(), &priv_msg)
+                Err(e) => self.record_shutdown_failure(env, &e.to_string(), &priv_msg),
             }
         }
     }
@@ -420,8 +938,13 @@ impl Plugin for IdleShutdown {
         self.conf.enabled
     }
 
+    fn on_start(&mut self, env: &mut TickEnv) {
+        self.refresh_agents(env, true);
+    }
+
     fn on_config(&mut self, cfg: &wbox_core::config::Config) {
         self.conf = cfg.idle_shutdown.clone();
+        self.watches_dirty = true;
         if !self.conf.enabled && self.shutdown_pending {
             unsafe {
                 let _ = AbortSystemShutdownW(windows::core::PCWSTR::null());
@@ -434,8 +957,6 @@ impl Plugin for IdleShutdown {
 
     fn on_session(&mut self, _ev: SessionEvent, _env: &mut TickEnv) {}
 
-    /// 守护退出（对齐生产 on_exit 契约 ≤2s）：有排队中的关机就撤销——
-    /// 守护退出 ≠ 任务结束，别留一个"没人管"的定时关机。
     fn on_exit(&mut self, _reason: &str, log: &dyn Fn(&str)) {
         if self.shutdown_pending {
             unsafe {
@@ -449,21 +970,22 @@ impl Plugin for IdleShutdown {
     }
 
     fn on_tick(&mut self, env: &mut TickEnv) {
-        // 取消口
         if self.shutdown_pending && self.cancel_flag_exists(env) {
             unsafe {
                 let _ = AbortSystemShutdownW(windows::core::PCWSTR::null());
             }
             self.shutdown_pending = false;
-            self.armed = false; // 取消后要求重新观察忙碌，宁可不关
+            self.armed = false;
             self.quiet_since = None;
-            env.log.write("idle_shutdown", &format!("已取消关机（{}），撤销系统关机计划", self.conf.shutdown_reason));
+            env.log.write(
+                "idle_shutdown",
+                &format!("已取消关机（{}），撤销系统关机计划", self.conf.shutdown_reason),
+            );
             return;
         }
         if self.shutdown_pending {
             return;
         }
-        // v0.9.14：关机失败退避——300s 内不重试；到期允许重试但保留累计失败次数（直到成功才清）
         if !Self::retry_due(&self.shutdown_fail, Instant::now()) {
             return;
         }
@@ -478,28 +1000,37 @@ impl Plugin for IdleShutdown {
             }
             self.last_poll = Some(now);
         }
-        let busy = self.probe_busy(env);
-        // 状态翻转才写一条：排查「为什么没关机 / 为什么关了」时不用现场加日志。
-        // 五路会话目录单独点名，方便确认各自确实进了判据（v1.3.0 扩到五路）。
+
+        self.refresh_agents(env, false);
+
+        let Some(busy) = self.probe_busy(env) else {
+            self.quiet_since = None;
+            self.armed = false;
+            self.last_busy = None;
+            return;
+        };
+
         if self.last_busy != Some(busy) {
             let (c, j, i) = self.last_flags;
-            let (wb, qd, ag, dsh, orca) = self.last_ages;
-            let f = |a: Option<u64>| match a {
-                Some(v) if v == u64::MAX => "无文件".to_string(),
-                Some(v) => format!("{}s前", v),
-                None => "无目录".to_string(),
-            };
-            env.log.write("idle_shutdown", &format!(
-                "判忙翻转: {}｜CPU={} 会话={} 键鼠={}｜会话龄 WB {} / Qoder {} / 反重力 {} / dsh {} / Orca {}",
-                if busy { "忙（不关机）" } else { "闲（开始计时）" },
-                c, j, i, f(wb), f(qd), f(ag), f(dsh), f(orca)
-            ));
+            let threshold = self.threshold_secs();
+            let act_win = activity_window_secs(self.conf.poll_sec, threshold);
+            env.log.write(
+                "idle_shutdown",
+                &format!(
+                    "判忙翻转: {}｜CPU={} 会话={} 键鼠={} (活动窗={}s)｜{}",
+                    if busy { "忙（不关机）" } else { "闲（开始计时）" },
+                    c,
+                    j,
+                    i,
+                    act_win,
+                    self.last_agent_summary
+                ),
+            );
             self.last_busy = Some(busy);
         }
         if busy {
             self.armed = true;
             self.busy_streak += 1;
-            // 单轮忙不清零，连续两轮忙才归零（生产语义）
             if self.busy_streak >= 2 {
                 self.quiet_since = None;
             }
@@ -508,19 +1039,32 @@ impl Plugin for IdleShutdown {
         self.busy_streak = 0;
         let armed = self.armed || !self.conf.require_activity;
         if !armed {
-            return; // 没见忙过：只待命
+            return;
         }
         let threshold = self.threshold_secs();
         let qs = *self.quiet_since.get_or_insert(Instant::now());
         let (h, m) = Self::local_hm();
-        match decide(&self.conf.window, h, m, Some(qs.elapsed().as_secs()), threshold, false, true) {
+        match decide(
+            &self.conf.window,
+            h,
+            m,
+            Some(qs.elapsed().as_secs()),
+            threshold,
+            false,
+            true,
+        ) {
             Decision::Shutdown => {
-                env.log.write("idle_shutdown", &format!("空闲已持续 {:.1} 分钟，判定任务结束，准备关机", qs.elapsed().as_secs_f64() / 60.0));
+                env.log.write(
+                    "idle_shutdown",
+                    &format!(
+                        "空闲已持续 {:.1} 分钟，判定任务结束，准备关机",
+                        qs.elapsed().as_secs_f64() / 60.0
+                    ),
+                );
                 if self.trigger_shutdown(env) {
                     self.shutdown_fail = None;
                     self.shutdown_pending = true;
                 }
-                // 失败时不置 pending：300s 退避后自动重试（v0.9.14 前失败会静默卡死）
             }
             _ => {}
         }
@@ -547,7 +1091,7 @@ mod tests {
     #[test]
     fn evening_and_always() {
         assert!(in_window("evening", 20, 0));
-        assert!(!in_window("evening", 23, 59)); // 生产 start <= now < end
+        assert!(!in_window("evening", 23, 59));
         assert!(!in_window("evening", 19, 59));
         assert!(in_window("always", 15, 30));
         assert!(!in_window("bogus", 3, 0));
@@ -567,7 +1111,6 @@ mod tests {
 
     #[test]
     fn quiet_duration_gate() {
-        // 时长制：quiet 持续不足阈值 = Waiting，达到 = Shutdown
         let d = decide("night", 3, 0, Some(599), 600, false, true);
         assert_eq!(d, Decision::Waiting);
         let d = decide("night", 3, 0, Some(600), 600, false, true);
@@ -578,10 +1121,12 @@ mod tests {
 
     #[test]
     fn threshold_floor_60s() {
-        // idle_min=1 → 阈值下限 60s（生产 max(60, idle_min×60)）
         let mut c = IdleShutdownConf::default();
         c.idle_minutes = 1;
-        let p = IdleShutdown { conf: c, ..IdleShutdown::new() };
+        let p = IdleShutdown {
+            conf: c,
+            ..IdleShutdown::new()
+        };
         assert_eq!(p.threshold_secs(), 60);
     }
 
@@ -591,10 +1136,7 @@ mod tests {
         assert_eq!(d, Decision::Standby("out_of_window"));
     }
 
-    // ---- P11-2：v0.9.14 关机可见性三处改动的用例 ----
-
-    /// 测试专用 app_dir（工程 target 下，不碰 LOCALAPPDATA）
-    fn test_dir(tag: &str) -> std::path::PathBuf {
+    fn test_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir()
             .join(format!("wbox-idle-shutdown-test-{}", std::process::id()))
             .join(tag);
@@ -603,7 +1145,6 @@ mod tests {
         d
     }
 
-    /// P11-2a 失败日志行格式：第 N 次 + SeShutdownPrivilege 状态 + 300s 退避
     #[test]
     fn shutdown_fail_log_line_format() {
         let line = IdleShutdown::shutdown_fail_log_line(2, "os error 5", "启用失败(stub)");
@@ -612,24 +1153,24 @@ mod tests {
         assert!(line.contains("300s 后自动重试"), "line={}", line);
     }
 
-    /// P11-2a 失败路径（特权未启用，stub 复现 err=5）：失败要累计计数、置退避、
-    /// 落升级日志到 guard_rs.log，并写 shutdown_alert.tmp（面板红点数据源）。
-    /// 不发起任何真实关机——只走失败分支。
     #[test]
     fn shutdown_failure_records_alert_and_counts() {
         let dir = test_dir("p11_shutdown_fail");
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
         let log = wbox_core::events::EventLog::new(&dir);
         let env = TickEnv {
-            snapshot: &snap, log: &log, app_dir: &dir,
-            session_active: false, now: Instant::now(),
+            snapshot: &snap,
+            log: &log,
+            app_dir: &dir,
+            session_active: false,
+            now: Instant::now(),
         };
         let mut p = IdleShutdown::new();
         let alert = dir.join(SHUTDOWN_ALERT_FILE);
         assert!(!alert.exists());
 
         assert!(!p.record_shutdown_failure(&env, "os error 5", "启用失败(stub)"));
-        assert!(alert.exists(), "alert file must be written on failure");
+        assert!(alert.exists());
         let c1 = std::fs::read_to_string(&alert).unwrap();
         assert!(c1.contains("\"count\":1"), "c1={}", c1);
         assert_eq!(p.shutdown_fail.unwrap().1, 1);
@@ -640,45 +1181,50 @@ mod tests {
         assert_eq!(p.shutdown_fail.unwrap().1, 2);
 
         let logtxt = std::fs::read_to_string(dir.join("guard_rs.log")).unwrap();
-        assert!(logtxt.contains("关机请求失败(第1次)"), "log must contain first-failure line");
-        assert!(logtxt.contains("300s 后自动重试"), "log must mention backoff");
+        assert!(logtxt.contains("关机请求失败(第1次)"));
+        assert!(logtxt.contains("300s 后自动重试"));
     }
 
-    /// P11-2c 退避重试不回到「一次失败永久锁」：300s 内拒绝重试，到期放行；
-    /// 失败不置 shutdown_pending（老行为是失败后永久卡死不再尝试）。
     #[test]
     fn backoff_retry_not_permanent_lock() {
         use std::time::Duration;
         let now = Instant::now();
-        assert!(!IdleShutdown::retry_due(&Some((now, 1)), now), "just failed: no retry");
-        assert!(!IdleShutdown::retry_due(&Some((now, 1)), now + Duration::from_secs(299)),
-            "within backoff: no retry");
-        assert!(IdleShutdown::retry_due(&Some((now, 1)), now + Duration::from_secs(300)),
-            "backoff expired: retry allowed");
-        assert!(IdleShutdown::retry_due(&None, now), "no failure: retry allowed");
+        assert!(!IdleShutdown::retry_due(&Some((now, 1)), now));
+        assert!(!IdleShutdown::retry_due(
+            &Some((now, 1)),
+            now + Duration::from_secs(299)
+        ));
+        assert!(IdleShutdown::retry_due(
+            &Some((now, 1)),
+            now + Duration::from_secs(300)
+        ));
+        assert!(IdleShutdown::retry_due(&None, now));
 
-        // 状态机：到期清理标志后可再次进入触发路径；pending 只在成功时才置位
         let mut p = IdleShutdown::new();
         p.shutdown_fail = Some((now, 1));
-        assert!(IdleShutdown::retry_due(&p.shutdown_fail, now + Duration::from_secs(300)));
-        p.shutdown_fail = None; // on_tick 到期清理动作
-        assert!(!p.shutdown_pending, "failure must not latch shutdown_pending");
-        // 失败返回 false → on_tick 不置 pending → 下轮 decide 仍可再次触发
-        let fail_ret = { let dir = test_dir("p11_backoff_state");
+        assert!(IdleShutdown::retry_due(
+            &p.shutdown_fail,
+            now + Duration::from_secs(300)
+        ));
+        p.shutdown_fail = None;
+        assert!(!p.shutdown_pending);
+        let fail_ret = {
+            let dir = test_dir("p11_backoff_state");
             let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
             let log = wbox_core::events::EventLog::new(&dir);
-            let env = TickEnv { snapshot: &snap, log: &log, app_dir: &dir,
-                session_active: false, now: Instant::now() };
+            let env = TickEnv {
+                snapshot: &snap,
+                log: &log,
+                app_dir: &dir,
+                session_active: false,
+                now: Instant::now(),
+            };
             p.record_shutdown_failure(&env, "os error 5", "启用失败(stub)")
         };
         assert!(!fail_ret);
         assert!(!p.shutdown_pending);
     }
 
-    /// P11-2b 成功路径：启用 SeShutdownPrivilege → InitiateSystemShutdownExW 受理
-    /// → 立即 AbortSystemShutdownW 撤销，绝不真关机。防真关机三重保险：
-    /// 倒计时 3600s（非 1s）、受理后同步撤销、断言撤销成功（不留挂起关机）。
-    /// 非提权上下文自动跳过（enable 失败时本用例无可测对象）。
     static SHUTDOWN_API_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -692,17 +1238,19 @@ mod tests {
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
         let log = wbox_core::events::EventLog::new(&dir);
         let env = TickEnv {
-            snapshot: &snap, log: &log, app_dir: &dir,
-            session_active: false, now: Instant::now(),
+            snapshot: &snap,
+            log: &log,
+            app_dir: &dir,
+            session_active: false,
+            now: Instant::now(),
         };
         let mut p = IdleShutdown::new();
         p.conf.dry_run = false;
-        p.conf.countdown_sec = 3600; // 即使撤销失败也绝不在这台机器上 1 秒内真关机
+        p.conf.countdown_sec = 3600;
         p.conf.shutdown_reason = "P11 unit test; aborts immediately".into();
 
         let ok = p.trigger_shutdown(&env);
         assert!(ok, "initiate must succeed after enabling privilege");
-        // 立即撤销（同一函数体内，窗口为毫秒级），断言撤销成功
         unsafe {
             use windows::core::PCWSTR;
             let r = AbortSystemShutdownW(PCWSTR::null());
@@ -717,7 +1265,10 @@ mod tests {
 
     #[test]
     fn idle_secs_wraparound_handles_49_day_rollover() {
-        assert_eq!(IdleShutdown::idle_secs_from_ticks(5_000, u32::MAX - 4_999), 10);
+        assert_eq!(
+            IdleShutdown::idle_secs_from_ticks(5_000, u32::MAX - 4_999),
+            10
+        );
         assert_eq!(IdleShutdown::idle_secs_from_ticks(12_000, 2_000), 10);
     }
 
@@ -732,20 +1283,6 @@ mod tests {
         drop(f);
         assert_eq!(age_of_dir(&dir), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// v1.3.0：会话监视扩到五路（WB / Qoder / 反重力 / dsh / Orca）。
-    /// 反重力/dsh/Orca 三路固定开：不随 watch_workbuddy/watch_qoder 开关变化；
-    /// WB/Qoder 关掉时对应路必须回 None。豆包工作路已删除（无第六路）。
-    #[test]
-    fn activity_ages_five_routes_fixed_three_independent_of_toggles() {
-        let off = activity_ages(false, false);
-        let on = activity_ages(true, true);
-        assert!(off.0.is_none(), "watch_workbuddy=false 时 WB 路必须 None");
-        assert!(off.1.is_none(), "watch_qoder=false 时 Qoder 路必须 None");
-        assert_eq!(off.2, on.2, "反重力路固定监视，不受开关影响");
-        assert_eq!(off.3, on.3, "dsh 路固定监视，不受开关影响");
-        assert_eq!(off.4, on.4, "Orca 路固定监视，不受开关影响");
     }
 
     #[test]
@@ -776,6 +1313,76 @@ mod tests {
         assert!(!p.shutdown_pending);
         assert!(!p.armed);
         assert!(p.quiet_since.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_descendant_pids_isolates_selected_agent_tree() {
+        let rows = vec![
+            (100, "dsh-cua-windows.exe".into(), 10),
+            (101, "python.exe".into(), 100),
+            (102, "cargo.exe".into(), 101),
+            (200, "qoder.exe".into(), 10),
+            (201, "node.exe".into(), 200),
+            (300, "python.exe".into(), 999), // 独立用户脚本，不属于任何 Agent
+        ];
+        let dsh_tree = collect_descendant_pids(&rows, &["DeepSeek Harness.exe", "dsh-cua-windows.exe"]);
+        assert!(dsh_tree.contains(&100));
+        assert!(dsh_tree.contains(&101));
+        assert!(dsh_tree.contains(&102));
+        assert!(!dsh_tree.contains(&200));
+        assert!(!dsh_tree.contains(&201));
+        assert!(!dsh_tree.contains(&300));
+    }
+
+    #[test]
+    fn short_activity_window_avoids_double_wait() {
+        assert_eq!(activity_window_secs(30, 600), 90);
+        assert_eq!(activity_window_secs(60, 600), 180);
+        assert_eq!(activity_window_secs(30, 60), 60);
+    }
+
+    #[test]
+    fn zero_selected_agents_never_shuts_down() {
+        let dir = test_dir("zero_selected");
+        let wb = AGENT_CATALOG.iter().find(|a| a.id == "workbuddy").unwrap();
+        let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
+        let log = wbox_core::events::EventLog::new(&dir);
+        let env = TickEnv {
+            snapshot: &snap,
+            log: &log,
+            app_dir: &dir,
+            session_active: false,
+            now: Instant::now(),
+        };
+        let mut p = IdleShutdown::new();
+        p.conf.enabled = true;
+        p.conf.require_activity = false;
+        p.detected = vec![wb];
+        p.last_scan = Some(Instant::now());
+        p.watches.insert("workbuddy".into(), false);
+        p.watches_dirty = false;
+        p.armed = true;
+        p.quiet_since = Some(Instant::now() - std::time::Duration::from_secs(3600));
+        assert!(p.probe_with_rows(&env, &[]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_agents_catalog_outputs_valid_dynamic_settings() {
+        let dir = test_dir("agents_catalog");
+        let wb = AGENT_CATALOG.iter().find(|a| a.id == "workbuddy").unwrap();
+        let db = AGENT_CATALOG.iter().find(|a| a.id == "doubao").unwrap();
+        let mut cache = String::new();
+        write_agents_catalog_if_changed(&dir, &[wb, db], &mut cache);
+        let text = std::fs::read_to_string(dir.join(AGENTS_CATALOG_REL)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let arr = v["settings"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["key"], "idle_shutdown.watch_workbuddy");
+        assert_eq!(arr[0]["default"], true);
+        assert_eq!(arr[1]["key"], "idle_shutdown.watch_doubao");
+        assert_eq!(arr[1]["default"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
