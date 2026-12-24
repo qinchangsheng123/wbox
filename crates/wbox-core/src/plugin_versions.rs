@@ -30,7 +30,7 @@ pub const AFTERBURNER: &str = "1.1.2";
 pub const GAMEPP: &str = "1.1.2";
 pub const ACE: &str = "1.1.2";
 pub const POPUP: &str = "1.1.2";
-pub const DESKTOP_HUD: &str = "1.2.9";
+pub const DESKTOP_HUD: &str = "1.2.10";
 // v0.9.14（2026-12-11，P10）：关机失败可见性批次——SeShutdownPrivilege 启用修复、
 // 失败退避重试 + 告警文件（*.tmp）点亮面板红点，不再静默。
 // idle_shutdown 1.3.0（2026-12-23）：删豆包工作监视与飞牛 NAS 联动两个设置项；

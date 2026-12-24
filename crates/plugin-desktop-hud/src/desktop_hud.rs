@@ -15,7 +15,7 @@ use wbox_core::config::{Config, DesktopHudConf};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 
@@ -241,6 +241,8 @@ struct HudState {
     hidden: AtomicBool,
     starting: AtomicBool,
     stopping: AtomicBool,
+    stop_wake: (Mutex<bool>, Condvar),
+    watcher_alive: (Mutex<bool>, Condvar),
     cpu_prev: Mutex<(u64, u64, u64)>,
     metrics: Mutex<Metrics>,
     hwnd: Mutex<Option<isize>>,
@@ -381,6 +383,38 @@ fn apply_key_to_conf(cfg: &mut DesktopHudConf, key: &str, value: &serde_json::Va
 impl HudState {
     fn log(&self, msg: &str) {
         self.log.write("desktop_hud", msg);
+    }
+
+    fn signal_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        *lock_or(&self.stop_wake.0) = true;
+        self.stop_wake.1.notify_all();
+    }
+
+    fn reset_stop(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+        *lock_or(&self.stop_wake.0) = false;
+    }
+
+    fn wait_watcher_exit(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut alive = lock_or(&self.watcher_alive.0);
+        while *alive {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, res) = self
+                .watcher_alive
+                .1
+                .wait_timeout(alive, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            alive = guard;
+            if res.timed_out() && *alive {
+                return false;
+            }
+        }
+        true
     }
 
     /// 基础 config + prefs 覆盖 = 生效配置。
@@ -1047,7 +1081,7 @@ struct AdlPmLog {
 
 type AdlAlloc = unsafe extern "C" fn(i32) -> *mut core::ffi::c_void;
 type FnAdlCreate = unsafe extern "C" fn(AdlAlloc, i32, *mut *mut core::ffi::c_void) -> i32;
-type FnAdlDestroy = unsafe extern "C" fn(*mut *mut core::ffi::c_void) -> i32;
+type FnAdlDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type FnAdlNum = unsafe extern "C" fn(*mut core::ffi::c_void, *mut i32) -> i32;
 type FnAdlActive = unsafe extern "C" fn(*mut core::ffi::c_void, i32, *mut i32) -> i32;
 type FnAdlPm = unsafe extern "C" fn(*mut core::ffi::c_void, i32, *mut AdlPmLog) -> i32;
@@ -1077,8 +1111,10 @@ impl Drop for AdlClock {
     fn drop(&mut self) {
         unsafe {
             if let Some(d) = self.destroy {
-                if !self.ctx.is_null() {
-                    let _ = d(&mut self.ctx);
+                let ctx = self.ctx;
+                if !ctx.is_null() {
+                    self.ctx = core::ptr::null_mut();
+                    let _ = d(ctx);
                 }
             }
             if !self.lib.is_invalid() {
@@ -1119,10 +1155,10 @@ impl AdlClock {
             let _ = FreeLibrary(lib);
             return None;
         }
-        let cleanup = |mut c: *mut core::ffi::c_void| {
+        let cleanup = |c: *mut core::ffi::c_void| {
             if let Some(d) = destroy {
                 if !c.is_null() {
-                    let _ = d(&mut c);
+                    let _ = d(c);
                 }
             }
             let _ = FreeLibrary(lib);
@@ -1459,7 +1495,7 @@ unsafe extern "system" fn hud_wndproc(
             }
             uwm::WM_DESTROY => {
                 *lock_or(&state.hwnd) = None;
-                state.stopping.store(true, Ordering::SeqCst);
+                state.signal_stop();
                 uwm::PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -1472,6 +1508,11 @@ struct StartingReset(Arc<HudState>);
 impl Drop for StartingReset {
     fn drop(&mut self) {
         self.0.starting.store(false, Ordering::SeqCst);
+        HUD.with(|cell| *cell.borrow_mut() = None);
+        {
+            *lock_or(&self.0.watcher_alive.0) = false;
+        }
+        self.0.watcher_alive.1.notify_all();
     }
 }
 
@@ -1608,11 +1649,11 @@ fn watcher_main(state: Arc<HudState>) {
         let ms = cfg.refresh_ms.clamp(200, 5000) as u32;
         // 采样/重绘：独立采样线程（对齐生产 v1.6.0 三段模型）。
         // 窗口线程只处理消息与绘制；采样线程按 refresh_ms 自转，PostMessage 通知重绘。
-        {
+        let sampler_jh = {
             let st = Arc::clone(&state);
             let hraw = hwnd.0 as isize;
-            std::thread::spawn(move || sampler_thread(st, hraw));
-        }
+            std::thread::spawn(move || sampler_thread(st, hraw))
+        };
         state.log(&format!(
             "桌面监控悬浮窗已启动（{}ms 刷新，穿透={}，位置={}，采样线程独立）",
             ms, cfg.click_through, cfg.position
@@ -1648,9 +1689,12 @@ fn watcher_main(state: Arc<HudState>) {
             let _ = uwm::TranslateMessage(&msg);
             uwm::DispatchMessageW(&msg);
         }
-        // 消息循环退出：释放 GDI 字体、背景画刷并注销窗口类
-        state.stopping.store(true, Ordering::SeqCst);
+        // 消息循环退出：唤醒并等待采样线程退出，释放 GDI 字体/画刷/窗口类及 ADL/PDH 上下文
+        state.signal_stop();
+        let _ = sampler_jh.join();
         *lock_or(&state.hwnd) = None;
+        *lock_or(&state.adl) = None;
+        *lock_or(&state.perf) = None;
         if let Some(f) = lock_or(&state.font).take() {
             let _ = DeleteObject(HGDIOBJ(f as *mut core::ffi::c_void));
         }
@@ -1673,14 +1717,24 @@ pub fn build() -> Box<dyn Plugin> {
 
 /// 采样线程（对齐生产 v1.6.0 三段模型的「采样线程」）：
 /// 只做 PDH/ADL/DXGI 采样并 PostMessage 通知，绝不触碰窗口与消息循环。
-/// 窗口销毁后（IsWindow 为假）自然退出；游戏期 pause_in_game 时跳过采样。
+/// stop_wake Condvar 支持退出/热重载时毫秒级唤醒退出；游戏期 pause_in_game 时跳过采样。
 fn sampler_thread(state: Arc<HudState>, hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     loop {
         let ms = state.effective().refresh_ms.clamp(200, 5000) as u64;
-        std::thread::sleep(Duration::from_millis(ms));
-        if state.stopping.load(Ordering::SeqCst) {
-            break;
+        {
+            let mut stopped = lock_or(&state.stop_wake.0);
+            if !*stopped && !state.stopping.load(Ordering::SeqCst) {
+                let (guard, _) = state
+                    .stop_wake
+                    .1
+                    .wait_timeout(stopped, Duration::from_millis(ms))
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+            }
+            if *stopped || state.stopping.load(Ordering::SeqCst) {
+                break;
+            }
         }
         let c = state.effective();
         if !c.enabled || (c.pause_in_game && state.in_game.load(Ordering::SeqCst)) {
@@ -1766,6 +1820,8 @@ impl DesktopHudPlugin {
                 hidden: AtomicBool::new(false),
                 starting: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
+                stop_wake: (Mutex::new(false), Condvar::new()),
+                watcher_alive: (Mutex::new(false), Condvar::new()),
                 cpu_prev: Mutex::new((0, 0, 0)),
                 metrics: Mutex::new(Metrics::default()),
                 hwnd: Mutex::new(None),
@@ -1831,7 +1887,7 @@ impl Plugin for DesktopHudPlugin {
             s.invalidate_effective();
             // R10/P-B2：热禁用 desktop_hud 时落盘偏好并优雅关闭 HUD 窗口（自动结束窗口线程与采样线程、释放句柄）
             if !cfg.desktop_hud.enabled {
-                s.stopping.store(true, Ordering::SeqCst);
+                s.signal_stop();
                 s.persist();
                 let hwnd = lock_or(&s.hwnd).take();
                 if let Some(h) = hwnd {
@@ -1889,11 +1945,10 @@ impl Plugin for DesktopHudPlugin {
         }
     }
 
-    /// 守护退出（对齐生产 on_exit）：先排空偏好落盘（空闲节拍最长 30s，
-    /// 不排空刚改的偏好会丢），再关窗收线程。
+    /// 守护退出（对齐生产 on_exit）：先排空偏好落盘，再唤醒采样与窗口线程并在 1.5s 内同步回收（满足 <=2s 契约）。
     fn on_exit(&mut self, _reason: &str, _log: &dyn Fn(&str)) {
         if let Some(s) = self.state.as_ref() {
-            s.stopping.store(true, Ordering::SeqCst);
+            s.signal_stop();
             s.persist();
             let hwnd = lock_or(&s.hwnd).take().map(|h| HWND(h as *mut core::ffi::c_void));
             if let Some(h) = hwnd {
@@ -1906,7 +1961,9 @@ impl Plugin for DesktopHudPlugin {
                     );
                 }
             }
+            let _ = s.wait_watcher_exit(Duration::from_millis(1500));
         }
+        self.state = None;
     }
 
     fn on_tick(&mut self, env: &mut TickEnv) {
@@ -1922,10 +1979,12 @@ impl Plugin for DesktopHudPlugin {
         );
         state.in_game.store(paused, Ordering::SeqCst);
         Self::apply_game_state(&state);
-        // 首次 tick 拉起窗口线程（starting 原子CAS + hwnd 双重防重）
+        // 首次 tick 拉起窗口线程（starting + watcher_alive + hwnd 三重防重）
         let hwnd_alive = lock_or(&state.hwnd).is_some();
-        if !hwnd_alive && self.cfg.enabled && !state.starting.swap(true, Ordering::SeqCst) {
-            state.stopping.store(false, Ordering::SeqCst);
+        let watcher_busy = *lock_or(&state.watcher_alive.0);
+        if !hwnd_alive && !watcher_busy && self.cfg.enabled && !state.starting.swap(true, Ordering::SeqCst) {
+            state.reset_stop();
+            *lock_or(&state.watcher_alive.0) = true;
             std::thread::spawn(move || watcher_main(state));
         }
     }
@@ -2040,6 +2099,8 @@ mod tests {
             hidden: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            stop_wake: (Mutex::new(false), Condvar::new()),
+            watcher_alive: (Mutex::new(false), Condvar::new()),
             cpu_prev: Mutex::new((0, 0, 0)),
             metrics: Mutex::new(Metrics::default()),
             hwnd: Mutex::new(None),
@@ -2202,5 +2263,81 @@ mod tests {
         assert!(!should_relayout(252, 144, 240, 144));
         // 行数或 DPI 引起高度变化：同步调整
         assert!(should_relayout(252, 144, 252, 114));
+    }
+
+    #[test]
+    fn adl_destroy_passes_handle_by_value() {
+        use std::sync::atomic::AtomicUsize;
+        static GOT_ARG: AtomicUsize = AtomicUsize::new(0);
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn mock_destroy(ctx: *mut core::ffi::c_void) -> i32 {
+            CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+            GOT_ARG.store(ctx as usize, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn mock_pm(_: *mut core::ffi::c_void, _: i32, _: *mut AdlPmLog) -> i32 {
+            -1
+        }
+        let fake_ctx = 0x1234_5678usize as *mut core::ffi::c_void;
+        let clk = AdlClock {
+            lib: windows::Win32::Foundation::HMODULE(core::ptr::null_mut()),
+            ctx: fake_ctx,
+            destroy: Some(mock_destroy),
+            idx: 0,
+            pm: mock_pm,
+        };
+        drop(clk);
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(GOT_ARG.load(Ordering::SeqCst), fake_ctx as usize);
+
+        // ctx 为空时不调用 destroy
+        let null_clk = AdlClock {
+            lib: windows::Win32::Foundation::HMODULE(core::ptr::null_mut()),
+            ctx: core::ptr::null_mut(),
+            destroy: Some(mock_destroy),
+            idx: 0,
+            pm: mock_pm,
+        };
+        drop(null_clk);
+        assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn adl_open_and_drop_twice_no_crash() {
+        for round in 0..2 {
+            if let Some(clk) = unsafe { AdlClock::open() } {
+                let _ = unsafe { clk.mhz() };
+                drop(clk);
+                eprintln!("adl_open_and_drop_twice_no_crash round={} ok", round);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_wake_wakes_waiter_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-hud-stop-wake-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = test_hud_state(&dir, false);
+        let st2 = std::sync::Arc::clone(&state);
+        let t0 = Instant::now();
+        let jh = std::thread::spawn(move || {
+            let guard = lock_or(&st2.stop_wake.0);
+            if !*guard {
+                let _ = st2.stop_wake.1.wait_timeout(guard, Duration::from_secs(5));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        state.signal_stop();
+        jh.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "stop_wake 应立即唤醒等待线程，实际 {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
