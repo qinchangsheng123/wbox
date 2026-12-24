@@ -7,6 +7,7 @@ use wbox_core::config::{AceCleanupConf, AceThrottleConf, Config};
 use wbox_core::proc_win::terminate;
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use wbox_core::throttle;
+use wbox_core::win_util::atomic_write_bytes;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,37 +51,26 @@ fn load_last_clean(app_dir: &Path) -> f64 {
 }
 
 fn save_last_clean(app_dir: &Path, ts: f64) {
-    let dir = app_dir.join("data");
-    let _ = std::fs::create_dir_all(&dir);
     let doc = serde_json::json!({ "last_clean_ts": ts, "written_at": now_f() });
-    let tmp = dir.join("ace_state.json.tmp");
-    if std::fs::write(&tmp, doc.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join("ace_state.json"));
-    }
+    let _ = atomic_write_bytes(&ace_state_path(app_dir), doc.to_string().as_bytes());
 }
 
-/// 限速快照落盘（对齐生产 v2.2.1 崩溃恢复）：守护崩溃 / 被强杀后，下次启动
-/// 在下一轮 tick 里校验 pid 身份仍在才还原——不留一个"没人管"的低优先级进程。
+/// 限速快照落盘（对齐生产 v2.2.1 崩溃恢复）：记录 pid + name + created 防 PID 复用误还原。
 fn recovery_path(app_dir: &Path) -> std::path::PathBuf {
     app_dir.join("data").join("ace_recovery.json")
 }
 
-fn save_throttled_snapshot(app_dir: &Path, items: &[(u32, String)]) {
-    let dir = app_dir.join("data");
-    let _ = std::fs::create_dir_all(&dir);
+fn save_throttled_snapshot(app_dir: &Path, items: &[(u32, String, Option<u64>)]) {
     let items: Vec<serde_json::Value> = items
         .iter()
-        .map(|(pid, name)| serde_json::json!({"pid": pid, "name": name}))
+        .map(|(pid, name, created)| serde_json::json!({"pid": pid, "name": name, "created": created}))
         .collect();
-    let doc = serde_json::json!({ "version": 1, "items": items });
-    let tmp = dir.join("ace_recovery.json.tmp");
-    if std::fs::write(&tmp, doc.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join("ace_recovery.json"));
-    }
+    let doc = serde_json::json!({ "version": 2, "items": items });
+    let _ = atomic_write_bytes(&recovery_path(app_dir), doc.to_string().as_bytes());
 }
 
-/// 读恢复快照；空 items / 坏文件返回空（等价于无需恢复）
-fn load_throttled_snapshot(app_dir: &Path) -> Vec<(u32, String)> {
+/// 读恢复快照；兼容旧版无 created 字段的记录。
+fn load_throttled_snapshot(app_dir: &Path) -> Vec<(u32, String, Option<u64>)> {
     std::fs::read_to_string(recovery_path(app_dir))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -90,8 +80,9 @@ fn load_throttled_snapshot(app_dir: &Path) -> Vec<(u32, String)> {
                 .filter_map(|it| {
                     let pid = it.get("pid")?.as_u64()? as u32;
                     let name = it.get("name")?.as_str()?.to_string();
+                    let created = it.get("created").and_then(|x| x.as_u64());
                     if pid > 0 && !name.is_empty() {
-                        Some((pid, name))
+                        Some((pid, name, created))
                     } else {
                         None
                     }
@@ -233,11 +224,10 @@ pub struct AcePlugin {
     ace_touched: bool,
     restore_noted: bool,
     update_block_noted: bool,
-    priv_noted: bool,
     /// 限速状态（对齐 tick_throttle 字段）
     ace_seen: HashMap<u32, f64>,
     throttled: HashSet<u32>,
-    throttled_names: HashMap<u32, String>,
+    throttled_meta: HashMap<u32, (String, Option<u64>)>,
     throttle_tried: HashSet<u32>,
     throttle_retry: HashMap<u32, f64>,
     /// 连续失败次数：达 MAX_THROTTLE_FAILS 后熔断本局不再重试（避免权限失败刷屏）
@@ -245,17 +235,20 @@ pub struct AcePlugin {
     /// 观察名单（清理 + 限速 + 更新组件，小写）
     watch: HashSet<String>,
     targets: HashSet<String>,
+    blockers_set: HashSet<String>,
+    update_set: HashSet<String>,
     /// ace_state.json 是否已加载（首次 tick 时从磁盘恢复冷却基准）
     state_loaded: bool,
-    /// 崩溃恢复队列：上次遗留的被限速 pid（name），tick 里校验身份后还原
-    pending_recovery: HashMap<u32, String>,
+    /// 崩溃恢复队列：上次遗留的被限速 pid → (name, created)
+    pending_recovery: HashMap<u32, (String, Option<u64>)>,
     /// 决策记录环形缓冲（对齐生产 ace_decisions，20 条）
     decisions: Vec<serde_json::Value>,
     /// 决策日志节游标：(code, reason, action) 上次落日志的样子
     decision_stamp: (String, String, String),
     decision_log_at: f64,
-    /// 最近一轮 tick 的 app_dir（on_exit 时无处可取，用缓存）
+    /// 最近一轮 tick 的 app_dir / log（on_config / on_exit 时使用）
     last_app_dir: Option<PathBuf>,
+    last_log: Option<wbox_core::events::EventLog>,
 }
 
         pub fn build() -> Box<dyn Plugin> {
@@ -271,21 +264,23 @@ pub struct AcePlugin {
             ace_touched: false,
             restore_noted: false,
             update_block_noted: false,
-            priv_noted: false,
             ace_seen: HashMap::new(),
             throttled: HashSet::new(),
-            throttled_names: HashMap::new(),
+            throttled_meta: HashMap::new(),
             throttle_tried: HashSet::new(),
             throttle_retry: HashMap::new(),
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::new(),
+            blockers_set: HashSet::new(),
+            update_set: HashSet::new(),
             state_loaded: false,
             pending_recovery: HashMap::new(),
             decisions: Vec::new(),
             decision_stamp: (String::new(), String::new(), String::new()),
             decision_log_at: 0.0,
             last_app_dir: None,
+            last_log: None,
         })
 }
 
@@ -307,6 +302,8 @@ impl AcePlugin {
         watch.extend(self.targets_iter(&targets));
         self.watch = watch;
         self.targets = targets;
+        self.blockers_set = self.ac.blockers.iter().map(|s| s.to_lowercase()).collect();
+        self.update_set = self.th.update_processes.iter().map(|s| s.to_lowercase()).collect();
     }
 
     fn targets_iter<'t>(&self, t: &'t HashSet<String>) -> impl Iterator<Item = String> + 't {
@@ -315,14 +312,10 @@ impl AcePlugin {
 
     /// 每轮 observe：看到更新组件就把闸门 4 基准推到现在
     fn observe(&mut self, names: &HashSet<String>, now: f64) -> bool {
-        let blockers: HashSet<String> = self
-            .ac
-            .blockers
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect();
-        let hit: Vec<String> = names.intersection(&blockers).cloned().collect();
-        if hit.is_empty() {
+        if self.blockers_set.is_empty() {
+            return false;
+        }
+        if names.intersection(&self.blockers_set).next().is_none() {
             return false;
         }
         self.updater_seen_at = Some(now);
@@ -386,13 +379,8 @@ impl AcePlugin {
                     format!("｜动作={}", action)
                 }
             ));
-            let dir = app_dir.join("data");
-            let _ = std::fs::create_dir_all(&dir);
             let doc = serde_json::json!({ "version": 1, "items": self.decisions });
-            let tmp = dir.join("ace_decisions.json.tmp");
-            if std::fs::write(&tmp, doc.to_string()).is_ok() {
-                let _ = std::fs::rename(&tmp, decisions_path(app_dir));
-            }
+            let _ = atomic_write_bytes(&decisions_path(app_dir), doc.to_string().as_bytes());
         }
     }
 
@@ -559,11 +547,29 @@ impl AcePlugin {
         }
     }
 
+    fn snapshot_items(&self) -> Vec<(u32, String, Option<u64>)> {
+        self.throttled
+            .iter()
+            .map(|p| {
+                let (name, created) = self
+                    .throttled_meta
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_default();
+                (*p, name, created)
+            })
+            .collect()
+    }
+
     fn restore_all(&mut self, log: &dyn Fn(&str)) -> usize {
         let mut done = 0;
         let mut failed = 0;
         for pid in self.throttled.clone() {
-            let name = self.throttled_names.get(&pid).cloned().unwrap_or_default();
+            let name = self
+                .throttled_meta
+                .get(&pid)
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default();
             if throttle::restore_process(pid) {
                 done += 1;
                 log(&format!("已还原 {} (pid {}) 的优先级", name, pid));
@@ -573,7 +579,7 @@ impl AcePlugin {
             }
         }
         self.throttled.clear();
-        self.throttled_names.clear();
+        self.throttled_meta.clear();
         // 已还原：同步清空崩溃恢复快照（对齐生产 _persist_throttled 空写）
         let app_dir = self.last_app_dir.clone().unwrap_or_default();
         if !app_dir.as_os_str().is_empty() {
@@ -586,41 +592,44 @@ impl AcePlugin {
     }
 
     fn tick_throttle(&mut self, env: &TickEnv, names: &HashSet<String>, log: &dyn Fn(&str)) {
-        // 崩溃恢复推进（R10/P-B1：移到 !session_active 早退之前，守护重启在空闲态首拍即还原上次遗留低优先级进程）
+        // 崩溃恢复推进（R10/P-B1：空闲态首拍即校对 pid+name+created 后还原）
         if !self.pending_recovery.is_empty() {
-            let procs: HashMap<u32, &str> = env
+            let procs: HashMap<u32, (&str, Option<u64>)> = env
                 .snapshot
                 .entries
                 .iter()
-                .map(|e| (e.pid, e.name.as_str()))
+                .map(|e| (e.pid, (e.name.as_str(), e.start_time_sec)))
                 .collect();
-            for (pid, name) in self.pending_recovery.clone() {
-                match procs.get(&pid) {
-                    Some(cur) if *cur == name => {
-                        if throttle::restore_process(pid) {
-                            log(&format!(
-                                "ACE 限速崩溃恢复：已还原 {} (pid {}) 的优先级",
-                                name, pid
-                            ));
-                        } else {
-                            log(&format!(
-                                "ACE 限速崩溃恢复：还原 pid {} 失败",
-                                pid
-                            ));
-                        }
-                    }
-                    _ => {
+            for (pid, (name, want_created)) in self.pending_recovery.clone() {
+                let matched = match procs.get(&pid) {
+                    Some((cur, cur_created)) if *cur == name => match (want_created, cur_created) {
+                        (Some(w), Some(h)) => h.abs_diff(w) <= 2,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    },
+                    _ => false,
+                };
+                if matched {
+                    if throttle::restore_process(pid) {
                         log(&format!(
-                            "ACE 限速崩溃恢复：pid {} ({}) 已退出或身份不符，跳过",
-                            pid, name
+                            "ACE 限速崩溃恢复：已还原 {} (pid {}) 的优先级",
+                            name, pid
                         ));
+                    } else {
+                        log(&format!("ACE 限速崩溃恢复：还原 pid {} 失败", pid));
                     }
+                } else {
+                    log(&format!(
+                        "ACE 限速崩溃恢复：pid {} ({}) 已退出或身份不符，跳过",
+                        pid, name
+                    ));
                 }
                 self.pending_recovery.remove(&pid);
             }
             if self.pending_recovery.is_empty() {
-                let app_dir = self.last_app_dir.clone().unwrap_or_default();
-                save_throttled_snapshot(&app_dir, &[]);
+                if let Some(app_dir) = &self.last_app_dir {
+                    save_throttled_snapshot(app_dir, &[]);
+                }
             }
         }
         // 会话彻底结束：还原全部被限速的 ACE
@@ -642,25 +651,20 @@ impl AcePlugin {
         if !self.th.enabled {
             return;
         }
-        // 更新期一律不动手（与清理闸门 2 同源）
-        let upd: HashSet<String> = self
-            .th
-            .update_processes
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect();
-        let busy: Vec<String> = names.intersection(&upd).cloned().collect();
-        if !busy.is_empty() {
-            if !self.update_block_noted {
-                log(&format!("ACE 组件正在更新（{}），本轮不做限制", busy.join(", ")));
-                self.update_block_noted = true;
+        // 更新期一律不动手（使用预建 update_set）
+        if !self.update_set.is_empty() {
+            let busy: Vec<String> = names.intersection(&self.update_set).cloned().collect();
+            if !busy.is_empty() {
+                if !self.update_block_noted {
+                    log(&format!("ACE 组件正在更新（{}），本轮不做限制", busy.join(", ")));
+                    self.update_block_noted = true;
+                }
+                return;
             }
-            return;
         }
         self.update_block_noted = false;
 
         let procs = &env.snapshot.entries;
-        // 进程退出后清状态，避免 pid 复用误判
         let alive: HashSet<u32> = procs.iter().map(|e| e.pid).collect();
         self.ace_seen.retain(|p, _| alive.contains(p));
         self.throttle_tried.retain(|p| alive.contains(p));
@@ -668,15 +672,10 @@ impl AcePlugin {
         self.throttle_fails.retain(|p, _| alive.contains(p));
         let before = self.throttled.len();
         self.throttled.retain(|p| alive.contains(p));
-        self.throttled_names.retain(|p, _| self.throttled.contains(p));
+        self.throttled_meta.retain(|p, _| self.throttled.contains(p));
         if self.throttled.len() != before {
-            // 有 ACE 进程退出：崩溃恢复快照同步收窄
             let app_dir = self.last_app_dir.clone().unwrap_or_default();
-            let items: Vec<(u32, String)> = self
-                .throttled
-                .iter()
-                .map(|p| (*p, self.throttled_names.get(p).cloned().unwrap_or_default()))
-                .collect();
+            let items = self.snapshot_items();
             save_throttled_snapshot(&app_dir, &items);
         }
 
@@ -706,15 +705,10 @@ impl AcePlugin {
                     self.throttle_retry.remove(&e.pid);
                     self.throttle_fails.remove(&e.pid);
                     self.throttled.insert(e.pid);
-                    self.throttled_names.insert(e.pid, e.name.clone());
+                    self.throttled_meta.insert(e.pid, (e.name.clone(), e.start_time_sec));
                     log(&format!("ACE 限速: {} (pid {}) → {}", e.name, e.pid, info));
-                    // 快照落盘：守护在这里崩溃，下次启动也能还原（v2.2.1）
                     let app_dir = self.last_app_dir.clone().unwrap_or_default();
-                    let items: Vec<(u32, String)> = self
-                        .throttled
-                        .iter()
-                        .map(|p| (*p, self.throttled_names.get(p).cloned().unwrap_or_default()))
-                        .collect();
+                    let items = self.snapshot_items();
                     save_throttled_snapshot(&app_dir, &items);
                 }
                 Err(err) => {
@@ -770,7 +764,12 @@ impl Plugin for AcePlugin {
         self.rebuild_caches();
         // R10/P-B1：热关闭限速开关时立即还原已限速进程，避免禁用后残留低优先级进程
         if !self.th.enabled && !self.throttled.is_empty() {
-            let _ = self.restore_all(&|_| {});
+            let lg = self.last_log.clone();
+            let _ = self.restore_all(&|s| {
+                if let Some(ev) = &lg {
+                    ev.write("ace", s);
+                }
+            });
         }
         if !self.ac.enabled {
             self.ace_pending = false;
@@ -784,7 +783,6 @@ impl Plugin for AcePlugin {
                 self.ace_touched = false;
                 self.restore_noted = false;
                 self.update_block_noted = false;
-                self.priv_noted = false;
             }
             SessionEvent::Resume => {
                 // 宽限期内闪断重进（对齐生产 on_session_resume）：取消排队中的清理
@@ -819,18 +817,17 @@ impl Plugin for AcePlugin {
     fn on_tick(&mut self, env: &mut TickEnv) {
         let now = now_f();
         self.last_app_dir = Some(env.app_dir.to_path_buf());
+        self.last_log = Some(env.log.clone());
         // 冷却基准：首次 tick 从 data/ace_state.json 恢复（守护重启不清零）
         if !self.state_loaded {
             let restored = load_last_clean(env.app_dir);
             if restored > 0.0 {
                 self.last_clean_at = restored;
             }
-            // 崩溃恢复（对齐生产 v2.2.1）：上次遗留的被限速 pid 只读入内存，
-            // 还原推迟到 tick_throttle 拿到进程表后校验 pid 身份再做。
             let items = load_throttled_snapshot(env.app_dir);
             if !items.is_empty() {
-                for (pid, name) in items {
-                    self.pending_recovery.insert(pid, name);
+                for (pid, name, created) in items {
+                    self.pending_recovery.insert(pid, (name, created));
                 }
                 let app = env.log.clone();
                 app.write("ace", &format!(
@@ -1085,21 +1082,23 @@ mod tests {
             ace_touched: false,
             restore_noted: false,
             update_block_noted: false,
-            priv_noted: false,
             ace_seen: HashMap::new(),
             throttled: HashSet::new(),
-            throttled_names: HashMap::new(),
+            throttled_meta: HashMap::new(),
             throttle_tried: HashSet::new(),
             throttle_retry: HashMap::new(),
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::new(),
+            blockers_set: HashSet::new(),
+            update_set: HashSet::new(),
             state_loaded: true,
-            pending_recovery: HashMap::from([(999_999u32, "fake_ace.exe".to_string())]),
+            pending_recovery: HashMap::from([(999_999u32, ("fake_ace.exe".to_string(), None))]),
             decisions: Vec::new(),
             decision_stamp: (String::new(), String::new(), String::new()),
             decision_log_at: 0.0,
             last_app_dir: Some(dir.clone()),
+            last_log: None,
         };
         let log = wbox_core::events::EventLog::new(&dir);
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
@@ -1132,21 +1131,23 @@ mod tests {
             ace_touched: true,
             restore_noted: false,
             update_block_noted: false,
-            priv_noted: false,
             ace_seen: HashMap::new(),
             throttled: HashSet::new(),
-            throttled_names: HashMap::new(),
+            throttled_meta: HashMap::new(),
             throttle_tried: HashSet::new(),
             throttle_retry: HashMap::new(),
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::new(),
+            blockers_set: HashSet::new(),
+            update_set: HashSet::new(),
             state_loaded: true,
             pending_recovery: HashMap::new(),
             decisions: Vec::new(),
             decision_stamp: (String::new(), String::new(), String::new()),
             decision_log_at: 0.0,
             last_app_dir: Some(dir.clone()),
+            last_log: None,
         };
         let log = wbox_core::events::EventLog::new(&dir);
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
@@ -1190,21 +1191,23 @@ mod tests {
             ace_touched: false,
             restore_noted: false,
             update_block_noted: false,
-            priv_noted: false,
             ace_seen: HashMap::new(),
             throttled: HashSet::new(),
-            throttled_names: HashMap::new(),
+            throttled_meta: HashMap::new(),
             throttle_tried: HashSet::new(),
             throttle_retry: HashMap::new(),
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::from(["sguard64.exe".to_string()]),
+            blockers_set: HashSet::new(),
+            update_set: HashSet::new(),
             state_loaded: true,
             pending_recovery: HashMap::new(),
             decisions: Vec::new(),
             decision_stamp: (String::new(), String::new(), String::new()),
             decision_log_at: 0.0,
             last_app_dir: Some(dir.clone()),
+            last_log: None,
         };
         let log = wbox_core::events::EventLog::new(&dir);
         let snap = wbox_core::procs::ProcSnapshot {

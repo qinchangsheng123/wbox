@@ -1,7 +1,7 @@
 {
   "id": "local_ai",
   "name": "本地 AI 按需启停",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "api": 1,
   "icon": "play",
   "order": 70,

@@ -36,10 +36,12 @@ pub struct Linkage {
     spec: LinkageSpec,
     conf: LinkageConf,
     owned: Option<Owned>,
+    launched_pid: Option<u32>,
     pending_identify: bool,
     /// 拉起后等待识别的起点（超时视为启动失败，安排重开）
     identify_since: Option<Instant>,
     family_baseline: HashSet<u32>,
+    family_names_lower: Vec<String>,
     launched_once: bool,
     relaunch_at: Option<Instant>,
     close_wait_until: Option<Instant>,
@@ -56,9 +58,11 @@ impl Linkage {
             spec,
             conf: LinkageConf::default(),
             owned: None,
+            launched_pid: None,
             pending_identify: false,
             identify_since: None,
             family_baseline: HashSet::new(),
+            family_names_lower: Vec::new(),
             launched_once: false,
             relaunch_at: None,
             close_wait_until: None,
@@ -89,7 +93,7 @@ impl Linkage {
         if self.spec.id == "gamepp" { "游戏加加" } else { "小飞机" }
     }
 
-    /// 生产插件的路径探测：已运行进程 → 常见安装目录
+    /// 生产插件的路径探测：已运行进程 → 盘符常见目录（移除过时双斜杠路径）
     fn detect_path(&self, env: &TickEnv) -> Option<String> {
         for e in &env.snapshot.entries {
             if self.spec.names.iter().any(|n| e.name.eq_ignore_ascii_case(n)) {
@@ -100,22 +104,30 @@ impl Linkage {
                 }
             }
         }
-        let candidates: &[&str] = if self.spec.id == "gamepp" {
+        let rels: &[&str] = if self.spec.id == "gamepp" {
             &[
-                r"C://Program Files (x86)//GamePP//GamePP.exe",
-                r"C://Program Files//GamePP//GamePP.exe",
-                r"C://Tools//GamePP//GamePP//GamePP.exe",
-                r"C://Tools//GamePP//GamePP.exe",
+                r"Program Files (x86)\GamePP\GamePP.exe",
+                r"Program Files\GamePP\GamePP.exe",
+                r"gamepp\GamePP\GamePP.exe",
+                r"GamePP\GamePP.exe",
             ]
         } else {
             &[
-                r"C://Program Files//MSI Afterburner//MSIAfterburner.exe",
-                r"C://Program Files (x86)//MSI Afterburner//MSIAfterburner.exe",
-                r"C://Tools//MSI Afterburner//MSIAfterburner.exe",
-                r"C://Tools//MSI Afterburner//MSIAfterburner.exe",
+                r"Program Files\MSI Afterburner\MSIAfterburner.exe",
+                r"Program Files (x86)\MSI Afterburner\MSIAfterburner.exe",
+                r"jk\MSI Afterburner\MSIAfterburner.exe",
+                r"MSI Afterburner\MSIAfterburner.exe",
             ]
         };
-        candidates.iter().find(|p| std::path::Path::new(p).exists()).map(|s| s.to_string())
+        for drv in ["C", "D", "E", "F", "G"] {
+            for rel in rels {
+                let p = format!("{}:\\{}", drv, rel);
+                if std::path::Path::new(&p).exists() {
+                    return Some(p);
+                }
+            }
+        }
+        None
     }
 
     fn try_launch(&mut self, env: &mut TickEnv) {
@@ -140,6 +152,7 @@ impl Linkage {
                     self.spec.id,
                     &format!("{}已启动，pid={}（{}）", self.pname(), pid, self.conf.path),
                 );
+                self.launched_pid = Some(pid);
                 self.pending_identify = true;
                 self.identify_since = Some(env.now);
                 self.launched_once = true;
@@ -156,7 +169,7 @@ impl Linkage {
         if !self.conf.manage_family || !self.spec.manage_family {
             return Vec::new();
         }
-        let fam = self.family_names();
+        let fam = &self.family_names_lower;
         snapshot
             .entries
             .iter()
@@ -175,12 +188,9 @@ impl Linkage {
         have.abs_diff(want) <= 2
     }
 
-    fn family_names(&self) -> Vec<String> {
-        self.conf.processes.iter().map(|s| s.to_lowercase()).collect()
-    }
-
     fn reset_session_state(&mut self) {
         self.owned = None;
+        self.launched_pid = None;
         self.pending_identify = false;
         self.identify_since = None;
         self.launched_once = false;
@@ -213,7 +223,30 @@ impl Plugin for Linkage {
             self.close_wait_until = None;
             self.close_stage = CloseStage::None;
         }
+        self.family_names_lower = conf.processes.iter().map(|s| s.to_lowercase()).collect();
         self.conf = conf;
+    }
+
+    fn on_exit(&mut self, _reason: &str, log: &dyn Fn(&str)) {
+        // 守护退出或热重载时顺手发 WM_CLOSE 收尾己方拉起的目标，避免宽限期内遗留
+        let mut pids = Vec::new();
+        if let Some(o) = &self.owned {
+            pids.push(o.pid);
+        } else if let Some(pid) = self.launched_pid {
+            pids.push(pid);
+        }
+        if let CloseStage::WmCloseSent { family, .. } = &self.close_stage {
+            for (pid, created) in family {
+                if Self::pid_matches_created(*pid, *created) {
+                    pids.push(*pid);
+                }
+            }
+        }
+        if !pids.is_empty() {
+            let fc = super::proc_win::close_windows_of_pids(&pids);
+            log(&format!("守护退出收尾：向 {} 发送 WM_CLOSE x{}", self.pname(), fc));
+        }
+        self.reset_session_state();
     }
 
     fn on_session(&mut self, ev: SessionEvent, env: &mut TickEnv) {
@@ -222,7 +255,7 @@ impl Plugin for Linkage {
                 // 本局起点：家族基线（基线里原本就在跑的绝不碰）
                 self.family_baseline.clear();
                 if self.conf.manage_family {
-                    let fam = self.family_names();
+                    let fam = &self.family_names_lower;
                     for e in &env.snapshot.entries {
                         if fam.iter().any(|n| *n == e.name) {
                             self.family_baseline.insert(e.pid);
@@ -244,7 +277,7 @@ impl Plugin for Linkage {
             SessionEvent::End => {
                 // 游戏结束取消挂起中的重启，避免游戏退出后仍把目标拉起
                 self.relaunch_at = None;
-                if self.owned.is_some() || self.launched_once {
+                if self.owned.is_some() || self.pending_identify {
                     // v2.3.0 对齐：退出宽限由内核 exit_grace_sec 控制，End 时留 2s 防闪断缓冲即发 WM_CLOSE，
                     // 再按 close_wait_sec（对齐 plugin.json）决定强杀等待窗口。
                     let pre_wait = Duration::from_secs(2);
@@ -259,21 +292,31 @@ impl Plugin for Linkage {
     }
 
     fn on_tick(&mut self, env: &mut TickEnv) {
-        // 1) 识别刚拉起的进程（下一轮快照确认 pid + 创建时刻）
+        // 1) 识别刚拉起的进程：优先匹配 launch() 返回的 PID，兼容启动器转交再按名回退
         if self.pending_identify && self.owned.is_none() {
             let mut found = false;
-            for e in &env.snapshot.entries {
-                if self.spec.names.iter().any(|n| *n == e.name) {
-                    self.owned = Some(Owned { pid: e.pid, created: e.start_time_sec });
-                    self.pending_identify = false;
-                    self.identify_since = None;
-                    found = true;
-                    env.log.write(
-                        self.spec.id,
-                        &format!("已接管 pid={} created={:?}", e.pid, e.start_time_sec),
-                    );
-                    break;
-                }
+            let exact = self.launched_pid.and_then(|lpid| {
+                env.snapshot
+                    .entries
+                    .iter()
+                    .find(|e| e.pid == lpid && self.spec.names.iter().any(|n| *n == e.name))
+            });
+            let picked = exact.or_else(|| {
+                env.snapshot
+                    .entries
+                    .iter()
+                    .find(|e| self.spec.names.iter().any(|n| *n == e.name))
+            });
+            if let Some(e) = picked {
+                self.owned = Some(Owned { pid: e.pid, created: e.start_time_sec });
+                self.launched_pid = Some(e.pid);
+                self.pending_identify = false;
+                self.identify_since = None;
+                found = true;
+                env.log.write(
+                    self.spec.id,
+                    &format!("已接管 pid={} created={:?}", e.pid, e.start_time_sec),
+                );
             }
             // 识别超时：目标拉起后没等到就消失，视为启动失败，按 relaunch 间隔重开
             if !found && self.pending_identify {
@@ -392,20 +435,25 @@ mod tests {
     }
 
     #[test]
-    fn spec_names_lowercase() {
-        let lk = Linkage::new(LinkageSpec {
+    fn on_exit_clears_owned_and_close_stage() {
+        let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
-        assert_eq!(lk.spec.names[0], "msiafterburner.exe");
-        assert!(lk.spec.manage_family);
-        let gp = Linkage::new(LinkageSpec {
-            id: "gamepp",
-            names: &["gamepp.exe", "gamepplite.exe", "gamepplauncher.exe"],
-            manage_family: true,
-        });
-        assert!(gp.spec.manage_family);
+        let mut cfg = Config::default();
+        cfg.afterburner.enabled = true;
+        lk.on_config(&cfg);
+        lk.owned = Some(Owned { pid: 999_991, created: Some(1700000000) });
+        lk.close_stage = CloseStage::WmCloseSent {
+            at: Instant::now(),
+            family: vec![],
+        };
+        let logs = std::sync::Mutex::new(Vec::new());
+        lk.on_exit("guard_stop", &|s| logs.lock().unwrap().push(s.to_string()));
+        assert!(lk.owned.is_none());
+        assert!(matches!(lk.close_stage, CloseStage::None));
+        assert!(!logs.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -13,8 +13,10 @@
 
 use wbox_core::config::{Config, DesktopHudConf};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+use wbox_core::win_util::atomic_write_bytes;
+use wbox_core::win_util::wide;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
@@ -29,7 +31,7 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, ReleaseDC, GetTextExtentPoint32W, HGDIOBJ,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{GetSystemTimes, SetProcessShutdownParameters};
+use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::WindowsAndMessaging as uwm;
 use windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes;
 use windows::Win32::UI::HiDpi::{
@@ -37,7 +39,6 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
-const SHUTDOWN_LEVEL: u32 = 0x100;
 /// 采样线程 → 窗口线程的自定义消息（对齐生产 WM_APP_SAMPLE）：
 /// 采样在线程里做，窗口线程只读快照重绘，驱动查询偶发变慢不再卡拖拽/菜单。
 const WM_APP_SAMPLE: u32 = 0x8000 + 1;
@@ -258,6 +259,8 @@ struct HudState {
     adl: Mutex<Option<AdlClock>>,
     /// 上次尝试打开 ADL 的时刻（生产 RETRY_SEC=60 退避）
     adl_try: Mutex<Option<Instant>>,
+    sample_count: AtomicU32,
+    last_place_sig: Mutex<String>,
     log: wbox_core::events::EventLog,
 }
 
@@ -355,10 +358,7 @@ fn patch_config_desktop_hud(
         }
     }
     if let Ok(pretty) = serde_json::to_string_pretty(&root) {
-        let tmp = app_dir.join("config.json.hud.tmp");
-        if std::fs::write(&tmp, pretty.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &cfg_path);
-        }
+        let _ = atomic_write_bytes(&cfg_path, pretty.as_bytes());
     }
 }
 
@@ -572,12 +572,7 @@ impl HudState {
             "prefs": prefs,
             "hidden": self.user_hidden.load(Ordering::SeqCst),
         });
-        let _ = std::fs::create_dir_all(&self.data_dir);
-        let tmp = self.data_dir.join("hud.json.tmp");
-        let dst = self.data_dir.join("hud.json");
-        if std::fs::write(&tmp, doc.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
-        }
+        let _ = atomic_write_bytes(&self.data_dir.join("hud.json"), doc.to_string().as_bytes());
     }
 
     /// GPU 频率（生产 hud_metrics 顺序：有 N 卡先问 nvidia-smi，AMD 走 ADL PMLog）。
@@ -672,13 +667,9 @@ impl HudState {
             m.gpu_freq = gpu_freq;
         }
         // 采样第 3 拍再记一次 GPU 后端诊断（第 1 拍是 PDH 预热，第 2 拍才有 delta）
-        {
-            static DIAG_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = DIAG_N.fetch_add(1, Ordering::SeqCst);
-            if n == 2 {
-                let diag = lock_or(&self.gpu).diagnostics();
-                self.log(&format!("GPU 采样诊断: gpu={:?} vram={:?} {}", gpu, vram, diag));
-            }
+        if self.sample_count.fetch_add(1, Ordering::Relaxed) == 2 {
+            let diag = lock_or(&self.gpu).diagnostics();
+            self.log(&format!("GPU 采样诊断: gpu={:?} vram={:?} {}", gpu, vram, diag));
         }
     }
 
@@ -724,13 +715,9 @@ impl HudState {
                     windows::Win32::UI::WindowsAndMessaging::SM_CYSCREEN),
             );
             let (pad, line_h, fpx, scale) = hud_metrics(&cfg, hwnd);
-            self.log(&format!("HUD DPI 自证: prev_ctx={:?} screen={}x{}", prev_ctx, sm_w, sm_h));
             // 字体随 DPI / font_size 变化重建
             self.ensure_font(fpx);
             let font = *lock_or(&self.font);
-            // v0.7.2：三列固定格位（标签格 / 占用格右对齐 / 副列格），
-            // 不再靠 %-4s 的空格撑列——比例字体或回退字体下空格宽度与数字不等，
-            // 用空格对齐会随位数抖动，屏幕上就是"数值列参差"。
             let cells = hud_cells(hwnd, font, &self.build_lines(&cfg), pad);
             let w = (cells.total + pad * 2).max(80);
             let h = line_h * cells.rows as i32 + pad * 2;
@@ -740,10 +727,7 @@ impl HudState {
             let ay = work.top;
             let vw = work.right - work.left;
             let vh = work.bottom - work.top;
-            self.log(&format!(
-                "HUD 定位: work={}x{}+{},{} scale={:.2} pos={} dpi={} size={}x{} font={}px",
-                vw, vh, ax, ay, scale, cfg.position, hud_dpi(hwnd), w, h, fpx
-            ));
+            let dpi = hud_dpi(hwnd);
             let (mut x, mut y) = if cfg.position == "custom" {
                 let p = lock_or(&self.prefs);
                 let px = p.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -863,11 +847,20 @@ impl HudState {
             // 窗口正被 DWM 位图放大（这条日志是「显示有问题」的判据）
             let mut got = windows::Win32::Foundation::RECT::default();
             let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut got);
-            self.log(&format!(
-                "HUD 实测矩形: req={}x{} at {},{} → got={}x{} at {},{}",
-                w, h, x, y,
-                got.right - got.left, got.bottom - got.top, got.left, got.top
-            ));
+            let got_w = got.right - got.left;
+            let got_h = got.bottom - got.top;
+            let sig = format!(
+                "{}x{}@{}x{}:{}:{}:{}:{}",
+                w, h, got_w, got_h, got.left, got.top, dpi, cfg.position
+            );
+            let mut prev_sig = lock_or(&self.last_place_sig);
+            if *prev_sig != sig {
+                *prev_sig = sig;
+                self.log(&format!(
+                    "HUD 实测定位: screen={}x{} prev_ctx={:?} work={}x{} dpi={} scale={:.2} pos={} req={}x{}@{},{} -> got={}x{}@{},{}",
+                    sm_w, sm_h, prev_ctx, vw, vh, dpi, scale, cfg.position, w, h, x, y, got_w, got_h, got.left, got.top
+                ));
+            }
         }
     }
 
@@ -1008,8 +1001,8 @@ fn applied_dpi() -> u32 {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     unsafe {
-        let sub_w = to_wide("Control Panel\\Desktop\\WindowMetrics");
-        let key_w = to_wide("AppliedDPI");
+        let sub_w = wide("Control Panel\\Desktop\\WindowMetrics");
+        let key_w = wide("AppliedDPI");
         let mut val: u32 = 0;
         let mut size = std::mem::size_of::<u32>() as u32;
         let rc = RegGetValueW(
@@ -1025,10 +1018,6 @@ fn applied_dpi() -> u32 {
     }
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// 标称频率（注册表 HKLM\HARDWARE\...\0 的 `~MHz`）。
 /// v0.6.2：原来起 `reg.exe` 子进程读，没带 CREATE_NO_WINDOW，
 /// 每秒采样一次就闪一个黑框（用户实测桌面一直在闪）；改为进程内 RegGetValueW，
@@ -1037,8 +1026,8 @@ fn nominal_cpu_mhz() -> Option<f64> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
     unsafe {
-        let sub_w = to_wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
-        let key_w = to_wide("~MHz");
+        let sub_w = wide("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+        let key_w = wide("~MHz");
         let mut val: u32 = 0;
         let mut size = std::mem::size_of::<u32>() as u32;
         let rc = RegGetValueW(
@@ -1234,10 +1223,6 @@ fn nvidia_clock_mhz() -> Option<f64> {
     if !out.status.success() { return None; }
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines().next().and_then(|l| l.trim().parse::<f64>().ok())
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 /// 等宽字体 Consolas（对齐生产 _make_font），px 像素高度
@@ -1442,12 +1427,6 @@ unsafe extern "system" fn hud_wndproc(
                 draw(hwnd, &state);
                 LRESULT(0)
             }
-            uwm::WM_TIMER => {
-                // 窗口线程只触发采样线程重绘；重绘经 InvalidateRect 触发 WM_PAINT
-                state.sample();
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                LRESULT(0)
-            }
             uwm::WM_NCHITTEST => {
                 // 整窗可拖（生产 HTCAPTION）；穿透时交给系统
                 if state.effective().click_through {
@@ -1525,7 +1504,6 @@ fn watcher_main(state: Arc<HudState>) {
         // 被 DWM 按 1.5 倍位图拉伸，就是"面板文字糊"的根因；这里只影响本线程，
         // 不动其它插件的窗口。
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0);
         let Ok(hinst) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else {
             state.log("GetModuleHandleW 失败，HUD 线程退出");
             return;
@@ -1601,20 +1579,17 @@ fn watcher_main(state: Arc<HudState>) {
         ) {
             Ok(h) => (h, ex),
             Err(e) => {
-                state.log(&format!(
-                    "HUD CreateWindowExW 子窗失败: {:?} child={} parent={:?}",
-                    e, child_mode, layer_parent
-                ));
                 if !child_mode {
+                    state.log(&format!("HUD CreateWindowExW 失败: {:?}（线程退出）", e));
                     return;
                 }
-                // 桌面常驻回退：顶层但不要置顶，place() 会沉到 Z 序底部；
-                // 顶层 LWA_ALPHA 能生效，优先保证半透明。
-                let ex2 = ex;
-                match create(ex2, uwm::WS_POPUP, None) {
+                match create(ex, uwm::WS_POPUP, None) {
                     Ok(h) => {
-                        state.log("HUD 子窗创建失败，已回退顶层 + HWND_BOTTOM（顶层分层保持半透明）");
-                        (h, ex2)
+                        state.log(&format!(
+                            "HUD 子窗失败已回退顶层+HWND_BOTTOM（保持半透明，parent={:?} err={:?}）",
+                            layer_parent, e
+                        ));
+                        (h, ex)
                     }
                     Err(e2) => {
                         state.log(&format!("HUD 顶层回退仍失败: {:?}（线程退出）", e2));
@@ -1834,6 +1809,8 @@ impl DesktopHudPlugin {
                 gpu_freq_cache: Mutex::new((None, None)),
                 adl: Mutex::new(None),
                 adl_try: Mutex::new(None),
+                sample_count: AtomicU32::new(0),
+                last_place_sig: Mutex::new(String::new()),
                 log: env.log.clone(),
             }));
         }
@@ -2113,6 +2090,8 @@ mod tests {
             gpu_freq_cache: Mutex::new((None, None)),
             adl: Mutex::new(None),
             adl_try: Mutex::new(None),
+            sample_count: AtomicU32::new(0),
+            last_place_sig: Mutex::new(String::new()),
             log: wbox_core::events::EventLog::new(dir),
         })
     }

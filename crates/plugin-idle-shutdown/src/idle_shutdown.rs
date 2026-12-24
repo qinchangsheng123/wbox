@@ -627,10 +627,8 @@ impl IdleShutdown {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = std::fs::write(
-            env.app_dir.join(SHUTDOWN_ALERT_FILE),
-            format!("{{\"ts\":{},\"count\":{}}}", ts, count),
-        );
+        let body = format!("{{\"ts\":{},\"count\":{}}}", ts, count);
+        let _ = atomic_write_bytes(&env.app_dir.join(SHUTDOWN_ALERT_FILE), body.as_bytes());
     }
 
     fn shutdown_fail_log_line(n: u32, err: &str, priv_msg: &str) -> String {
@@ -790,14 +788,15 @@ impl IdleShutdown {
             }
             self.cpu_prev = Some((now, cur_times));
         } else {
-            for (spec, tree) in &agent_trees {
+            // 首拍仅建立 CPU 采样基线（或未满 1.5s 采样窗沿用上次稳定态），不因空闲进程点亮 armed
+            for (spec, _tree) in &agent_trees {
                 let busy_i = if self.cpu_prev.is_none() {
-                    !tree.is_empty()
+                    false
                 } else {
                     self.last_agent_cpu_busy
                         .get(spec.id)
                         .copied()
-                        .unwrap_or(!tree.is_empty())
+                        .unwrap_or(false)
                 };
                 self.last_agent_cpu_busy.insert(spec.id.to_string(), busy_i);
                 if busy_i {
@@ -1383,6 +1382,39 @@ mod tests {
         assert_eq!(arr[0]["default"], true);
         assert_eq!(arr[1]["key"], "idle_shutdown.watch_doubao");
         assert_eq!(arr[1]["default"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_poll_baseline_does_not_arm_idle_agent() {
+        let dir = test_dir("first_poll_baseline");
+        let orca = AGENT_CATALOG.iter().find(|a| a.id == "orca").unwrap();
+        let snap = wbox_core::procs::ProcSnapshot {
+            entries: vec![wbox_core::procs::ProcEntry {
+                pid: 4321,
+                name: "orca.exe".into(),
+                exe: None,
+                start_time_sec: Some(1),
+            }],
+        };
+        let log = wbox_core::events::EventLog::new(&dir);
+        let env = TickEnv {
+            snapshot: &snap,
+            log: &log,
+            app_dir: &dir,
+            session_active: false,
+            now: Instant::now(),
+        };
+        let mut p = IdleShutdown::new();
+        p.conf.enabled = true;
+        p.conf.require_idle_input = false;
+        p.detected = vec![orca];
+        p.last_scan = Some(Instant::now());
+        p.watches.insert("orca".into(), true);
+        p.watches_dirty = false;
+        let rows = vec![(4321u32, "orca.exe".into(), 10u32)];
+        // 首拍即使 Orca 窗口存在，只建立 CPU 基线，不应误点亮 busy
+        assert_eq!(p.probe_with_rows(&env, &rows), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

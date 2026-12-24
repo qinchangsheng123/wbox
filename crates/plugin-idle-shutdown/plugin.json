@@ -1,7 +1,7 @@
 {
   "id": "idle_shutdown",
   "name": "任务后自动关机",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "api": 1,
   "icon": "moon",
   "order": 80,

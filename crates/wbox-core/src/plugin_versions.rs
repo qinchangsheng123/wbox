@@ -26,18 +26,17 @@
 //   阶段直接建 WorkerW 的 WS_CHILD 子窗（事后 SetParent 的 WS_POPUP 窗在此
 //   环境会丢失 LWA_ALPHA，显示成不透明纯色）；该机制失败时回退顶层 +
 //   HWND_BOTTOM，顶层分层透明。热重载保留旧模块时类名冲突改为递增重试。
-pub const AFTERBURNER: &str = "1.1.2";
-pub const GAMEPP: &str = "1.1.2";
-pub const ACE: &str = "1.1.2";
-pub const POPUP: &str = "1.1.2";
-pub const DESKTOP_HUD: &str = "1.2.10";
+pub const AFTERBURNER: &str = "1.1.3";
+pub const GAMEPP: &str = "1.1.3";
+pub const ACE: &str = "1.1.3";
+pub const POPUP: &str = "1.1.3";
+pub const DESKTOP_HUD: &str = "1.2.11";
 // v0.9.14（2026-12-11，P10）：关机失败可见性批次——SeShutdownPrivilege 启用修复、
 // 失败退避重试 + 告警文件（*.tmp）点亮面板红点，不再静默。
-// idle_shutdown 1.3.0（2026-12-23）：删豆包工作监视与飞牛 NAS 联动两个设置项；
-// 监控名单新增 反重力 Antigravity / dsh(DeepSeek Harness) / Orca（进程 CPU + 会话目录）。
-pub const IDLE_SHUTDOWN: &str = "1.4.0";
-pub const SHUTDOWN_BIN: &str = "1.1.2";
-pub const LOCAL_AI: &str = "1.0.2";
+// idle_shutdown 1.4.1（2026-12-24）：动态扫描本机 Agent + 进程树 CPU 归属 + 短活动窗 + 首拍基线不误点亮。
+pub const IDLE_SHUTDOWN: &str = "1.4.1";
+pub const SHUTDOWN_BIN: &str = "1.1.3";
+pub const LOCAL_AI: &str = "1.0.3";
 
 pub fn of(id: &str) -> &'static str {
     match id {
