@@ -63,52 +63,6 @@ fn iso_utc(secs: u64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
-/// P21/C2: 插件 DLL 在重载/退出时故意不 FreeLibrary（P20 dump 归因），因此模块
-/// 只增不减。把加载轮次、保活句柄数与进程模块数写进日志，作为已知取舍的
-/// 可观测口径：连续热重载后进程模块数应能由 loads 和插件 cache 路径解释。
-fn plugin_module_budget() -> (usize, usize) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
-    };
-    use windows::Win32::System::Threading::GetCurrentProcessId;
-    unsafe {
-        let mut snap = None;
-        for _ in 0..3 {
-            match CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId()) {
-                Ok(h) => {
-                    snap = Some(h);
-                    break;
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            }
-        }
-        let snap = match snap {
-            Some(h) => h,
-            None => return (0, 0),
-        };
-        let mut total = 0usize;
-        let mut plugin = 0usize;
-        let mut e = MODULEENTRY32W::default();
-        e.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
-        if Module32FirstW(snap, &mut e).is_ok() {
-            loop {
-                total += 1;
-                let len = e.szExePath.iter().position(|&c| c == 0).unwrap_or(0);
-                let path = String::from_utf16_lossy(&e.szExePath[..len]).to_lowercase();
-                if path.contains("\\plugins\\cache\\") {
-                    plugin += 1;
-                }
-                if Module32NextW(snap, &mut e).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-        (total, plugin)
-    }
-}
-
 /// 配置校验结果：日志去重 + 落盘 config_issues.json（对齐生产 _note_config_issues）。
 fn note_config_issues(
     app_dir: &std::path::Path,
@@ -426,15 +380,7 @@ fn install_crash_hook(dir: std::path::PathBuf) -> CrashHook {
 
 fn write_crash_report(dir: &std::path::Path, info: &std::panic::PanicHookInfo<'_>) {
     use std::fmt::Write as _;
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let stamp = format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-    );
-    let human = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-    );
+    let (stamp, human) = crate::platform::local_time_strings();
     let payload = info.payload();
     let message = payload
         .downcast_ref::<&str>()
@@ -465,7 +411,7 @@ fn cmd_gui() -> Result<(), String> {
     match single::acquire_keyed("gui") {
         Ok(_gui_mutex) => gui_cpui::run(),
         Err(_) => {
-            let found = single::signal_gui_activate() || activate_existing_gui();
+            let found = single::signal_gui_activate() || crate::platform::activate_existing_gui();
             let log = events::EventLog::new(&std::env::current_dir().unwrap_or_default());
             if found {
                 log.write("gui", "gui single-instance activate");
@@ -475,31 +421,6 @@ fn cmd_gui() -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-/// 找主窗口并恢复/前置。启动瞬间第一个 GUI 可能还没建窗，最多等 1 秒。
-fn activate_existing_gui() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, FindWindowW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
-        SW_RESTORE,
-    };
-    for attempt in 0..20 {
-        if let Ok(hwnd) =
-            unsafe { FindWindowW(None, windows::core::w!("WBOX 测试版")) }
-        {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = BringWindowToTop(hwnd);
-                let _ = SetForegroundWindow(hwnd);
-                SwitchToThisWindow(hwnd, true);
-            }
-            return true;
-        }
-        if attempt < 19 {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    false
 }
 
 fn cmd_selfcheck() -> Result<(), String> {
@@ -943,7 +864,7 @@ fn cmd_run() -> Result<(), String> {
     let mut host = loaded.host;
     let mut load_rounds: usize = 1;
     {
-        let (pm_total, pm_plugin) = plugin_module_budget();
+        let (pm_total, pm_plugin) = crate::platform::plugin_module_budget();
         log.write(
             "plugin",
             &format!(
@@ -1048,7 +969,7 @@ fn cmd_run() -> Result<(), String> {
                     (on, total, degraded, errors);
                 host.write_state(&app_dir_run);
                 {
-                    let (pm_total, pm_plugin) = plugin_module_budget();
+                    let (pm_total, pm_plugin) = crate::platform::plugin_module_budget();
                     log_tick.write(
                         "plugin",
                         &format!(
@@ -1311,7 +1232,7 @@ fn cmd_run() -> Result<(), String> {
     let _ = std::fs::remove_file(&reload_flag);
     let _ = std::fs::remove_file(&pid_path);
     {
-        let (pm_total, pm_plugin) = plugin_module_budget();
+        let (pm_total, pm_plugin) = crate::platform::plugin_module_budget();
         log.write(
             "plugin",
             &format!(

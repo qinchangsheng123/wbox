@@ -293,20 +293,8 @@ impl CPApp {
                     let busy = Arc::clone(&self.skin_install_busy);
                     let base = self.base.clone();
                     std::thread::spawn(move || {
-                        struct ComStaGuard(bool);
-                        impl Drop for ComStaGuard {
-                            fn drop(&mut self) {
-                                if self.0 {
-                                    unsafe { windows::Win32::System::Com::CoUninitialize(); }
-                                }
-                            }
-                        }
-                        // 文件框要 COM STA；独立线程跑模态循环
-                        let _com = ComStaGuard(unsafe {
-                            windows::Win32::System::Com::CoInitializeEx(
-                                None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok()
-                        });
-                        let result = match crate::skinpack::pick_archive() {
+                        // 文件框与 COM STA 已收口到 platform 模块；独立线程跑模态循环
+                        let result = match crate::platform::pick_panel_archive() {
                             Some(path) => crate::skinpack::install(&path, &base),
                             None => Err("已取消".into()),
                         };

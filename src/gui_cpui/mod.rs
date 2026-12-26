@@ -184,7 +184,12 @@ const WIN_W: f32 = 480.0;
 const EMPTY_STATE_H: f32 = 176.0;
 
 pub fn run() -> Result<(), String> {
-    install_activation_listener();
+    crate::platform::spawn_activation_listener(|| {
+        ACTIVATE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(w) = WAKER.get() {
+            w.wake();
+        }
+    });
     let app = CPApp::new();
     let s = scale(&app.ui_size);
     let title_h = q(app.metrics.titlebar * s);
@@ -194,8 +199,8 @@ pub fn run() -> Result<(), String> {
     // C23：窗口/任务栏图标按 icon_style 取帧（red=icon-test，black=icon-light）。
     // CPUI 的 Options.icon 单张，取 32；运行中热切换见 sync_gui_window_icon。
     let cfg_path = app.cfg_path.clone();
-    let icon_style = crate::tray::icon_style(&cfg_path);
-    let icon = crate::tray::icon_rgba(icon_style, 32).ok()
+    let icon_style = crate::platform::window_icon_style(&cfg_path);
+    let icon = crate::platform::window_icon_rgba(icon_style, 32).ok()
         .and_then(|(rgba, w, h)| Bitmap::from_rgba(w, h, rgba));
     // C32：设置面板打开默认在主屏工作区居中，重启应用后仍生效
     let mut options = Options::new("WBOX 测试版")
@@ -209,75 +214,6 @@ pub fn run() -> Result<(), String> {
         options.icon = Some(bmp);
     }
     cpui::run(options, app).map_err(|e| e.to_string())
-}
-
-fn install_activation_listener() {
-    let Ok(handle) = crate::single::create_gui_activate_event() else {
-        return;
-    };
-    let raw = handle.0 as usize;
-    std::thread::spawn(move || {
-        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-        // Waker 在首帧建立；事件保持 signaled，不会丢。
-        while WAKER.get().is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let h = HANDLE(raw as *mut std::ffi::c_void);
-        loop {
-            let r = unsafe { WaitForSingleObject(h, INFINITE) };
-            if r != WAIT_OBJECT_0 {
-                break;
-            }
-            ACTIVATE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(w) = WAKER.get() {
-                w.wake();
-            }
-        }
-    });
-}
-
-fn own_gui_hwnd() -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    };
-    use windows::Win32::Foundation::HWND;
-    use windows::core::BOOL;
-    struct Ctx { pid: u32, found: Option<HWND> }
-    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        let ctx = &mut *(lp.0 as *mut Ctx);
-        let mut pid = 0u32;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != ctx.pid { return BOOL(1); }
-        let n = GetWindowTextLengthW(hwnd);
-        if n <= 0 || n > 64 { return BOOL(1); }
-        let mut buf = vec![0u16; (n + 1) as usize];
-        let got = GetWindowTextW(hwnd, &mut buf);
-        let title: String = buf[..got.max(0) as usize]
-            .iter().map(|c| char::from_u32(*c as u32).unwrap_or(' ')).collect();
-        if title == "WBOX 测试版" { ctx.found = Some(hwnd); return BOOL(0); }
-        BOOL(1)
-    }
-    let mut ctx = Ctx {
-        pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
-        found: None,
-    };
-    unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize)); }
-    ctx.found
-}
-
-/// 设置页切图标风格后无需重启：窗口/任务栏图标下一帧热切换。
-fn sync_gui_window_icon(style: crate::tray::IconStyle) {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static APPLIED: AtomicU8 = AtomicU8::new(2);
-    let code = if style == crate::tray::IconStyle::Black { 1u8 } else { 0u8 };
-    if APPLIED.load(Ordering::SeqCst) == code { return; }
-    if let Some(h) = own_gui_hwnd() {
-        if crate::tray::apply_window_icons(h, style) {
-            APPLIED.store(code, Ordering::SeqCst);
-        }
-    }
 }
 
 /// R9/B3：从快照与皮肤目录解析外观状态（供启动初始化与热重载共享，消除外部改配不同步）
@@ -338,7 +274,7 @@ impl CPApp {
             resolve_appearance(&cfg, &skins);
         let pipe_name0 = cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME);
         let plugins = registry::load_from_daemon(&pipe_name0).unwrap_or_default();
-        let env_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() };
+        let env_admin = crate::platform::is_user_admin();
         let guard = Arc::new(Mutex::new(GuardStatus {
             online: false, last_check: None,
             has_status: false, wmi_ok: false, degraded: false,
@@ -541,21 +477,7 @@ impl CPApp {
             let busy = Arc::clone(&self.plugin_install_busy);
             let pipe_name = self.pipe_name();
             std::thread::spawn(move || {
-                struct ComStaGuard(bool);
-                impl Drop for ComStaGuard {
-                    fn drop(&mut self) {
-                        if self.0 {
-                            unsafe { windows::Win32::System::Com::CoUninitialize(); }
-                        }
-                    }
-                }
-                let _com = ComStaGuard(unsafe {
-                    windows::Win32::System::Com::CoInitializeEx(
-                        None,
-                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-                    ).is_ok()
-                });
-                let outcome = pick_plugin_zip_file().and_then(|path| {
+                let outcome = crate::platform::pick_plugin_zip().and_then(|path| {
                     let zip = path.to_string_lossy().to_string();
                     let confirm = store::daemon_command(
                         &pipe_name,
@@ -598,7 +520,7 @@ impl CPApp {
     }
 
     fn open_plugin_library(&mut self) {
-        if let Err(e) = open_url("https://github.com/qinchangsheng123/wbox-plugins") {
+        if let Err(e) = crate::platform::open_url("https://github.com/qinchangsheng123/wbox-plugins") {
             self.notify(&format!("打开插件库失败: {}", e));
         }
     }
@@ -924,8 +846,8 @@ impl App for CPApp {
                 Err(e) => self.notify(&format!("诊断包生成失败：{}", e)),
             }
         }
-        let icon_style = crate::tray::IconStyle::parse(&self.cfg.get_str(&["icon_style"], "red"));
-        sync_gui_window_icon(icon_style);
+        let icon_style = crate::platform::parse_icon_style(&self.cfg.get_str(&["icon_style"], "red"));
+        crate::platform::sync_window_icon_style(icon_style);
         let pal_v = self.pal(ui);
         let pal = Pal(&pal_v);
         let s = scale(&self.ui_size);

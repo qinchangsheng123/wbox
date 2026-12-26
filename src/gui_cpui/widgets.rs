@@ -26,44 +26,6 @@ pub(super) fn c32(c: crate::skin::Color32) -> Color {
     Color { r: c.r() as f32 / 255.0, g: c.g() as f32 / 255.0, b: c.b() as f32 / 255.0, a: c.a() as f32 / 255.0 }
 }
 
-/// 原生 Win32 COM 文件选择框（替代 rfd crate，零额外依赖）
-pub(super) fn pick_plugin_zip_file() -> Option<PathBuf> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER,
-    };
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
-    };
-    pub(super) fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dialog.GetOptions().unwrap_or_default();
-        let _ = dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
-        let title = wide_z("选择 WBOX 插件包");
-        let _ = dialog.SetTitle(PCWSTR::from_raw(title.as_ptr()));
-        let name = wide_z("WBOX 插件包 (*.zip)");
-        let spec = wide_z("*.zip");
-        let filters = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR::from_raw(name.as_ptr()),
-            pszSpec: PCWSTR::from_raw(spec.as_ptr()),
-        }];
-        let _ = dialog.SetFileTypes(&filters);
-        if dialog.Show(None).is_err() {
-            return None;
-        }
-        let item = dialog.GetResult().ok()?;
-        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path_str = raw.to_string().ok();
-        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
-        path_str.map(PathBuf::from)
-    }
-}
-
 pub(super) fn f_prop(px: f32) -> Font { Font::ui(snapped_px(px)) }
 pub(super) fn f_bold(px: f32) -> Font { Font::ui(snapped_px(px)).bold() }
 
@@ -82,33 +44,6 @@ pub(super) fn msyh_font_set() -> FontSet {
     set.ui = cand;
     set.cjk_language = Some("zh-CN".into());
     set
-}
-
-pub(super) fn wide(s: &str) -> Vec<u16> {
-    wbox_core::win_util::wide(s)
-}
-
-pub(super) fn open_url(url: &str) -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let op = wide("open");
-    let u = wide(url);
-    let h = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR::from_raw(op.as_ptr()),
-            PCWSTR::from_raw(u.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if h.0 as isize > 32 {
-        Ok(())
-    } else {
-        Err(format!("ShellExecuteW={}", h.0 as isize))
-    }
 }
 
 pub(super) fn truncate_with_ellipsis<F: FnMut(&str) -> f32>(text: &str, max_w: f32, mut measure: F) -> String {
@@ -183,4 +118,3 @@ pub(super) fn stroke_1px(p: &mut cpui::Painter<'_>, r: Rect, col: Color) {
     p.rect(Rect::new(r.x, r.y + 1.0, 1.0, r.h - 2.0), col);
     p.rect(Rect::new(r.x + r.w - 1.0, r.y + 1.0, 1.0, r.h - 2.0), col);
 }
-

@@ -4,7 +4,7 @@
 // 白名单 .json/.png/.md，≤32 文件 / 实际解压字节 ≤4MB；拒加密/穿越/尾点空格。
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAX_FILES: usize = 32;
 const MAX_TOTAL: u64 = 4 * 1024 * 1024;
@@ -143,35 +143,10 @@ pub fn uninstall(base: &Path, id: &str) -> Result<(), String> {
     std::fs::remove_dir_all(&target).map_err(|e| format!("删除失败：{}", e))
 }
 
-/// 原生文件选择框（.wbpanel / .wbskin / .zip）。取消返回 None。
-pub fn pick_archive() -> Option<PathBuf> {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST};
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-    let filter = wide("面板包 (*.wbpanel;*.zip)\0*.wbpanel;*.zip\0所有文件\0*.*\0");
-    let title = wide("安装面板");
-    let mut file = [0u16; 2048];
-    let mut ofn = OPENFILENAMEW::default();
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.lpstrFilter = PCWSTR::from_raw(filter.as_ptr());
-    ofn.lpstrFile = windows::core::PWSTR::from_raw(file.as_mut_ptr());
-    ofn.nMaxFile = file.len() as u32;
-    ofn.lpstrTitle = PCWSTR::from_raw(title.as_ptr());
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
-    if !ok {
-        return None;
-    }
-    let end = file.iter().position(|c| *c == 0).unwrap_or(file.len());
-    let s = String::from_utf16_lossy(&file[..end]);
-    if s.is_empty() { None } else { Some(PathBuf::from(s)) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// 手写 zip（STORED / DEFLATE 可选）供安装测试
     fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
