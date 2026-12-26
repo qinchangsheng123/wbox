@@ -4,22 +4,25 @@
 #![recursion_limit = "512"]
 
 pub mod abi;
-#[cfg(feature = "ace-service")]
-pub mod ace;
 pub mod config;
 pub mod config_schema;
 pub mod events;
 #[cfg(feature = "game-lib")]
 pub mod game_lib;
 pub mod gates;
-#[cfg(feature = "gpu")]
-pub mod gpu;
 pub mod linkage;
+pub mod platform;
 pub mod plugin;
 pub mod plugin_versions;
-pub mod proc_win;
 pub mod procs;
-pub mod throttle;
 pub mod win_util;
+
+// Phase 2B / P0-1：平台实现统一位于 platform 模块；保留根路径 re-export 兼容既有宿主/插件。
+#[cfg(feature = "ace-service")]
+pub use platform::ace;
+#[cfg(feature = "gpu")]
+pub use platform::gpu;
+pub use platform::proc_win;
+pub use platform::throttle;
 #[cfg(feature = "wmi")]
-pub mod wmi_events;
+pub use platform::wmi_events;

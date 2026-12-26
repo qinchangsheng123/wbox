@@ -1,13 +1,19 @@
-// 进程快照/身份：替代 guard_core.snapshot() / popup_guard.enum_procs() / ace_native.process_age_sec() 三套重复实现
-// crate: sysinfo（GuillaumeGomez/sysinfo，2.7k stars，活跃维护）
+// 进程快照/身份数据模型与规则层（P0-1）：系统采集实现位于平台模块，
+// 本模块只依赖平台 trait 与数据模型，不直接引用系统采集库或 Windows API。
+// 注意：ProcEntry / ProcSnapshot 是跨 DLL ABI v2 契约，字段与布局冻结。
 
-#[cfg(feature = "sysinfo-procs")]
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use crate::platform::{default_process_provider, ProcSession, ProcSnapshotProvider};
 
-/// 建长期复用的 System 实例（失败返回 None，调用方回落到一次性 take()）
-#[cfg(feature = "sysinfo-procs")]
-pub fn new_system() -> Option<System> {
-    System::new().ok()
+/// 可复用的进程快照会话句柄（内部持有平台会话，不向插件暴露布局）。
+pub struct ProcSystem {
+    session: Box<dyn ProcSession>,
+}
+
+/// 建长期复用的进程快照会话（平台未启用/初始化失败返回 None，调用方回落到一次性 take()）。
+pub fn new_system() -> Option<ProcSystem> {
+    default_process_provider()
+        .new_session()
+        .map(|session| ProcSystem { session })
 }
 
 pub struct ProcEntry {
@@ -15,7 +21,7 @@ pub struct ProcEntry {
     pub name: String,
     #[allow(dead_code)]
     pub exe: Option<String>,
-    /// 进程启动时间（epoch 秒，sysinfo::Process::start_time）
+    /// 进程启动时间（epoch 秒，由平台采集层提供）
     pub start_time_sec: Option<u64>,
 }
 
@@ -24,37 +30,19 @@ pub struct ProcSnapshot {
 }
 
 impl ProcSnapshot {
-    /// 复用同一个 System 实例刷新（v0.7.10）：原实现每轮 `System::new()` 重建全部
-    /// 内部结构 + 全量 refresh，空闲 2s 一拍时实测拖到 ~4% CPU。复用后 sysinfo 只做
-    /// 增量对比，进程表 142 项的开销回到噪声级。第二个参数 true = 移除已死进程。
-    #[cfg(feature = "sysinfo-procs")]
-    pub fn take_with(sys: &mut System) -> Self {
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-        );
-        let entries = sys
-            .processes()
-            .iter()
-            .map(|(pid, p)| ProcEntry {
-                pid: pid.as_u32(),
-                name: p.name().to_string_lossy().to_lowercase(),
-                exe: p.exe().map(|e| e.to_string_lossy().to_string()),
-                start_time_sec: Some(p.start_time()),
-            })
-            .collect();
-        ProcSnapshot { entries }
+    /// 复用同一个平台会话刷新（v0.7.10 起增量对比，避免每轮重建进程表）。
+    pub fn take_with(sys: &mut ProcSystem) -> Self {
+        sys.session.snapshot()
     }
 
     /// 一次性快照（自检 / 测试 / 不需要复用的调用点）
-    #[cfg(feature = "sysinfo-procs")]
     pub fn take() -> Self {
-        let mut sys = match System::new() {
-            Ok(s) => s,
-            Err(_) => return ProcSnapshot { entries: Vec::new() },
-        };
-        Self::take_with(&mut sys)
+        default_process_provider().take()
+    }
+
+    /// 由任意平台提供者生成快照（供规则层测试注入内存 mock 平台）。
+    pub fn from_provider(provider: &dyn ProcSnapshotProvider) -> Self {
+        provider.take()
     }
 
     pub fn count_by_name(&self, exe_lower: &str) -> usize {
@@ -70,7 +58,7 @@ impl ProcSnapshot {
     }
 }
 
-#[cfg(all(test, feature = "sysinfo-procs"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -87,5 +75,62 @@ mod tests {
     fn count_by_name_zero_for_nonsense() {
         let s = ProcSnapshot::take();
         assert_eq!(s.count_by_name("definitely_not_a_process_xyz.exe"), 0);
+    }
+
+    struct MockProvider {
+        rows: Vec<(u32, String, u64)>,
+    }
+
+    struct MockSession {
+        rows: Vec<(u32, String, u64)>,
+    }
+
+    impl ProcSession for MockSession {
+        fn snapshot(&mut self) -> ProcSnapshot {
+            ProcSnapshot {
+                entries: self
+                    .rows
+                    .iter()
+                    .map(|(pid, name, start)| ProcEntry {
+                        pid: *pid,
+                        name: name.clone(),
+                        exe: None,
+                        start_time_sec: Some(*start),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    impl ProcSnapshotProvider for MockProvider {
+        fn new_session(&self) -> Option<Box<dyn ProcSession>> {
+            Some(Box::new(MockSession {
+                rows: self.rows.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn mock_provider_feeds_rule_layer_without_os() {
+        let provider = MockProvider {
+            rows: vec![
+                (101, "crossfire.exe".to_string(), 1_700_000_000),
+                (202, "other.exe".to_string(), 1_700_000_100),
+            ],
+        };
+        let snap = ProcSnapshot::from_provider(&provider);
+        assert_eq!(snap.entries.len(), 2);
+        assert_eq!(snap.count_by_name("crossfire.exe"), 1);
+        assert_eq!(snap.sample(1), vec!["pid=101 name=crossfire.exe".to_string()]);
+        // 核心规则可直接消费内存快照，不触达系统 API
+        #[cfg(feature = "game-lib")]
+        {
+            let cfg = crate::config::Config::default();
+            assert!(crate::game_lib::game_watch_hit(
+                &cfg,
+                &std::collections::HashSet::new(),
+                &snap
+            ));
+        }
     }
 }

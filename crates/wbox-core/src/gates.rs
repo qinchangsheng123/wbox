@@ -146,26 +146,65 @@ mod tests {
     }
 }
 
-/// 闸门 4 的剩余冷却（读 data/ace_state.json 的 last_clean_ts 基准，重启不清零）。
-/// 文件由 plugin-ace 写入（save_last_clean），路径/键名是内核与插件的契约。
-/// zip 化后插件是独立 DLL，内核不能反向调插件代码，故读取逻辑在内核复刻一份。
-pub fn cooldown_left_sec(app_dir: &Path, cooldown_sec: u64) -> u64 {
-    let last = std::fs::read_to_string(app_dir.join("data").join("ace_state.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("last_clean_ts").and_then(|x| x.as_f64()))
-        .unwrap_or(0.0);
+/// 纯函数：按最近清理时间戳与冷却锚点计算剩余冷却秒数（便于内存单测）。
+pub fn cooldown_left_from_ts(last: f64, now: f64, cooldown_sec: u64) -> u64 {
     if last <= 0.0 {
         return 0;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
     let elapsed = now - last;
     if elapsed < 0.0 {
         return cooldown_sec;
     }
     let remain = cooldown_sec as f64 - elapsed;
     if remain <= 0.0 { 0 } else { remain.ceil() as u64 }
+}
+
+/// 闸门 4 的剩余冷却：经平台状态抽象（P0-1）注入最近清理时间戳，核心规则层不直接读文件。
+pub fn cooldown_left_sec_with(
+    source: &dyn crate::platform::AceStateSource,
+    app_dir: &Path,
+    cooldown_sec: u64,
+) -> u64 {
+    let last = source.last_clean_ts(app_dir).unwrap_or(0.0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    cooldown_left_from_ts(last, now, cooldown_sec)
+}
+
+/// 兼容入口：使用平台默认状态来源；宿主可通过 `cooldown_left_sec_with` 注入自有状态。
+pub fn cooldown_left_sec(app_dir: &Path, cooldown_sec: u64) -> u64 {
+    cooldown_left_sec_with(crate::platform::default_ace_state_source(), app_dir, cooldown_sec)
+}
+
+#[cfg(test)]
+mod platform_mock_tests {
+    use super::*;
+
+    struct MockAceStateSource(Option<f64>);
+
+    impl crate::platform::AceStateSource for MockAceStateSource {
+        fn last_clean_ts(&self, _app_dir: &Path) -> Option<f64> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn cooldown_rules_use_in_memory_platform_state() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let mock = MockAceStateSource(Some(now - 10.0));
+        let left = cooldown_left_sec_with(&mock, Path::new("unused"), 600);
+        assert!(left > 0 && left <= 600, "冷却剩余应落在 (0,600]：{}", left);
+        assert_eq!(
+            cooldown_left_sec_with(&MockAceStateSource(None), Path::new("unused"), 600),
+            0
+        );
+        assert_eq!(cooldown_left_from_ts(1000.0, 1010.0, 600), 590);
+        assert_eq!(cooldown_left_from_ts(1000.0, 1600.0, 600), 0);
+        assert_eq!(cooldown_left_from_ts(2000.0, 1000.0, 600), 600);
+    }
 }

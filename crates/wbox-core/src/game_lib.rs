@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::events::EventLog;
+use crate::platform::{default_game_library_platform, GameLibraryPlatform, RegHive};
 
 const CACHE_NAME: &str = "games_cache.json";
 const CACHE_VERSION: u32 = 2;
@@ -164,8 +165,18 @@ fn path_bonus(dir_low: &str) -> i32 {
 /// 生产 _pick_exe：在游戏目录里选最像主程序的 exe。
 /// 名字像游戏名 / 词首缩写命中 / bin|x64 目录加分，同分取体积大的。
 pub fn pick_exe(game_dir: &Path, name: &str, min_mb: f64) -> Option<String> {
+    pick_exe_with(default_game_library_platform(), game_dir, name, min_mb)
+}
+
+/// 平台注入版 pick_exe（规则层测试可传入内存 mock 平台）。
+pub fn pick_exe_with(
+    sys: &dyn GameLibraryPlatform,
+    game_dir: &Path,
+    name: &str,
+    min_mb: f64,
+) -> Option<String> {
     let base = game_dir.to_string_lossy().to_string();
-    if skip_dir(&base) || !game_dir.is_dir() {
+    if skip_dir(&base) || !sys.is_dir(game_dir) {
         return None;
     }
     let want = {
@@ -187,7 +198,7 @@ pub fn pick_exe(game_dir: &Path, name: &str, min_mb: f64) -> Option<String> {
     let min_bytes = (min_mb * 1048576.0) as u64;
     let mut best: Option<(i32, u64, PathBuf)> = None;
     // 深度 5 覆盖 depth 0..=4（兼容 Source 2 的 game\bin\win64\cs2.exe 与 UE4/5 的 <Proj>\Binaries\Win64\*-Shipping.exe）
-    walk(game_dir, 0, 5, &mut |full: &Path, dir_low: &str| {
+    walk(sys, game_dir, 0, 5, &mut |full: &Path, dir_low: &str| {
         let fn_low = full
             .file_name()
             .map(|s| s.to_string_lossy().to_lowercase())
@@ -195,10 +206,7 @@ pub fn pick_exe(game_dir: &Path, name: &str, min_mb: f64) -> Option<String> {
         if !fn_low.ends_with(".exe") || EXCLUDE_NAME.iter().any(|k| fn_low.contains(k)) {
             return;
         }
-        let size = match std::fs::metadata(full) {
-            Ok(m) => m.len(),
-            Err(_) => return,
-        };
+        let Some(size) = sys.metadata_len(full) else { return };
         if size < min_bytes {
             return;
         }
@@ -225,97 +233,49 @@ pub fn pick_exe(game_dir: &Path, name: &str, min_mb: f64) -> Option<String> {
     best.map(|(_, _, p)| p.to_string_lossy().to_string())
 }
 
-fn walk(dir: &Path, depth: usize, max_depth: usize, f: &mut dyn FnMut(&Path, &str)) {
+fn walk(
+    sys: &dyn GameLibraryPlatform,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    f: &mut dyn FnMut(&Path, &str),
+) {
     if depth >= max_depth {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
     let dir_low = dir.to_string_lossy().to_lowercase();
-    for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_symlink() {
+    for e in sys.read_dir(dir) {
+        if e.is_symlink {
             continue;
         }
-        let p = e.path();
-        if ft.is_dir() {
+        let p = e.path;
+        if e.is_dir {
             let base = p.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
             if SKIP_DIRS.iter().any(|k| base.contains(k))
                 || SKIP_SUBDIRS.contains(&base.as_str())
             {
                 continue;
             }
-            walk(&p, depth + 1, max_depth, f);
-        } else if ft.is_file() && p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false) {
+            walk(sys, &p, depth + 1, max_depth, f);
+        } else if e.is_file && p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false) {
             f(&p, &dir_low);
         }
     }
 }
 
-// ---------------- 平台扫描 ----------------
-
-#[cfg(windows)]
-mod registry {
-    use winreg::enums::{
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-    };
-    use winreg::RegKey;
-
-    pub const HKCU: winreg::HKEY = HKEY_CURRENT_USER;
-    pub const HKLM: winreg::HKEY = HKEY_LOCAL_MACHINE;
-
-    fn view_flags(view: Option<u32>) -> u32 {
-        match view {
-            Some(0x0200) => KEY_WOW64_32KEY,
-            Some(0x0400) => KEY_WOW64_64KEY,
-            _ => 0,
-        }
-    }
-
-    /// 读单个字符串值
-    pub fn query_string(base: winreg::HKEY, path: &str, value: &str, view: Option<u32>) -> Option<String> {
-        let flags = KEY_READ | view_flags(view);
-        let hk = RegKey::predef(base).open_subkey_with_flags(path, flags).ok()?;
-        hk.get_value::<String, _>(value).ok()
-    }
-
-    /// 枚举某键的子键名（GOG / Ubisoft 入口）
-    pub fn open_values_subkeys(base: winreg::HKEY, path: &str, view: Option<u32>) -> Vec<String> {
-        let flags = KEY_READ | view_flags(view);
-        match RegKey::predef(base).open_subkey_with_flags(path, flags) {
-            Ok(hk) => hk.enum_keys().filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// 枚举某子键下全部字符串值（小写键名，REG_SZ / EXPAND_SZ）
-    pub fn open_values(base: winreg::HKEY, path: &str, view: Option<u32>) -> Vec<(String, String)> {
-        let flags = KEY_READ | view_flags(view);
-        let hk = match RegKey::predef(base).open_subkey_with_flags(path, flags) {
-            Ok(h) => h,
-            Err(_) => return Vec::new(),
-        };
-        hk.enum_values()
-            .filter_map(|r| r.ok())
-            .filter_map(|(name, val)| match val.vtype {
-                winreg::enums::RegType::REG_SZ | winreg::enums::RegType::REG_EXPAND_SZ => {
-                    Some((name.to_lowercase(), val.to_string()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-}
+// ---------------- 平台扫描（仅通过 GameLibraryPlatform trait 访问系统） ----------------
 
 /// 生产 _steam_roots：注册表 3 处 Steam 安装目录
-fn steam_roots() -> Vec<String> {
+fn steam_roots(sys: &dyn GameLibraryPlatform) -> Vec<String> {
     let mut out = Vec::new();
     for (path, value) in [
         (r"Software\Valve\Steam", "SteamPath"),
         (r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
         (r"SOFTWARE\Valve\Steam", "InstallPath"),
     ] {
-        if let Some(v) = registry::query_string(registry::HKCU, path, value, None)
-            .or_else(|| registry::query_string(registry::HKLM, path, value, None))
+        if let Some(v) = sys
+            .registry_string(RegHive::Hkcu, path, value, None)
+            .or_else(|| sys.registry_string(RegHive::Hklm, path, value, None))
         {
             let v = expand(&v);
             if !v.is_empty() && !out.contains(&v) {
@@ -326,12 +286,12 @@ fn steam_roots() -> Vec<String> {
     out
 }
 
-fn scan_steam() -> Vec<Game> {
+fn scan_steam(sys: &dyn GameLibraryPlatform) -> Vec<Game> {
     let mut games = Vec::new();
     let mut libs: Vec<String> = Vec::new();
-    for root in steam_roots() {
+    for root in steam_roots(sys) {
         let vdf = Path::new(&root).join("steamapps").join("libraryfolders.vdf");
-        if let Ok(txt) = std::fs::read_to_string(&vdf) {
+        if let Some(txt) = sys.read_to_string(&vdf) {
             libs.extend(vdf_paths_from(&txt));
         }
         libs.push(root);
@@ -344,14 +304,17 @@ fn scan_steam() -> Vec<Game> {
             continue;
         }
         let apps = Path::new(&lib).join("steamapps");
-        let Ok(names) = std::fs::read_dir(&apps) else { continue };
         let mut seen_dirs: HashSet<String> = HashSet::new();
-        for e in names.flatten() {
-            let fn_low = e.file_name().to_string_lossy().to_lowercase();
+        for e in sys.read_dir(&apps) {
+            let fn_low = e
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
             if !(fn_low.starts_with("appmanifest_") && fn_low.ends_with(".acf")) {
                 continue;
             }
-            let Ok(txt) = std::fs::read_to_string(e.path()) else { continue };
+            let Some(txt) = sys.read_to_string(&e.path) else { continue };
             let Some((dir, name)) = acf_dir_name(&txt) else { continue };
             let gdir = apps.join("common").join(&dir);
             let gstr = gdir.to_string_lossy().to_string();
@@ -364,71 +327,67 @@ fn scan_steam() -> Vec<Game> {
         }
         // 补扫 steamapps\common 下尚未登记 .acf 的直接子目录（空目录会被 pick_exe 过滤）
         let common = apps.join("common");
-        if let Ok(rd) = std::fs::read_dir(&common) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let gstr = p.to_string_lossy().to_string();
-                if skip_dir(&gstr) || !seen_dirs.insert(gstr.to_lowercase()) {
-                    continue;
-                }
-                let nm = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                if !nm.is_empty() {
-                    games.push(Game { name: nm, dir: gstr, source: "steam", exe: None });
-                }
+        for e in sys.read_dir(&common) {
+            let p = e.path;
+            if !e.is_dir {
+                continue;
+            }
+            let gstr = p.to_string_lossy().to_string();
+            if skip_dir(&gstr) || !seen_dirs.insert(gstr.to_lowercase()) {
+                continue;
+            }
+            let nm = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if !nm.is_empty() {
+                games.push(Game { name: nm, dir: gstr, source: "steam", exe: None });
             }
         }
     }
     games
 }
 
-fn scan_epic() -> Vec<Game> {
+fn scan_epic(sys: &dyn GameLibraryPlatform) -> Vec<Game> {
     let mut games = Vec::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut parent_roots: HashSet<PathBuf> = HashSet::new();
 
     // 1) 优先读 Epic Manifests\*.item（带人类可读 DisplayName）
     let manifests_dir = Path::new(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
-    if let Ok(rd) = std::fs::read_dir(manifests_dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.extension().map(|x| x.eq_ignore_ascii_case("item")).unwrap_or(false) {
-                continue;
-            }
-            let Ok(txt) = std::fs::read_to_string(&p) else { continue };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
-            let loc = expand(v.get("InstallLocation").and_then(|x| x.as_str()).unwrap_or(""));
-            if loc.is_empty() || skip_dir(&loc) || !Path::new(&loc).is_dir() {
-                continue;
-            }
-            let loc_norm = loc.trim_end_matches(['\\', '/']).to_string();
-            if !seen_dirs.insert(loc_norm.to_lowercase()) {
-                continue;
-            }
-            if let Some(parent) = Path::new(&loc_norm).parent() {
-                parent_roots.insert(parent.to_path_buf());
-            }
-            let mut nm = v.get("DisplayName").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            let base = Path::new(&loc_norm)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if nm.is_empty() || is_hex_name(&nm) {
-                nm = base;
-            }
-            games.push(Game { name: nm, dir: loc_norm, source: "epic", exe: None });
+    for e in sys.read_dir(manifests_dir) {
+        let p = e.path;
+        if !p.extension().map(|x| x.eq_ignore_ascii_case("item")).unwrap_or(false) {
+            continue;
         }
+        let Some(txt) = sys.read_to_string(&p) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { continue };
+        let loc = expand(v.get("InstallLocation").and_then(|x| x.as_str()).unwrap_or(""));
+        if loc.is_empty() || skip_dir(&loc) || !sys.is_dir(Path::new(&loc)) {
+            continue;
+        }
+        let loc_norm = loc.trim_end_matches(['\\', '/']).to_string();
+        if !seen_dirs.insert(loc_norm.to_lowercase()) {
+            continue;
+        }
+        if let Some(parent) = Path::new(&loc_norm).parent() {
+            parent_roots.insert(parent.to_path_buf());
+        }
+        let mut nm = v.get("DisplayName").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let base = Path::new(&loc_norm)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if nm.is_empty() || is_hex_name(&nm) {
+            nm = base;
+        }
+        games.push(Game { name: nm, dir: loc_norm, source: "epic", exe: None });
     }
 
     // 2) 合并 LauncherInstalled.dat
     let dat = Path::new(r"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat");
-    if let Ok(txt) = std::fs::read_to_string(dat) {
+    if let Some(txt) = sys.read_to_string(dat) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
             for item in v.get("InstallationList").and_then(|l| l.as_array()).unwrap_or(&vec![]) {
                 let loc = expand(item.get("InstallLocation").and_then(|x| x.as_str()).unwrap_or(""));
-                if loc.is_empty() || skip_dir(&loc) || !Path::new(&loc).is_dir() {
+                if loc.is_empty() || skip_dir(&loc) || !sys.is_dir(Path::new(&loc)) {
                     continue;
                 }
                 let loc_norm = loc.trim_end_matches(['\\', '/']).to_string();
@@ -455,10 +414,9 @@ fn scan_epic() -> Vec<Game> {
 
     // 3) 补扫已知 Epic 库父目录的直接子目录（如 C:\Games\epicgame\HogwartsLegacy，未进 LauncherInstalled.dat 也能识别）
     for root in parent_roots {
-        let Ok(rd) = std::fs::read_dir(&root) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.is_dir() {
+        for e in sys.read_dir(&root) {
+            let p = e.path;
+            if !e.is_dir {
                 continue;
             }
             let loc_norm = p.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
@@ -475,13 +433,17 @@ fn scan_epic() -> Vec<Game> {
     games
 }
 
-fn scan_gog() -> Vec<Game> {
+fn scan_gog(sys: &dyn GameLibraryPlatform) -> Vec<Game> {
     let mut games = Vec::new();
     for view in [Some(0x0200u32), Some(0x0400u32)] {
-        for sub in registry::open_values_subkeys(registry::HKLM, r"SOFTWARE\GOG.com\Games", view) {
-            let vals = registry::open_values(registry::HKLM, &format!(r"SOFTWARE\GOG.com\Games\{}", sub), view);
+        for sub in sys.registry_subkeys(RegHive::Hklm, r"SOFTWARE\GOG.com\Games", view) {
+            let vals = sys.registry_values(
+                RegHive::Hklm,
+                &format!(r"SOFTWARE\GOG.com\Games\{}", sub),
+                view,
+            );
             if let Some(p) = vals.iter().find(|(k, _)| k == "path").map(|(_, v)| expand(v)) {
-                if Path::new(&p).is_dir() {
+                if sys.is_dir(Path::new(&p)) {
                     let name = vals.iter().find(|(k, _)| k == "gamename").map(|(_, v)| v.clone()).unwrap_or(sub.clone());
                     games.push(Game { name, dir: p, source: "gog", exe: None });
                 }
@@ -491,13 +453,17 @@ fn scan_gog() -> Vec<Game> {
     games
 }
 
-fn scan_ubisoft() -> Vec<Game> {
+fn scan_ubisoft(sys: &dyn GameLibraryPlatform) -> Vec<Game> {
     let mut games = Vec::new();
     for view in [Some(0x0200u32), Some(0x0400u32)] {
-        for sub in registry::open_values_subkeys(registry::HKLM, r"SOFTWARE\Ubisoft\Launcher\Installs", view) {
-            let vals = registry::open_values(registry::HKLM, &format!(r"SOFTWARE\Ubisoft\Launcher\Installs\{}", sub), view);
+        for sub in sys.registry_subkeys(RegHive::Hklm, r"SOFTWARE\Ubisoft\Launcher\Installs", view) {
+            let vals = sys.registry_values(
+                RegHive::Hklm,
+                &format!(r"SOFTWARE\Ubisoft\Launcher\Installs\{}", sub),
+                view,
+            );
             if let Some(p) = vals.iter().find(|(k, _)| k == "installdir").map(|(_, v)| expand(v)) {
-                if Path::new(&p).is_dir() {
+                if sys.is_dir(Path::new(&p)) {
                     let name = Path::new(&p)
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
@@ -510,42 +476,17 @@ fn scan_ubisoft() -> Vec<Game> {
     games
 }
 
-#[cfg(windows)]
-fn fixed_drive_letters() -> Vec<char> {
-    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-    const DRIVE_FIXED: u32 = 3;
-    let mask = unsafe { GetLogicalDrives() };
-    let mut out = Vec::new();
-    for i in 2..26u32 {
-        if (mask & (1 << i)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + i as u8) as char;
-        let root: Vec<u16> = format!("{}:\\", letter).encode_utf16().chain([0]).collect();
-        let dt = unsafe { GetDriveTypeW(windows::core::PCWSTR::from_raw(root.as_ptr())) };
-        if dt == DRIVE_FIXED {
-            out.push(letter);
-        }
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn fixed_drive_letters() -> Vec<char> {
-    Vec::new()
-}
-
-fn scan_wegame() -> Vec<Game> {
+fn scan_wegame(sys: &dyn GameLibraryPlatform) -> Vec<Game> {
     let mut games = Vec::new();
     let skip_children = ["rail_apps", "rail_files", "rail_user_data", "common_apps", "downloading", "version", "logs"];
     let mut roots = Vec::new();
-    for d in fixed_drive_letters() {
+    for d in sys.fixed_drive_letters() {
         for cand in [
             format!("{}:\\WeGameApps", d),
             format!("{}:\\Program Files\\WeGameApps", d),
             format!("{}:\\Program Files (x86)\\WeGameApps", d),
         ] {
-            if Path::new(&cand).is_dir() {
+            if sys.is_dir(Path::new(&cand)) {
                 roots.push(cand);
             }
         }
@@ -558,19 +499,19 @@ fn scan_wegame() -> Vec<Game> {
         }
         let mut candidates = Vec::new();
         let rail = Path::new(&root).join("rail_apps");
-        if let Ok(rd) = std::fs::read_dir(&rail) {
-            candidates.extend(rd.flatten().map(|e| e.path()));
-        }
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_lowercase();
-                if !skip_children.contains(&n.as_str()) {
-                    candidates.push(e.path());
-                }
+        candidates.extend(sys.read_dir(&rail).into_iter().map(|e| e.path));
+        for e in sys.read_dir(Path::new(&root)) {
+            let n = e
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !skip_children.contains(&n.as_str()) {
+                candidates.push(e.path);
             }
         }
         for gdir in candidates {
-            if !gdir.is_dir() {
+            if !sys.is_dir(&gdir) {
                 continue;
             }
             let s = gdir.to_string_lossy().to_string();
@@ -586,11 +527,20 @@ fn scan_wegame() -> Vec<Game> {
 
 /// 生产 scan()：按配置跑各平台，选主 exe，同一 exe 去重。
 pub fn scan(cfg: &Config, log: &EventLog) -> (Vec<Game>, Vec<(&'static str, usize)>) {
+    scan_with(cfg, log, default_game_library_platform())
+}
+
+/// 平台注入版扫描：规则层测试可传入内存 mock 平台，不访问真实注册表/盘符/文件系统。
+pub fn scan_with(
+    cfg: &Config,
+    log: &EventLog,
+    sys: &dyn GameLibraryPlatform,
+) -> (Vec<Game>, Vec<(&'static str, usize)>) {
     let gl = &cfg.game_lib;
     if !gl.enabled {
         return (Vec::new(), Vec::new());
     }
-    let mut tasks: Vec<(&'static str, fn() -> Vec<Game>)> = Vec::new();
+    let mut tasks: Vec<(&'static str, fn(&dyn GameLibraryPlatform) -> Vec<Game>)> = Vec::new();
     if gl.steam {
         tasks.push(("steam", scan_steam));
     }
@@ -609,10 +559,11 @@ pub fn scan(cfg: &Config, log: &EventLog) -> (Vec<Game>, Vec<(&'static str, usiz
     let mut raw_games: Vec<Game> = Vec::new();
     let mut sources: Vec<(&'static str, usize)> = Vec::new();
     for (label, f) in tasks {
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-            log.write("game_lib", &format!("游戏库扫描 {} 失败", label));
-            Vec::new()
-        });
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sys)))
+            .unwrap_or_else(|_| {
+                log.write("game_lib", &format!("游戏库扫描 {} 失败", label));
+                Vec::new()
+            });
         sources.push((label, got.len()));
         raw_games.extend(got);
     }
@@ -624,7 +575,7 @@ pub fn scan(cfg: &Config, log: &EventLog) -> (Vec<Game>, Vec<(&'static str, usiz
             .clamp(1, 8);
         if workers <= 1 {
             for g in &mut raw_games {
-                g.exe = pick_exe(Path::new(&g.dir), &g.name, 0.2);
+                g.exe = pick_exe_with(sys, Path::new(&g.dir), &g.name, 0.2);
             }
         } else {
             let chunk = raw_games.len().div_ceil(workers);
@@ -632,7 +583,7 @@ pub fn scan(cfg: &Config, log: &EventLog) -> (Vec<Game>, Vec<(&'static str, usiz
                 for part in raw_games.chunks_mut(chunk) {
                     s.spawn(move || {
                         for g in part {
-                            g.exe = pick_exe(Path::new(&g.dir), &g.name, 0.2);
+                            g.exe = pick_exe_with(sys, Path::new(&g.dir), &g.name, 0.2);
                         }
                     });
                 }
@@ -1058,5 +1009,85 @@ mod tests {
         assert!(hit_wg.to_lowercase().ends_with("jkchess_hd.exe"), "got {}", hit_wg);
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    struct MemPlatform {
+        dirs: std::collections::HashMap<PathBuf, Vec<crate::platform::DirEntryInfo>>,
+        files: std::collections::HashMap<PathBuf, String>,
+        sizes: std::collections::HashMap<PathBuf, u64>,
+        dir_set: HashSet<PathBuf>,
+        drives: Vec<char>,
+    }
+
+    impl GameLibraryPlatform for MemPlatform {
+        fn registry_string(&self, _h: RegHive, _p: &str, _v: &str, _view: Option<u32>) -> Option<String> {
+            None
+        }
+        fn registry_subkeys(&self, _h: RegHive, _p: &str, _view: Option<u32>) -> Vec<String> {
+            Vec::new()
+        }
+        fn registry_values(&self, _h: RegHive, _p: &str, _view: Option<u32>) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn fixed_drive_letters(&self) -> Vec<char> {
+            self.drives.clone()
+        }
+        fn read_to_string(&self, path: &Path) -> Option<String> {
+            self.files.get(path).cloned()
+        }
+        fn read_dir(&self, path: &Path) -> Vec<crate::platform::DirEntryInfo> {
+            self.dirs.get(path).cloned().unwrap_or_default()
+        }
+        fn metadata_len(&self, path: &Path) -> Option<u64> {
+            self.sizes.get(path).copied()
+        }
+        fn is_dir(&self, path: &Path) -> bool {
+            self.dir_set.contains(path)
+        }
+    }
+
+    #[test]
+    fn scan_with_in_memory_platform_mock_without_windows_api() {
+        use crate::platform::DirEntryInfo;
+        let root = PathBuf::from(r"D:\WeGameApps");
+        let rail = root.join("rail_apps");
+        let gdir = rail.join("DemoGame");
+        let exe = gdir.join("DemoGame.exe");
+        let mut dirs = std::collections::HashMap::new();
+        dirs.insert(
+            root.clone(),
+            vec![DirEntryInfo { path: rail.clone(), is_dir: true, is_file: false, is_symlink: false }],
+        );
+        dirs.insert(
+            rail.clone(),
+            vec![DirEntryInfo { path: gdir.clone(), is_dir: true, is_file: false, is_symlink: false }],
+        );
+        dirs.insert(
+            gdir.clone(),
+            vec![DirEntryInfo { path: exe.clone(), is_dir: false, is_file: true, is_symlink: false }],
+        );
+        let mut sizes = std::collections::HashMap::new();
+        sizes.insert(exe.clone(), 1_048_576u64);
+        let mem = MemPlatform {
+            dirs,
+            files: std::collections::HashMap::new(),
+            sizes,
+            dir_set: [root.clone(), rail, gdir.clone()].into_iter().collect(),
+            drives: vec!['D'],
+        };
+        let mut cfg = Config::default();
+        cfg.game_lib.enabled = true;
+        cfg.game_lib.steam = false;
+        cfg.game_lib.epic = false;
+        cfg.game_lib.gog = false;
+        cfg.game_lib.ubisoft = false;
+        cfg.game_lib.wegame = true;
+        let log = EventLog::new(&std::env::temp_dir());
+        let (games, sources) = scan_with(&cfg, &log, &mem);
+        assert_eq!(games.len(), 1, "内存 mock 平台应识别出 WeGame 游戏: {:?}", games);
+        assert_eq!(games[0].name, "DemoGame");
+        assert_eq!(games[0].source, "wegame");
+        assert_eq!(games[0].exe.as_deref(), Some(exe.to_string_lossy().as_ref()));
+        assert!(sources.iter().any(|(k, n)| *k == "wegame" && *n == 1));
     }
 }
