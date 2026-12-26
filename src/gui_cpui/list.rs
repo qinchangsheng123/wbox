@@ -400,8 +400,18 @@ impl CPApp {
                             ExpandHit::ShowAll => self.show_all = !self.show_all,
                             ExpandHit::Uninstall => {
                                 if confirming {
-                                    let app_dir = self.base.clone();
-                                    match crate::plugins_loader::uninstall_plugin(&app_dir, &meta.id) {
+                                    let pipe_name = self.pipe_name();
+                                    match store::daemon_command(
+                                        &pipe_name,
+                                        serde_json::json!({"cmd": "plugin_uninstall", "id": meta.id}),
+                                        "卸载插件",
+                                    )
+                                    .map(|r| {
+                                        r["message"]
+                                            .as_str()
+                                            .unwrap_or("插件已卸载")
+                                            .to_string()
+                                    }) {
                                         Ok(msg) => {
                                             self.confirm_plugin_uninstall = None;
                                             self.expanded = None;

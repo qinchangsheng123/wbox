@@ -107,17 +107,22 @@ impl CPApp {
         match sub {
             // —— 二级：设置主页（8 行，与首页完全同大、零滚动：前 4 项高频直控 + 后 4 项三级菜单入口） ——
             SettingsSub::Home => {
+                let pipe_name = self.pipe_name();
                 let autostart = {
                     let mut c = self.autostart.lock().unwrap_or_else(|e| e.into_inner());
                     if !c.done && !c.loading {
                         c.loading = true;
                         let slot = Arc::clone(&self.autostart);
                         std::thread::spawn(move || {
-                            // R9/B7：绝不持锁调用 COM/powershell 查询，且失败时置 done=true 防止无限刷线程
-                            let res = crate::guardctl::autostart_state();
+                            // P0-4：开机自启状态经命名管道向守护查询，失败时置 done=true 防止无限刷线程
+                            let res = store::daemon_command(
+                                &pipe_name,
+                                serde_json::json!({"cmd": "guard_task_state"}),
+                                "查询开机自启",
+                            );
                             let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                             if let Ok(v) = res {
-                                c.value = v;
+                                c.value = v["autostart"].as_bool().unwrap_or(false);
                             }
                             c.done = true;
                             c.loading = false;
@@ -338,8 +343,14 @@ impl CPApp {
                     let as_slot = Arc::clone(&self.autostart);
                     let res_slot = Arc::clone(&self.autostart_result);
                     let busy = Arc::clone(&self.autostart_busy);
+                    let pipe_name = self.pipe_name();
                     std::thread::spawn(move || {
-                        let res = crate::guardctl::set_autostart(v).map(|()| v);
+                        let res = store::daemon_command(
+                            &pipe_name,
+                            serde_json::json!({"cmd": "guard_autostart_set", "enabled": v}),
+                            "设置开机自启",
+                        )
+                        .map(|_| v);
                         if res.is_ok() {
                             let mut c = as_slot.lock().unwrap_or_else(|e| e.into_inner());
                             c.value = v;
@@ -364,11 +375,16 @@ impl CPApp {
             }
             SAction::ExportDiag => {
                 if !self.diag_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let base = std::env::current_dir().unwrap_or_default();
+                    let pipe_name = self.pipe_name();
                     let slot = Arc::clone(&self.diag_result);
                     let busy = Arc::clone(&self.diag_busy);
                     std::thread::spawn(move || {
-                        let r = crate::guardctl::bundle_diag(&base);
+                        let r = store::daemon_command(
+                            &pipe_name,
+                            serde_json::json!({"cmd": "diag_export"}),
+                            "导出诊断包",
+                        )
+                        .map(|v| v["path"].as_str().unwrap_or("").to_string());
                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                         busy.store(false, std::sync::atomic::Ordering::SeqCst);
                         if let Some(w) = WAKER.get() {
@@ -568,16 +584,21 @@ impl CPApp {
         });
         if resp.clicked() && hit(ptr, br) {
             if !self.guard_action_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let base = self.base.clone();
                 let res_slot = Arc::clone(&self.guard_action_result);
                 let busy_flag = Arc::clone(&self.guard_action_busy);
                 let guard_slot = Arc::clone(&self.guard);
                 let pipe_name = self.cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME);
                 std::thread::spawn(move || {
                     let r: Result<String, String> = if online {
-                        crate::guardctl::stop_guard(&base).map(|_| "已请求停止守护".to_string())
+                        store::daemon_command(
+                            &pipe_name,
+                            serde_json::json!({"cmd": "guard_stop"}),
+                            "停止守护",
+                        )
+                        .map(|_| "已请求停止守护".to_string())
                     } else {
-                        crate::guardctl::start_guard().map(|note| {
+                        // 物理边界：守护未运行时只能由单一平台启动入口拉起计划任务
+                        crate::platform::start_guard_when_offline().map(|note| {
                             if note.is_empty() { "守护已启动".to_string() } else { note }
                         })
                     };

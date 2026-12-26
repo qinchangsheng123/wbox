@@ -11,6 +11,7 @@ mod store;
 // CPUI 面板（纯 CPU 渲染）
 mod gui_cpui;
 mod pipe;
+mod platform;
 mod plugins_loader;
 mod plugin_sign;
 mod single;
@@ -257,6 +258,54 @@ fn handle_config_get(
     Ok((root, issues))
 }
 
+fn lookup_json_path<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut cur = v;
+    for key in path.split('.') {
+        cur = cur.get(key)?;
+    }
+    Some(cur)
+}
+
+/// 守护侧按生产键/嵌套键/Config::production_defaults 同一口径判定插件启用状态。
+fn plugin_enabled_in_config(
+    cfg_raw: &serde_json::Value,
+    toggle: &[String],
+    defaults: &serde_json::Value,
+) -> bool {
+    toggle.iter().any(|k| {
+        if let Some(v) = lookup_json_path(cfg_raw, k).and_then(|x| x.as_bool()) {
+            return v;
+        }
+        if let Some(prefix) = k.strip_suffix("_enabled") {
+            let nested = format!("{}.enabled", prefix);
+            if let Some(v) = lookup_json_path(cfg_raw, &nested).and_then(|x| x.as_bool()) {
+                return v;
+            }
+        }
+        lookup_json_path(defaults, k)
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+    })
+}
+
+/// 守护侧构造面板插件清单元数据（manifest 发现、默认值补全、enabled 判定均在此统一完成）。
+fn build_plugin_metadata(
+    app_dir: &std::path::Path,
+    cfg_path: &std::path::Path,
+) -> Result<Vec<registry::PluginMeta>, String> {
+    let manifests = plugins_loader::manifests(app_dir);
+    let defaults = config::Config::production_defaults();
+    let mut metas = registry::parse_manifests(&manifests, &defaults);
+    let cfg_raw: serde_json::Value = std::fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    for meta in &mut metas {
+        meta.enabled = plugin_enabled_in_config(&cfg_raw, &meta.toggle, &defaults);
+    }
+    Ok(metas)
+}
+
 fn dispatch_daemon_json(
     ctx: &DaemonCtx,
     req: &serde_json::Value,
@@ -276,6 +325,54 @@ fn dispatch_daemon_json(
             ctx.config_refresh
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(serde_json::json!({"ok": true, "config": config, "issues": issues}))
+        }
+        "guard_task_state" => {
+            let (exists, autostart) = guardctl::query_task_state()?;
+            Ok(serde_json::json!({"ok": true, "exists": exists, "autostart": autostart}))
+        }
+        "guard_autostart_set" => {
+            let enabled = req
+                .get("enabled")
+                .and_then(|x| x.as_bool())
+                .ok_or_else(|| "guard_autostart_set 缺少 enabled 布尔值".to_string())?;
+            guardctl::set_autostart(enabled)?;
+            Ok(serde_json::json!({"ok": true, "enabled": enabled}))
+        }
+        "guard_stop" => {
+            guardctl::stop_guard(&ctx.app_dir)?;
+            Ok(serde_json::json!({"ok": true}))
+        }
+        "diag_export" => {
+            let path = guardctl::bundle_diag(&ctx.app_dir)?;
+            Ok(serde_json::json!({"ok": true, "path": path}))
+        }
+        "plugin_list" => {
+            let plugins = build_plugin_metadata(&ctx.app_dir, &ctx.cfg_path)?;
+            Ok(serde_json::json!({"ok": true, "plugins": plugins}))
+        }
+        "plugin_confirm" => {
+            let zip = req
+                .get("zip")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| "plugin_confirm 缺少 zip 路径".to_string())?;
+            let body = plugins_loader::plugin_confirm_text(std::path::Path::new(zip))?;
+            Ok(serde_json::json!({"ok": true, "body": body}))
+        }
+        "plugin_install" => {
+            let zip = req
+                .get("zip")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| "plugin_install 缺少 zip 路径".to_string())?;
+            let message = plugins_loader::install_zip(&ctx.app_dir, std::path::Path::new(zip))?;
+            Ok(serde_json::json!({"ok": true, "message": message}))
+        }
+        "plugin_uninstall" => {
+            let id = req
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| "plugin_uninstall 缺少 id".to_string())?;
+            let message = plugins_loader::uninstall_plugin(&ctx.app_dir, id)?;
+            Ok(serde_json::json!({"ok": true, "message": message}))
         }
         other => Err(format!("未知命令: {}", other)),
     }
@@ -1452,6 +1549,118 @@ mod tests {
             &json!({"cmd": "config_patch", "items": [{"path": [], "value": 1}]})
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let f = std::fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opt: zip::write::SimpleFileOptions = Default::default();
+        for (name, data) in entries {
+            z.start_file(*name, opt).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn daemon_plugin_commands_confirm_install_list_and_uninstall() {
+        let dir = temp_cfg_dir("plugin-cmds");
+        let ctx = DaemonCtx {
+            app_dir: dir.clone(),
+            cfg_path: dir.join("config.json"),
+            config_refresh: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let zip_path = src.join("demo-1.0.0.zip");
+        let sig = crate::plugin_sign::UNIT_SIG.replace('\n', "\\n");
+        let manifest = format!(
+            "{{\"id\":\"demo\",\"name\":\"演示插件\",\"version\":\"1.0.0\",\"entry\":\"fake.dll\",\
+             \"toggle\":[\"afterburner_enabled\"],\"signature\":\"{}\",\
+             \"settings\":[{{\"key\":\"desktop_hud.position\",\"type\":\"choice\",\"label\":\"位置\",\
+             \"options\":[{{\"value\":\"top-right\",\"label\":\"右上\"}}]}}]}}",
+            sig
+        );
+        make_test_zip(
+            &zip_path,
+            &[
+                ("plugin.json", manifest.as_bytes()),
+                ("fake.dll", crate::plugin_sign::UNIT_PAYLOAD),
+            ],
+        );
+        let zip_str = zip_path.to_string_lossy().to_string();
+
+        let confirm = dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "plugin_confirm", "zip": zip_str}),
+        )
+        .expect("确认信息应由守护生成");
+        assert!(confirm["body"].as_str().unwrap().contains("演示插件"));
+
+        let installed = dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "plugin_install", "zip": zip_str}),
+        )
+        .expect("zip 安装命令应成功");
+        assert!(installed["message"].as_str().unwrap().contains("已安装"));
+        assert!(dir.join("plugins").join("demo-1.0.0.zip").exists());
+        assert!(dir.join("plugins_reload.flag").exists());
+
+        let list = dispatch_daemon_json(&ctx, &json!({"cmd": "plugin_list"})).unwrap();
+        let plugins = list["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0]["id"], "demo");
+        assert_eq!(plugins[0]["name"], "演示插件");
+        assert_eq!(
+            plugins[0]["enabled"], true,
+            "缺键 config 下应回落 production_defaults（afterburner_enabled=true）"
+        );
+        assert_eq!(
+            plugins[0]["settings"][0]["default"], "top-right",
+            "设置项默认值必须由守护按生产默认值补全"
+        );
+
+        let uninstalled =
+            dispatch_daemon_json(&ctx, &json!({"cmd": "plugin_uninstall", "id": "demo"}))
+                .expect("卸载命令应成功");
+        assert!(uninstalled["message"].as_str().unwrap().contains("已卸载"));
+        assert!(!dir.join("plugins").join("demo-1.0.0.zip").exists());
+        let list2 = dispatch_daemon_json(&ctx, &json!({"cmd": "plugin_list"})).unwrap();
+        assert!(list2["plugins"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_guard_stop_and_error_paths_are_wired() {
+        let dir = temp_cfg_dir("guard-cmds");
+        let ctx = DaemonCtx {
+            app_dir: dir.clone(),
+            cfg_path: dir.join("config.json"),
+            config_refresh: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let stop = dispatch_daemon_json(&ctx, &json!({"cmd": "guard_stop"})).unwrap();
+        assert_eq!(stop["ok"], true);
+        assert!(dir.join("stop.flag").exists(), "停止守护命令应写 stop.flag");
+        assert!(dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "guard_autostart_set"})
+        )
+        .is_err());
+        assert!(dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "plugin_confirm", "zip": dir.join("missing.zip").to_string_lossy()})
+        )
+        .is_err());
+        assert!(dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "plugin_uninstall", "id": "../escape"})
+        )
+        .is_err());
+        let diag = dispatch_daemon_json(&ctx, &json!({"cmd": "diag_export"})).unwrap();
+        let path = diag["path"].as_str().unwrap();
+        assert!(std::path::Path::new(path).exists(), "诊断包应已生成: {}", path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

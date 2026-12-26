@@ -336,7 +336,8 @@ impl CPApp {
         let skins = skin::catalog(&base);
         let (color, panel, skin_id, theme, ui_size, dot_mode, metrics) =
             resolve_appearance(&cfg, &skins);
-        let plugins = registry::load(&base);
+        let pipe_name0 = cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME);
+        let plugins = registry::load_from_daemon(&pipe_name0).unwrap_or_default();
         let env_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() };
         let guard = Arc::new(Mutex::new(GuardStatus {
             online: false, last_check: None,
@@ -398,10 +399,17 @@ impl CPApp {
             // C31：启动即通过原生 COM 单次查询计划任务与自启状态（<2ms，有限重试上限避免死循环）
             let te_slot = Arc::clone(&task_exists);
             let as_slot = Arc::clone(&autostart);
+            let pipe_name = pipe_name0.clone();
             std::thread::spawn(move || {
                 for attempt in 0..5u32 {
-                    match crate::guardctl::query_task_state() {
-                        Ok((exists, auto)) => {
+                    match store::daemon_command(
+                        &pipe_name,
+                        serde_json::json!({"cmd": "guard_task_state"}),
+                        "查询开机自启",
+                    ) {
+                        Ok(v) => {
+                            let exists = v["exists"].as_bool().unwrap_or(false);
+                            let auto = v["autostart"].as_bool().unwrap_or(false);
                             *te_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(exists);
                             {
                                 let mut c = as_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,7 +528,10 @@ impl CPApp {
     }
 
     fn refresh_plugins(&mut self) {
-        self.plugins = registry::load(&self.base);
+        let pipe = self.pipe_name();
+        if let Ok(list) = registry::load_from_daemon(&pipe) {
+            self.plugins = list;
+        }
     }
 
     fn choose_install_plugin(&mut self) {
@@ -528,7 +539,7 @@ impl CPApp {
         if !self.plugin_install_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let slot = Arc::clone(&self.plugin_install);
             let busy = Arc::clone(&self.plugin_install_busy);
-            let app_dir = self.base.clone();
+            let pipe_name = self.pipe_name();
             std::thread::spawn(move || {
                 struct ComStaGuard(bool);
                 impl Drop for ComStaGuard {
@@ -545,12 +556,36 @@ impl CPApp {
                     ).is_ok()
                 });
                 let outcome = pick_plugin_zip_file().and_then(|path| {
-                        if crate::plugins_loader::confirm_plugin_install(&path) {
-                            Some(crate::plugins_loader::install_zip(&app_dir, &path))
-                        } else {
-                            None
+                    let zip = path.to_string_lossy().to_string();
+                    let confirm = store::daemon_command(
+                        &pipe_name,
+                        serde_json::json!({"cmd": "plugin_confirm", "zip": zip}),
+                        "安装插件",
+                    );
+                    match confirm {
+                        Ok(v) => {
+                            let body = v["body"].as_str().unwrap_or("");
+                            if crate::platform::confirm_dialog("安装 WBOX 插件", body) {
+                                Some(
+                                    store::daemon_command(
+                                        &pipe_name,
+                                        serde_json::json!({"cmd": "plugin_install", "zip": zip}),
+                                        "安装插件",
+                                    )
+                                    .map(|r| {
+                                        r["message"]
+                                            .as_str()
+                                            .unwrap_or("插件安装完成")
+                                            .to_string()
+                                    }),
+                                )
+                            } else {
+                                None
+                            }
                         }
-                    });
+                        Err(e) => Some(Err(e)),
+                    }
+                });
                 if let Some(res) = outcome {
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                 }
@@ -573,8 +608,8 @@ impl CPApp {
     }
 
     fn enabled_of(&self, meta: &PluginMeta) -> bool {
-        // R11/UI-B2：与守护 Config::normalize + production_defaults 同口径（缺键按默认启用，兼顾嵌套键）
-        registry::plugin_enabled_from_cfg(&self.cfg, &meta.toggle)
+        // P0-4/P2-1：启用状态由守护按当前 config 与生产默认值统一判定后随清单返回
+        meta.enabled
     }
 
     fn pipe_name(&self) -> String {
@@ -607,7 +642,9 @@ impl CPApp {
             .iter()
             .map(|p| (p.as_slice(), serde_json::Value::Bool(on)))
             .collect();
-        let _ = self.send_patch(&items);
+        if self.send_patch(&items) {
+            self.refresh_plugins();
+        }
     }
 
     fn set_str(&mut self, key: &str, value: &str) -> bool {

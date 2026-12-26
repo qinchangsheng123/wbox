@@ -5,6 +5,7 @@
 //! 安装一个带完整 manifest 的第三方插件，面板会直接多一行；卸载后该行消失。
 
 use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use wbox_core::config::Config;
 
@@ -12,7 +13,7 @@ use wbox_core::config::Config;
 pub const INLINE_MAX: usize = 3;
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum SettingType {
     Bool,
     Int,
@@ -20,7 +21,7 @@ pub enum SettingType {
     Path,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SettingSpec {
     pub key: String,
     pub label: String,
@@ -41,7 +42,7 @@ impl SettingSpec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct PluginMeta {
     pub id: String,
@@ -58,6 +59,8 @@ pub struct PluginMeta {
     pub permissions: Vec<String>,
     pub description: String,
     pub builtin: bool,
+    /// 由守护按当前 config（含生产默认值回落）判定的启用状态（P0-4/P2-1）
+    pub enabled: bool,
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -218,6 +221,7 @@ fn parse_meta(raw: &Value, defaults: &Value) -> Option<PluginMeta> {
         permissions: strings(raw, "permissions"),
         description,
         builtin: raw.get("builtin").and_then(|x| x.as_bool()).unwrap_or(false),
+        enabled: false,
     })
 }
 
@@ -248,12 +252,31 @@ pub fn plugin_enabled_from_cfg(cfg: &crate::store::Snapshot, toggle: &[String]) 
 /// 读取已安装插件包的 manifest 并按 order 排序（同 order 用 id 稳定排序）。
 pub fn load(app_dir: &Path) -> Vec<PluginMeta> {
     let defaults = defaults_value();
-    let mut metas: Vec<PluginMeta> = crate::plugins_loader::manifests(app_dir)
+    parse_manifests(&crate::plugins_loader::manifests(app_dir), defaults)
+}
+
+/// 由原始 manifest 列表 + 生产默认值构造元数据并按 order/id 排序（守护侧复用）。
+pub fn parse_manifests(manifests: &[Value], defaults: &Value) -> Vec<PluginMeta> {
+    let mut metas: Vec<PluginMeta> = manifests
         .iter()
         .filter_map(|raw| parse_meta(raw, defaults))
         .collect();
     metas.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
     metas
+}
+
+/// P0-4/P2-1：面板插件清单经命名管道向守护查询（元数据、默认值与 enabled 均由守护侧计算）。
+pub fn load_from_daemon(pipe_name: &str) -> Result<Vec<PluginMeta>, String> {
+    let reply = crate::store::daemon_command(
+        pipe_name,
+        serde_json::json!({"cmd": "plugin_list"}),
+        "读取插件列表",
+    )?;
+    let plugins = reply
+        .get("plugins")
+        .cloned()
+        .ok_or_else(|| "守护响应缺少 plugins 字段".to_string())?;
+    serde_json::from_value(plugins).map_err(|e| format!("插件元数据解析失败: {}", e))
 }
 
 #[cfg(test)]

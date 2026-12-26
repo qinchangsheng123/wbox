@@ -442,10 +442,6 @@ pub fn uninstall_plugin(app_dir: &Path, id: &str) -> Result<String, String> {
     ))
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn permission_text(p: &str) -> &str {
     match p {
         "process.watch" => "监视/枚举进程与窗口",
@@ -460,23 +456,12 @@ fn permission_text(p: &str) -> &str {
     }
 }
 
-/// 安装前来源确认（对齐生产面板的发布者/权限/文件数/整包 SHA-256 确认）。
-/// 只用系统 MessageBox，不执行包内代码。
-pub fn confirm_plugin_install(zip_path: &Path) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
-    let Some(v) = zip_manifest_value(zip_path) else {
-        let text = to_wide("这个文件不是可读取的 WBOX 插件包（缺 plugin.json），已取消安装。");
-        let title = to_wide("安装 WBOX 插件");
-        unsafe {
-            MessageBoxW(
-                None,
-                windows::core::PCWSTR::from_raw(text.as_ptr()),
-                windows::core::PCWSTR::from_raw(title.as_ptr()),
-                MB_YESNO | MB_ICONQUESTION,
-            );
-        }
-        return false;
-    };
+/// 安装前来源确认文本（发布者/权限/文件数/整包 SHA-256），由守护侧生成后经管道返回面板展示。
+/// 非法包返回 Err(提示文案)；不执行包内代码。
+pub fn plugin_confirm_text(zip_path: &Path) -> Result<String, String> {
+    let v = zip_manifest_value(zip_path).ok_or_else(|| {
+        "这个文件不是可读取的 WBOX 插件包（缺 plugin.json），已取消安装。".to_string()
+    })?;
     let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
     let name = v.get("name").and_then(|x| x.as_str()).unwrap_or(id);
     let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("?");
@@ -514,17 +499,19 @@ pub fn confirm_plugin_install(zip_path: &Path) -> bool {
         "插件：{}（{}）v{}\n发布者：{}\n需要管理员权限：{}\n文件数：{}\n整包 SHA-256：{}\n\n权限：\n  {}\n\n安装后守护空闲时自动重载生效；会话中等待本局结束。\n确认安装？",
         name, id, version, publisher, admin, file_count, sha, perms_text
     );
-    let text = to_wide(&body);
-    let title = to_wide("安装 WBOX 插件");
-    let res = unsafe {
-        MessageBoxW(
-            None,
-            windows::core::PCWSTR::from_raw(text.as_ptr()),
-            windows::core::PCWSTR::from_raw(title.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION,
-        )
-    };
-    res.0 == IDYES.0
+    Ok(body)
+}
+
+/// 兼容旧调用：系统确认框已收口到 platform 模块。
+#[allow(dead_code)]
+pub fn confirm_plugin_install(zip_path: &Path) -> bool {
+    match plugin_confirm_text(zip_path) {
+        Ok(body) => crate::platform::confirm_dialog("安装 WBOX 插件", &body),
+        Err(msg) => {
+            crate::platform::message_dialog("安装 WBOX 插件", &msg);
+            false
+        }
+    }
 }
 
 /// 启动时加载全部插件。任何单个失败只记日志不拦守护（空内核也能起）。
