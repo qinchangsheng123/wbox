@@ -478,11 +478,15 @@ pub fn poll_events() -> TrayAction {
     TrayAction::None
 }
 
-// ---------------- 残影清理（对齐生产 tray_clean.py 的 nudge） ----------------
+// ---------------- 残影清理（方案 A：经典通知区精确 NIM_DELETE，失败回退 nudge） ----------------
 // 被强杀的进程没机会 NIM_DELETE，通知区留下死图标，只有真实指针扫过才掉。
 // 四种「通知 explorer 重画」的做法在生产实测全无效（NIM_ADD/NIM_DELETE 临时图标、
-// WM_SETTINGCHANGE、RedrawWindow、投递 WM_MOUSEMOVE），所以这里同样替用户扫一遍指针。
-// 前置条件照抄生产：用户至少 1.2 秒没动键鼠、图标行矩形取得到、整趟 < 250ms。
+// WM_SETTINGCHANGE、RedrawWindow、投递 WM_MOUSEMOVE），所以旧方案替用户扫一遍指针。
+// 方案 A 在 Win10 19045 x64 实测：Shell_TrayWnd > TrayNotifyWnd > SysPager > ToolbarWindow32
+// 与 NotifyIconOverflowWindow > ToolbarWindow32 均为经典工具栏；TBBUTTON(x64, 32B) 的 dwData
+// 位于偏移 16，指向 explorer 内存中的 TRAYDATA，其中 hwnd 在偏移 0、uID 在偏移 8。
+// 仅对 hwnd != 0 且 !IsWindow(hwnd) 的失效条目调用 Shell_NotifyIconW(NIM_DELETE)，不移动光标；
+// 找不到经典工具栏（如 Win11 XAML 任务栏）或跨进程读取失败时，自动回退旧 nudge（带空闲保护）。
 
 const NUDGE_IDLE_BEFORE: f64 = 1.2;
 const NUDGE_STEP_PX: i32 = 8;
@@ -492,9 +496,316 @@ const NUDGE_STARTUP_RETRIES: u32 = 3;
 const NUDGE_RETRY_DELAY_MS: u64 = 1500;
 /// 会话后首次扫描延迟 2s（避开小飞机/GamePP 收尾窗口），之后非空闲时再按 2s/5s/10s 重试。
 const AFTER_SESSION_DELAYS_MS: [u64; 4] = [2000, 2000, 5000, 10000];
+/// 经典任务栏 ToolbarWindow32 的 TBBUTTON/TRAYDATA 偏移（Win10 19045 x64 实测）。
+const TB_BUTTONCOUNT_MSG: u32 = 0x0400 + 24;
+const TB_GETBUTTON_MSG: u32 = 0x0400 + 23;
+const TBBUTTON_X64_SIZE: usize = 32;
+const TBBUTTON_DWDATA_OFFSET: usize = 16;
+const TRAYDATA_READ_SIZE: usize = 16;
+const TRAYDATA_UID_OFFSET: usize = 8;
+const REMOTE_BUF_SIZE: usize = 0x100;
 
 /// 会话后残影扫描代际计数：新会话开始或再次触发会话结束会递增，旧扫描线程立即放弃。
 static SESSION_NUDGE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PruneStats {
+    toolbars: usize,
+    buttons: usize,
+    live: usize,
+    dead: usize,
+    zero_hwnd: usize,
+    deleted: usize,
+    failed_deletes: usize,
+}
+
+fn parse_tbbutton_dwdata(data: &[u8]) -> Option<u64> {
+    if data.len() < TBBUTTON_X64_SIZE {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&data[TBBUTTON_DWDATA_OFFSET..TBBUTTON_DWDATA_OFFSET + 8]);
+    Some(u64::from_le_bytes(raw))
+}
+
+fn parse_traydata_identity(data: &[u8]) -> Option<(u64, u32)> {
+    if data.len() < TRAYDATA_READ_SIZE {
+        return None;
+    }
+    let mut hwnd = [0u8; 8];
+    hwnd.copy_from_slice(&data[0..8]);
+    let mut uid = [0u8; 4];
+    uid.copy_from_slice(&data[TRAYDATA_UID_OFFSET..TRAYDATA_UID_OFFSET + 4]);
+    Some((u64::from_le_bytes(hwnd), u32::from_le_bytes(uid)))
+}
+
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+struct RemoteBuffer<'a> {
+    process: &'a OwnedHandle,
+    ptr: *mut core::ffi::c_void,
+}
+
+impl Drop for RemoteBuffer<'_> {
+    fn drop(&mut self) {
+        use windows::Win32::System::Memory::{VirtualFreeEx, MEM_RELEASE};
+        unsafe {
+            let _ = VirtualFreeEx(self.process.0, self.ptr, 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// 收集经典通知区工具栏：优先 SysPager>ToolbarWindow32，兼容 TrayNotifyWnd>ToolbarWindow32，
+/// 并包含 NotifyIconOverflowWindow>ToolbarWindow32。去重后返回。
+fn find_classic_toolbars() -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
+    let cls = |s: &str| to_wide(s);
+    let (c_shell, c_notify, c_pager, c_bar, c_overflow) = (
+        cls("Shell_TrayWnd"),
+        cls("TrayNotifyWnd"),
+        cls("SysPager"),
+        cls("ToolbarWindow32"),
+        cls("NotifyIconOverflowWindow"),
+    );
+    let mut out: Vec<windows::Win32::Foundation::HWND> = Vec::new();
+    let mut push = |h: windows::Win32::Foundation::HWND| {
+        if !h.0.is_null() && !out.iter().any(|x| x.0 == h.0) {
+            out.push(h);
+        }
+    };
+    unsafe {
+        if let Ok(tray) = FindWindowW(PCWSTR::from_raw(c_shell.as_ptr()), PCWSTR::null()) {
+            if let Ok(notify) =
+                FindWindowExW(Some(tray), None, PCWSTR::from_raw(c_notify.as_ptr()), PCWSTR::null())
+            {
+                if let Ok(pager) = FindWindowExW(
+                    Some(notify),
+                    None,
+                    PCWSTR::from_raw(c_pager.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if let Ok(h) = FindWindowExW(
+                        Some(pager),
+                        None,
+                        PCWSTR::from_raw(c_bar.as_ptr()),
+                        PCWSTR::null(),
+                    ) {
+                        push(h);
+                    }
+                }
+                if let Ok(h) = FindWindowExW(
+                    Some(notify),
+                    None,
+                    PCWSTR::from_raw(c_bar.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    push(h);
+                }
+            }
+        }
+        if let Ok(overflow) = FindWindowW(PCWSTR::from_raw(c_overflow.as_ptr()), PCWSTR::null()) {
+            if let Ok(h) = FindWindowExW(
+                Some(overflow),
+                None,
+                PCWSTR::from_raw(c_bar.as_ptr()),
+                PCWSTR::null(),
+            ) {
+                push(h);
+            }
+        }
+    }
+    out
+}
+
+/// 经典通知区精确扫描/清理。`delete_dead=false` 时只读校验（测试用，绝不调用 NIM_DELETE）。
+fn scan_classic_tray_icons(delete_dead: bool) -> Result<PruneStats, String> {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Memory::{
+        VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+    };
+    use windows::Win32::System::Threading::{
+        IsWow64Process, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION,
+        PROCESS_VM_READ, PROCESS_VM_WRITE,
+    };
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsWindow, SendMessageW,
+    };
+
+    if !cfg!(target_pointer_width = "64") {
+        return Err("当前进程非 x64，无法匹配经典任务栏 TBBUTTON 布局".into());
+    }
+    let toolbars = find_classic_toolbars();
+    if toolbars.is_empty() {
+        return Err("未找到经典通知区 ToolbarWindow32（非经典任务栏）".into());
+    }
+    let mut stats = PruneStats {
+        toolbars: toolbars.len(),
+        ..Default::default()
+    };
+    for tb in toolbars {
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(tb, Some(&mut pid));
+        }
+        if pid == 0 {
+            return Err(format!("取不到通知栏宿主进程 pid（hwnd=0x{:x}）", tb.0 as usize));
+        }
+        let raw_handle = unsafe {
+            OpenProcess(
+                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .map_err(|e| format!("OpenProcess 失败（pid={}）：{}", pid, e))?;
+        let handle = OwnedHandle(raw_handle);
+        let mut wow64 = windows::core::BOOL(0);
+        unsafe { IsWow64Process(handle.0, &mut wow64) }
+            .map_err(|e| format!("IsWow64Process 失败（pid={}）：{}", pid, e))?;
+        if wow64.as_bool() {
+            return Err(format!("通知栏宿主进程位数与当前 x64 进程不一致（pid={}）", pid));
+        }
+        let remote_ptr = unsafe {
+            VirtualAllocEx(
+                handle.0,
+                None,
+                REMOTE_BUF_SIZE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        if remote_ptr.is_null() {
+            return Err(format!("VirtualAllocEx 失败（pid={}）", pid));
+        }
+        let _remote = RemoteBuffer {
+            process: &handle,
+            ptr: remote_ptr,
+        };
+        let count = unsafe {
+            SendMessageW(tb, TB_BUTTONCOUNT_MSG, Some(WPARAM(0)), Some(LPARAM(0)))
+        }
+        .0;
+        if count < 0 {
+            return Err(format!("TB_BUTTONCOUNT 返回异常值 {}", count));
+        }
+        for i in 0..count as usize {
+            let ok = unsafe {
+                SendMessageW(
+                    tb,
+                    TB_GETBUTTON_MSG,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(remote_ptr as isize)),
+                )
+            }
+            .0;
+            if ok == 0 {
+                return Err(format!("TB_GETBUTTON 失败（hwnd=0x{:x} 第 {} 项）", tb.0 as usize, i));
+            }
+            let mut tbb = [0u8; TBBUTTON_X64_SIZE];
+            let mut read = 0usize;
+            unsafe {
+                ReadProcessMemory(
+                    handle.0,
+                    remote_ptr as *const c_void,
+                    tbb.as_mut_ptr() as *mut c_void,
+                    TBBUTTON_X64_SIZE,
+                    Some(&mut read),
+                )
+            }
+            .map_err(|e| format!("读取 TBBUTTON 失败（第 {} 项）：{}", i, e))?;
+            if read != TBBUTTON_X64_SIZE {
+                return Err(format!("读取 TBBUTTON 长度不足：{}/{}", read, TBBUTTON_X64_SIZE));
+            }
+            let dw_data = parse_tbbutton_dwdata(&tbb).ok_or_else(|| "TBBUTTON 解析失败".to_string())?;
+            if dw_data == 0 {
+                stats.zero_hwnd += 1;
+                continue;
+            }
+            let mut td = [0u8; TRAYDATA_READ_SIZE];
+            let mut nread = 0usize;
+            unsafe {
+                ReadProcessMemory(
+                    handle.0,
+                    dw_data as *const c_void,
+                    td.as_mut_ptr() as *mut c_void,
+                    TRAYDATA_READ_SIZE,
+                    Some(&mut nread),
+                )
+            }
+            .map_err(|e| format!("读取 TRAYDATA 失败（0x{:x}）：{}", dw_data, e))?;
+            if nread != TRAYDATA_READ_SIZE {
+                return Err(format!("读取 TRAYDATA 长度不足：{}/{}", nread, TRAYDATA_READ_SIZE));
+            }
+            let (hwnd_raw, uid) =
+                parse_traydata_identity(&td).ok_or_else(|| "TRAYDATA 解析失败".to_string())?;
+            stats.buttons += 1;
+            if hwnd_raw == 0 {
+                stats.zero_hwnd += 1;
+                continue;
+            }
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            let alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
+            if alive {
+                stats.live += 1;
+                continue;
+            }
+            stats.dead += 1;
+            if delete_dead {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: uid,
+                    ..Default::default()
+                };
+                let ok = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid).as_bool() };
+                if ok {
+                    stats.deleted += 1;
+                } else {
+                    stats.failed_deletes += 1;
+                }
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// 优先经典通知区无感精确清理；成功直接结束（不移动光标），失败回退旧 nudge。
+/// 返回值 >0 表示本轮清理已结束，0 表示仅回退 nudge 仍未动手（由外层按重试策略继续）。
+fn cleanup_tray_once<F, S, N>(log: &F, scan: S, fallback: N) -> usize
+where
+    F: Fn(String) + ?Sized,
+    S: FnOnce() -> Result<PruneStats, String>,
+    N: FnOnce() -> usize,
+{
+    match scan() {
+        Ok(st) => {
+            log(format!(
+                "清理托盘残影：无感精确清理完成（通知栏 {} 个、图标 {} 个、存活 {}、失效 {}、已删 {}、删除失败 {}）",
+                st.toolbars, st.buttons, st.live, st.dead, st.deleted, st.failed_deletes
+            ));
+            1
+        }
+        Err(reason) => {
+            log(format!(
+                "清理托盘残影：无感精确清理不可用（{}），回退光标扫描",
+                reason
+            ));
+            fallback()
+        }
+    }
+}
 
 fn idle_secs_f() -> f64 {
     use windows::Win32::System::SystemInformation::GetTickCount;
@@ -659,11 +970,18 @@ fn nudge_with_guard<F: Fn(String), G: Fn() -> bool>(log: F, alive: G) -> usize {
 /// 守护启动后用：起短线程延迟 0.4s 再扫（等被替换进程的图标先「死」透）。
 /// C22/DEF-002：冷启时用户往往还在登录/操作（空闲不足 1.2s），首扫会被跳过；
 /// 最多再延迟重试 3 次，避免托盘残影永久残留。
+/// 方案 A：优先经典通知区无感精确清理，失败才回退光标扫描。
 pub fn nudge_async_startup<F: Fn(String) + Send + 'static>(log: F) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(400));
         run_startup_nudge(
-            || nudge(|msg| log(msg)),
+            || {
+                cleanup_tray_once(
+                    &log,
+                    || scan_classic_tray_icons(true),
+                    || nudge(|msg| log(msg)),
+                )
+            },
             |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
         );
     });
@@ -686,12 +1004,19 @@ fn run_startup_nudge<G: FnMut() -> usize>(mut attempt: G, mut wait: impl FnMut(u
 /// 游戏会话结束回到 Idle 后延迟异步扫描托盘残影（方案 A）。
 /// 首次延迟 2s 避开联动插件收尾窗口；遇用户正在操作（空闲 < 1.2s）按 2s/5s/10s 追加重试。
 /// 等待或扫描过程中若代际变化（新会话开始/再次触发会话结束），立即放弃，不在游戏中动鼠标。
+/// 优先经典通知区无感精确清理，失败才回退带空闲/代际保护的光标扫描。
 pub fn nudge_async_after_session<F: Fn(String) + Send + 'static>(log: F) {
     let gen = SESSION_NUDGE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         run_after_session_nudge(
             || session_gen_alive(gen),
-            || nudge_with_guard(|msg| log(msg), || session_gen_alive(gen)),
+            || {
+                cleanup_tray_once(
+                    &log,
+                    || scan_classic_tray_icons(true),
+                    || nudge_with_guard(|msg| log(msg), || session_gen_alive(gen)),
+                )
+            },
             |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
         );
     });
@@ -881,6 +1206,104 @@ mod tests {
         assert!(session_gen_alive(gen));
         cancel_session_nudge();
         assert!(!session_gen_alive(gen));
+    }
+
+    #[test]
+    fn parse_tbbutton_dwdata_reads_x64_offset() {
+        let mut raw = [0u8; TBBUTTON_X64_SIZE];
+        raw[TBBUTTON_DWDATA_OFFSET..TBBUTTON_DWDATA_OFFSET + 8]
+            .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(parse_tbbutton_dwdata(&raw), Some(0x1122_3344_5566_7788));
+        assert_eq!(parse_tbbutton_dwdata(&raw[..TBBUTTON_X64_SIZE - 1]), None);
+    }
+
+    #[test]
+    fn parse_traydata_identity_reads_hwnd_and_uid() {
+        let mut raw = [0u8; TRAYDATA_READ_SIZE];
+        raw[0..8].copy_from_slice(&0x0000_0000_001F_0450u64.to_le_bytes());
+        raw[TRAYDATA_UID_OFFSET..TRAYDATA_UID_OFFSET + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(parse_traydata_identity(&raw), Some((0x1F_0450, 2)));
+        assert_eq!(parse_traydata_identity(&raw[..TRAYDATA_READ_SIZE - 1]), None);
+    }
+
+    #[test]
+    fn cleanup_once_prefers_classic_prune_without_nudge() {
+        use std::cell::{Cell, RefCell};
+        let logs: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let nudged = Cell::new(false);
+        let n = cleanup_tray_once(
+            &|msg: String| logs.borrow_mut().push(msg),
+            || {
+                Ok(PruneStats {
+                    toolbars: 3,
+                    buttons: 10,
+                    live: 10,
+                    ..Default::default()
+                })
+            },
+            || {
+                nudged.set(true);
+                40
+            },
+        );
+        assert_eq!(n, 1, "精确清理成功应以非零值终止重试");
+        assert!(!nudged.get(), "精确清理成功后绝不能再移动光标");
+        let joined = logs.borrow().join("\n");
+        assert!(joined.contains("无感精确清理完成"), "{}", joined);
+    }
+
+    #[test]
+    fn cleanup_once_falls_back_to_nudge_when_no_classic_toolbar() {
+        use std::cell::{Cell, RefCell};
+        let logs: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let nudged = Cell::new(false);
+        let n = cleanup_tray_once(
+            &|msg: String| logs.borrow_mut().push(msg),
+            || Err("未找到经典通知区 ToolbarWindow32（非经典任务栏）".into()),
+            || {
+                nudged.set(true);
+                40
+            },
+        );
+        assert_eq!(n, 40);
+        assert!(nudged.get(), "找不到经典工具栏必须回退 nudge");
+        let joined = logs.borrow().join("\n");
+        assert!(joined.contains("回退光标扫描"), "{}", joined);
+    }
+
+    #[test]
+    fn cleanup_once_falls_back_to_nudge_on_cross_process_failure() {
+        use std::cell::Cell;
+        let nudged = Cell::new(false);
+        let n = cleanup_tray_once(
+            &|_msg: String| {},
+            || Err("OpenProcess 失败（pid=5872）".into()),
+            || {
+                nudged.set(true);
+                1
+            },
+        );
+        assert_eq!(n, 1);
+        assert!(nudged.get(), "跨进程读取失败必须回退 nudge");
+    }
+
+    /// 本机 Win10 经典任务栏只读校验：delete_dead=false 不调用 NIM_DELETE；
+    /// 读取到的 TBBUTTON/TRAYDATA 必须能识别出存活图标（偏移错误会把所有句柄判成失效）。
+    #[test]
+    fn classic_tray_live_scan_reads_valid_hwnds_without_deleting() {
+        match scan_classic_tray_icons(false) {
+            Ok(st) => {
+                eprintln!("经典通知区只读校验结果：{:?}", st);
+                assert_eq!(st.deleted, 0, "只读模式绝不能删除");
+                assert_eq!(st.failed_deletes, 0);
+                assert_eq!(st.live + st.dead + st.zero_hwnd, st.buttons);
+                assert!(st.toolbars >= 1);
+                if st.buttons > 0 {
+                    assert!(st.live > 0, "偏移错误：没有任何条目被识别为存活图标 {:?}", st);
+                }
+            }
+            Err(e) => eprintln!("跳过本机经典通知区只读校验：{}", e),
+        }
     }
 
     static PUMP_GOT: std::sync::atomic::AtomicUsize =
