@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <!-- WBOX-RS 1.0.0-rc.15; Windows assembly version must be four numeric parts. -->
+  <!-- WBOX-RS 1.0.0-rc.16; Windows assembly version must be four numeric parts. -->
   <assemblyIdentity type="win32" name="WBOX-RS" version="1.0.0.0" processorArchitecture="amd64"/>
   <description>WBOX Rust guard and panel</description>
   <!-- C23：TaskDialogIndirect 需要 Common-Controls v6 的激活上下文 -->
