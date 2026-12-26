@@ -1,9 +1,9 @@
-// config.json 读改写：serde_json::Value 定点 patch + 原子写（temp + rename）
-// 硬约束：不能用 Config 结构体反序列化再序列化写回——那会丢掉 JSON 里
-// Config 没声明的键（生产的 ui_skin / ui_appearance / 其他段）。
-// GUI 只许改自己知道的键，其余键原样保留。
+// 面板只读配置状态 + 命名管道命令适配层（P0-3）。
+// 硬约束：面板不再直接写 config.json——所有配置变更经命名管道命令发给守护，
+// 由守护统一按 config_schema 校验后原子落盘并触发热刷新；未知键由守护侧保留。
+// 面板本地只读快照仅用于绘制，写入成功后 invalidate() 让下一帧重读守护落盘结果。
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -78,76 +78,52 @@ impl Snapshot {
     }
 }
 
-/// 定点写入一个键（点分路径，如 ["afterburner", "enabled"]）。
-/// 中途缺层自动补对象；写成功返回 Ok，I/O 失败返回 Err。
-pub fn patch(path: &Path, key_path: &[&str], value: Value) -> Result<(), String> {
-    let mut root = read(path);
-    if !root.is_object() {
-        root = Value::Object(Map::new());
-    }
-    let mut cur = &mut root;
-    let last = key_path.len().saturating_sub(1);
-    for (i, key) in key_path.iter().enumerate() {
-        if i == last {
-            set_leaf(cur, key, value.clone());
-        } else {
-            cur = ensure_object(cur, key);
-        }
-    }
-    write_atomic(path, &root)
-}
-
-/// 多键写回：items = [(["ace_cleanup","enabled"], true), (["ace_throttle","enabled"], true)]
-pub fn patch_multi(path: &Path, items: &[(&[&str], Value)]) -> Result<(), String> {
-    let mut root = read(path);
-    if !root.is_object() {
-        root = Value::Object(Map::new());
-    }
-    for (key_path, value) in items {
-        let mut cur = &mut root;
-        let last = key_path.len().saturating_sub(1);
-        for (i, key) in key_path.iter().enumerate() {
-            if i == last {
-                set_leaf(cur, key, value.clone());
-            } else {
-                cur = ensure_object(cur, key);
-            }
-        }
-    }
-    write_atomic(path, &root)
-}
-
 /// manifest 的 key 是点分路径（如 desktop_hud.show_cpu），拆成嵌套路径
 pub fn split_key(key: &str) -> Vec<&str> {
     key.split('.').collect()
 }
 
-/// 用一个 manifest key 写入标量（点分路径自动拆层）
-pub fn patch_key(path: &Path, key: &str, value: Value) -> Result<(), String> {
-    let parts = split_key(key);
-    patch(path, &parts, value)
-}
-
-fn ensure_object<'a>(cur: &'a mut Value, key: &str) -> &'a mut Value {
-    if !cur.is_object() {
-        *cur = Value::Object(Map::new());
+fn map_pipe_error(err: &str, action: &str) -> String {
+    if err.contains(crate::pipe::PIPE_OPEN_FAILED) {
+        format!("守护未运行，无法{}（请先启动守护）", action)
+    } else if err.contains("管道响应超时") {
+        format!("守护响应超时，{}未完成", action)
+    } else {
+        format!("{}失败：{}", action, err)
     }
-    let map = cur.as_object_mut().unwrap();
-    map.entry(key.to_string()).or_insert(Value::Object(Map::new()));
-    map.get_mut(key).unwrap()
 }
 
-fn set_leaf(cur: &mut Value, key: &str, value: Value) {
-    if !cur.is_object() {
-        *cur = Value::Object(Map::new());
+/// 通用命名管道命令适配：传输失败转为面板可读中文错误；命令级 `ok:false` 转为 Err。
+pub fn daemon_command(pipe_name: &str, request: Value, action: &str) -> Result<Value, String> {
+    let reply = crate::pipe::client_json(pipe_name, &request)
+        .map_err(|e| map_pipe_error(&e, action))?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("守护命令执行失败");
+        return Err(msg.to_string());
     }
-    cur.as_object_mut().unwrap().insert(key.to_string(), value);
+    Ok(reply)
 }
 
-/// 原子写：写同目录唯一临时文件 → 短重试 rename 覆盖（守护 mtime 热加载读到完整 JSON）
-fn write_atomic(path: &Path, root: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(root).map_err(|e| e.to_string())?;
-    wbox_core::win_util::atomic_write_bytes(path, text.as_bytes())
+/// 核心配置读取命令：由守护读取并按 config_schema 校验后返回配置与问题列表。
+pub fn config_get(pipe_name: &str) -> Result<Value, String> {
+    daemon_command(pipe_name, json!({"cmd": "config_get"}), "读取配置")
+}
+
+/// 核心配置补丁命令：items = [(["ui_theme"], "light"), ...]。
+/// 守护统一校验、原子落盘并触发配置热刷新；返回守护响应（含 issues 与 validated config）。
+pub fn config_patch(pipe_name: &str, items: &[(&[&str], Value)]) -> Result<Value, String> {
+    let payload: Vec<Value> = items
+        .iter()
+        .map(|(path, value)| json!({"path": *path, "value": value}))
+        .collect();
+    daemon_command(
+        pipe_name,
+        json!({"cmd": "config_patch", "items": payload}),
+        "修改配置",
+    )
 }
 
 #[cfg(test)]
@@ -159,41 +135,6 @@ mod tests {
         let dir = std::env::temp_dir().join("wbox-rs-gui-store-test");
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(format!("{}.json", tag))
-    }
-
-    #[test]
-    fn patch_preserves_unknown_keys() {
-        let p = tmpcfg("preserve");
-        std::fs::write(&p, r#"{"ui_skin":"midnight","afterburner":{"enabled":true,"path":"C:/ab"}}"#).unwrap();
-        patch(&p, &["afterburner", "enabled"], Value::Bool(false)).unwrap();
-        let v = read(&p);
-        assert_eq!(v["ui_skin"], "midnight", "未知键必须保留");
-        assert_eq!(v["afterburner"]["enabled"], false);
-        assert_eq!(v["afterburner"]["path"], "C:/ab");
-        let _ = std::fs::remove_file(&p);
-    }
-
-    #[test]
-    fn patch_creates_missing_layers() {
-        let p = tmpcfg("create");
-        std::fs::write(&p, "{}").unwrap();
-        patch(&p, &["idle_shutdown", "idle_minutes"], json!(20)).unwrap();
-        assert_eq!(read(&p)["idle_shutdown"]["idle_minutes"], 20);
-        let _ = std::fs::remove_file(&p);
-    }
-
-    #[test]
-    fn patch_multi_writes_all() {
-        let p = tmpcfg("multi");
-        std::fs::write(&p, "{}").unwrap();
-        patch_multi(&p, &[
-            (&["ace_cleanup", "enabled"], Value::Bool(false)),
-            (&["ace_throttle", "enabled"], Value::Bool(false)),
-        ]).unwrap();
-        let v = read(&p);
-        assert_eq!(v["ace_cleanup"]["enabled"], false);
-        assert_eq!(v["ace_throttle"]["enabled"], false);
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
@@ -217,11 +158,20 @@ mod tests {
         std::fs::write(&p, r#"{"n":1}"#).unwrap();
         let mut s = Snapshot::new(&p);
         assert_eq!(s.get_i64("n", 0), 1);
-        patch(&p, &["n"], Value::from(7)).unwrap();
+        // 模拟守护收到管道补丁后原子落盘，面板 invalidate 立即重读
+        std::fs::write(&p, r#"{"n":7}"#).unwrap();
         s.invalidate();
         s.refresh();
         assert_eq!(s.get_i64("n", 0), 7, "GUI 自己写回后 invalidate 必须立刻可见");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn config_patch_without_daemon_reports_not_running() {
+        let pipe = format!(r"\\.\pipe\wbox-rs-store-missing-{}", std::process::id());
+        let err = config_patch(&pipe, &[(&["icon_style"], json!("black"))]).unwrap_err();
+        assert!(err.contains("守护未运行"), "守护未启动时必须明确返回未运行错误: {}", err);
+        assert!(err.contains("修改配置"), "错误应说明动作: {}", err);
     }
 
     #[test]

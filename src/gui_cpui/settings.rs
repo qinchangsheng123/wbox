@@ -351,7 +351,7 @@ impl CPApp {
                     });
                 }
             }
-            SAction::SetBool(key, v) => self.set_bool(key, v),
+            SAction::SetBool(key, v) => { let _ = self.set_bool(key, v); }
             SAction::OpenDataDir => {
                 let _ = std::process::Command::new("explorer").arg(&self.base).spawn();
             }
@@ -480,9 +480,9 @@ impl CPApp {
                         "ui_skin" => self.set_color(&v),
                         "ui_panel" => self.set_panel(&v),
                         "ui_theme" => self.set_theme(&v),
-                        "ui_size" => { self.set_str(key, &v); self.ui_size = v; }
-                        "ui_plugin_dot" => { self.set_str(key, &v); self.dot_mode = v; }
-                        _ => self.set_str(key, &v),
+                        "ui_size" => { if self.set_str(key, &v) { self.ui_size = v; } }
+                        "ui_plugin_dot" => { if self.set_str(key, &v) { self.dot_mode = v; } }
+                        _ => { let _ = self.set_str(key, &v); }
                     }
                     break;
                 }

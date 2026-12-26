@@ -27,6 +27,14 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// 写完响应后等待客户端读完并关闭的 deadline（替代可能无限阻塞的 FlushFileBuffers）。
 const SERVER_RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// 单行请求最大字节数（配置补丁 JSON 可能超过旧版 256 字节读缓冲）。
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
+/// 兼容无换行旧客户端（如直接写 "ping"）：收到数据后短暂静默即视为请求结束。
+const REQUEST_IDLE_GAP: Duration = Duration::from_millis(20);
+/// 客户端单次响应读取上限（配置读取响应可超过 4KiB）。
+const MAX_CLIENT_RESPONSE_BYTES: usize = 1024 * 1024;
+/// 客户端打开管道失败时的固定错误文案（上层据此区分“守护未运行”）。
+pub const PIPE_OPEN_FAILED: &str = "管道打开失败";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -74,6 +82,8 @@ fn create_server_pipe(name: &str) -> Result<HANDLE, String> {
 
 /// 以 deadline 轮询入站字节数（PeekNamedPipe 不会阻塞）；只有确认有数据后才 ReadFile，
 /// 因此连上不发数据的客户端最多占用 SERVER_READ_TIMEOUT。相比全链路 overlapped 改造，改动更小。
+/// 支持单行请求（以 '\n' 或 NUL 结束，最长 MAX_REQUEST_BYTES）；旧客户端不带结束符时
+/// 以收到数据后的短暂静默作为请求结束，兼容 "ping"/"status" 裸文本。
 fn wait_for_request(pipe: HANDLE, timeout: Duration) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -90,11 +100,45 @@ fn wait_for_request(pipe: HANDLE, timeout: Duration) -> Result<Vec<u8>, String> 
         }
         std::thread::sleep(READ_POLL_INTERVAL.min(deadline - now));
     }
-    let mut buf = [0u8; 256];
-    let mut got = 0u32;
-    unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut got), None) }
-        .map_err(|e| format!("ReadFile: {}", e))?;
-    Ok(buf[..got as usize].to_vec())
+    let mut out: Vec<u8> = Vec::new();
+    let mut last_data: Option<Instant> = None;
+    loop {
+        let mut avail = 0u32;
+        if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }.is_err() {
+            if out.is_empty() {
+                return Err("PeekNamedPipe 失败".into());
+            }
+            break;
+        }
+        if avail > 0 {
+            let want = (avail as usize).min(64 * 1024);
+            let mut buf = vec![0u8; want];
+            let mut got = 0u32;
+            unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut got), None) }
+                .map_err(|e| format!("ReadFile: {}", e))?;
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got as usize]);
+            if out.len() > MAX_REQUEST_BYTES {
+                return Err(format!("管道请求超过 {} 字节上限", MAX_REQUEST_BYTES));
+            }
+            last_data = Some(Instant::now());
+            if out.contains(&b'\n') || out.contains(&0) {
+                break;
+            }
+            continue;
+        }
+        match last_data {
+            Some(t) if t.elapsed() >= REQUEST_IDLE_GAP => break,
+            None if Instant::now() >= deadline => {
+                return Err(format!("等待管道请求超时（{}ms）", timeout.as_millis()));
+            }
+            _ => {}
+        }
+        std::thread::sleep(CLOSE_POLL_INTERVAL);
+    }
+    Ok(out)
 }
 
 /// 客户端读完响应后通常立即关闭句柄；以 deadline 等待 Peek 报断开，代替会无限等待客户端读取的
@@ -131,7 +175,11 @@ pub fn sanitize_log_text(text: &str) -> String {
 /// 阻塞服务一轮：等一个客户端 → 读 → 回 "pong"（请求 "status" 时回运行时快照 JSON）。
 /// R9/B4：客户端若在 CreateNamedPipeW 与 ConnectNamedPipe 之间先连入，Win32 返回
 /// ERROR_PIPE_CONNECTED（并非错误），须视为已连接继续服务，避免丢弃合法请求。
-pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<String, String> {
+/// 读一轮请求并交由 handler 生成响应体（自动补 '\0' 结束符）。
+pub fn serve_one_round_with(
+    pipe: HANDLE,
+    handler: &dyn Fn(&str) -> String,
+) -> Result<String, String> {
     let result = (|| -> Result<String, String> {
         unsafe {
             if let Err(e) = ConnectNamedPipe(pipe, None) {
@@ -142,12 +190,8 @@ pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<Stri
         }
         let raw = wait_for_request(pipe, SERVER_READ_TIMEOUT)?;
         let text = String::from_utf8_lossy(&raw).to_string();
-        let text = text.trim_end_matches(['\0', '\n', '\r']).to_string();
-        let reply = if text == "status" {
-            format!("{}\0", status())
-        } else {
-            "pong\0".to_string()
-        };
+        let text = text.trim().trim_matches('\0').to_string();
+        let reply = format!("{}\0", handler(&text));
         let mut sent = 0u32;
         unsafe {
             WriteFile(pipe, Some(reply.as_bytes()), Some(&mut sent), None).ok();
@@ -162,6 +206,17 @@ pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<Stri
     result
 }
 
+/// 兼容旧调用：请求为 "status" 时回 status()，其余回 "pong"。
+pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<String, String> {
+    serve_one_round_with(pipe, &|text| {
+        if text == "status" {
+            status()
+        } else {
+            "pong".to_string()
+        }
+    })
+}
+
 /// 心跳服务线程：循环 serve_one_round；句柄由本线程持有与关闭（对齐铁律 10）。
 /// R9/B4：在关闭当前已完成句柄后、调用 on_beat（同步写磁盘日志）之前立即预建下一监听实例，
 /// 避免守护处于 IDLE_PRIORITY_CLASS + IoPriority=0 时高负载下连续 ping→status 命中 ERROR_PIPE_BUSY(231)。
@@ -169,6 +224,21 @@ pub fn serve_forever(
     pipe_name: &str,
     on_beat: impl Fn(&str) + Send + 'static,
     status: impl Fn() -> String + Send + 'static,
+) {
+    serve_forever_with(pipe_name, on_beat, move |text| {
+        if text == "status" {
+            status()
+        } else {
+            "pong".to_string()
+        }
+    });
+}
+
+/// 通用命令服务线程：handler 接收完整请求文本，返回响应体（不带 '\0'）。
+pub fn serve_forever_with(
+    pipe_name: &str,
+    on_beat: impl Fn(&str) + Send + 'static,
+    handler: impl Fn(&str) -> String + Send + 'static,
 ) {
     let pipe_name = pipe_name.to_string();
     std::thread::spawn(move || {
@@ -184,7 +254,7 @@ pub fn serve_forever(
                     }
                 },
             };
-            let round = serve_one_round(pipe, &status);
+            let round = serve_one_round_with(pipe, &handler);
             unsafe {
                 let _ = CloseHandle(pipe);
             }
@@ -225,18 +295,39 @@ pub fn client_ping(pipe_name: &str, msg: &str) -> Result<String, String> {
             }
         }
         let result = (|| -> Result<String, String> {
-            let mut f = opened.ok_or_else(|| "管道打开失败".to_string())?;
-            f.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+            let mut f = opened.ok_or_else(|| PIPE_OPEN_FAILED.to_string())?;
+            let mut payload = msg.as_bytes().to_vec();
+            if !payload.ends_with(b"\n") {
+                payload.push(b'\n');
+            }
+            f.write_all(&payload).map_err(|e| e.to_string())?;
+            let mut out: Vec<u8> = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
-            Ok(String::from_utf8_lossy(&buf[..n])
-                .trim_end_matches(['\0', '\n', '\r'])
-                .to_string())
+            loop {
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+                if out.contains(&0) || out.len() >= MAX_CLIENT_RESPONSE_BYTES {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&out);
+            let body = text.split('\0').next().unwrap_or("");
+            Ok(body.trim_end_matches(['\0', '\n', '\r']).to_string())
         })();
         let _ = tx.send(result);
     });
     rx.recv_timeout(CLIENT_IO_TIMEOUT)
         .map_err(|e| format!("管道响应超时: {}", e))?
+}
+
+/// 客户端：发送一条 JSON 命令（单行），解析守护返回的 JSON 响应。
+/// 传输层失败（管道未开/超时）返回 Err；命令级失败由调用方检查 `ok` 字段。
+pub fn client_json(pipe_name: &str, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let raw = client_ping(pipe_name, &request.to_string())?;
+    serde_json::from_str(&raw).map_err(|e| format!("管道响应不是有效 JSON: {}", e))
 }
 
 #[cfg(test)]
@@ -342,5 +433,41 @@ mod tests {
         let reply = client_ping(&pipe, "ping").expect("不读响应的客户端超时后，新请求必须成功");
         assert_eq!(reply, "pong");
         drop(stubborn);
+    }
+
+    #[test]
+    fn json_command_roundtrip_supports_large_request_and_response() {
+        let pipe = unique_pipe("json-command");
+        serve_forever_with(
+            &pipe,
+            |_| {},
+            |text| {
+                let v: serde_json::Value = serde_json::from_str(text).expect("请求应为 JSON");
+                assert_eq!(v["cmd"], "config_patch");
+                assert_eq!(v["items"].as_array().unwrap().len(), 2);
+                // 响应体超过旧版 4KiB 读缓冲，验证客户端循环读到 NUL 结束符
+                serde_json::json!({
+                    "ok": true,
+                    "echo": v,
+                    "pad": "x".repeat(9000)
+                })
+                .to_string()
+            },
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let long_val = "长".repeat(600);
+        let req = serde_json::json!({
+            "cmd": "config_patch",
+            "items": [
+                {"path": ["desktop_hud", "position"], "value": "top-right"},
+                {"path": ["ui_skin"], "value": long_val}
+            ]
+        });
+        assert!(req.to_string().len() > 1024, "请求必须大于旧版 256 字节读缓冲");
+        let resp = client_json(&pipe, &req).expect("JSON 命令应完整往返");
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["echo"]["cmd"], "config_patch");
+        assert_eq!(resp["echo"]["items"][0]["path"][1], "position");
+        assert_eq!(resp["pad"].as_str().unwrap().len(), 9000);
     }
 }

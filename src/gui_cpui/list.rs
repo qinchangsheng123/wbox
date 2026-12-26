@@ -363,7 +363,7 @@ impl CPApp {
                 }
             });
             if let Some(val) = done {
-                self.set_str(&key, &val);
+                let _ = self.set_str(&key, &val);
                 self.editing_path = None;
             }
         }
@@ -378,19 +378,19 @@ impl CPApp {
                             ExpandHit::Bool(spec) => {
                                 let def = spec.default == "true";
                                 let on_v = self.cfg.get_bool(spec.key.as_str(), def);
-                                self.set_bool(spec.key.as_str(), !on_v);
+                                let _ = self.set_bool(spec.key.as_str(), !on_v);
                             }
                             ExpandHit::Minus(spec) => {
                                 let def = spec.int_default();
                                 let v = self.cfg.get_i64(spec.key.as_str(), def).clamp(spec.min, spec.max);
-                                self.set_i64(spec.key.as_str(), (v - spec.step).max(spec.min));
+                                let _ = self.set_i64(spec.key.as_str(), (v - spec.step).max(spec.min));
                             }
                             ExpandHit::Plus(spec) => {
                                 let def = spec.int_default();
                                 let v = self.cfg.get_i64(spec.key.as_str(), def).clamp(spec.min, spec.max);
-                                self.set_i64(spec.key.as_str(), (v + spec.step).min(spec.max));
+                                let _ = self.set_i64(spec.key.as_str(), (v + spec.step).min(spec.max));
                             }
-                            ExpandHit::Choice(spec, value) => self.set_str(spec.key.as_str(), value),
+                            ExpandHit::Choice(spec, value) => { let _ = self.set_str(spec.key.as_str(), value); }
                             ExpandHit::Path(spec) => {
                                 // R11/UI-B5：每次点开 Path 编辑框强制用最新配置刷新缓冲，避免回显外部改配前的旧值
                                 let cur = self.cfg.get_str(&store::split_key(spec.key.as_str()), &spec.default);

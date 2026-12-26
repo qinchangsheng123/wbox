@@ -577,63 +577,75 @@ impl CPApp {
         registry::plugin_enabled_from_cfg(&self.cfg, &meta.toggle)
     }
 
-    fn toggle_plugin(&mut self, meta: &PluginMeta, on: bool) {
-        let mut ok = true;
-        for k in &meta.toggle {
-            if let Err(e) = store::patch_key(&self.cfg_path, k.as_str(), serde_json::Value::Bool(on)) {
-                eprintln!("[gui] 写回失败 {}: {}", k, e);
-                ok = false;
-            }
-        }
-        self.cfg.invalidate();
-        if !ok { self.notify("设置写入失败，请检查 config.json 权限"); }
+    fn pipe_name(&self) -> String {
+        self.cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME)
     }
 
-    fn set_str(&mut self, key: &str, value: &str) {
-        if let Err(e) = store::patch_key(&self.cfg_path, key, serde_json::Value::String(value.into())) {
-            eprintln!("[gui] 写回失败 {}: {}", key, e);
-            self.notify("设置写入失败，请检查 config.json 权限");
+    /// P0-3：所有配置变更经命名管道命令发给守护，由守护校验后原子落盘；面板不直接写 config.json。
+    fn send_patch(&mut self, items: &[(&[&str], serde_json::Value)]) -> bool {
+        let pipe = self.pipe_name();
+        match store::config_patch(&pipe, items) {
+            Ok(_) => {
+                self.cfg.invalidate();
+                true
+            }
+            Err(e) => {
+                eprintln!("[gui] 配置写入失败: {}", e);
+                self.notify(&format!("设置写入失败：{}", e));
+                false
+            }
         }
-        self.cfg.invalidate();
+    }
+
+    fn toggle_plugin(&mut self, meta: &PluginMeta, on: bool) {
+        let paths: Vec<Vec<&str>> = meta
+            .toggle
+            .iter()
+            .map(|k| store::split_key(k.as_str()))
+            .collect();
+        let items: Vec<(&[&str], serde_json::Value)> = paths
+            .iter()
+            .map(|p| (p.as_slice(), serde_json::Value::Bool(on)))
+            .collect();
+        let _ = self.send_patch(&items);
+    }
+
+    fn set_str(&mut self, key: &str, value: &str) -> bool {
+        let parts = store::split_key(key);
+        let val = serde_json::Value::String(value.into());
+        self.send_patch(&[(parts.as_slice(), val)])
     }
 
     fn set_color(&mut self, id: &str) {
-        self.color = id.to_string();
-        self.set_str("ui_skin", id);
-        self.refresh_skins();
+        if self.set_str("ui_skin", id) {
+            self.color = id.to_string();
+            self.refresh_skins();
+        }
     }
 
     fn set_panel(&mut self, id: &str) {
-        self.panel = id.to_string();
-        self.set_str("ui_panel", id);
-        self.refresh_skins();
+        if self.set_str("ui_panel", id) {
+            self.panel = id.to_string();
+            self.refresh_skins();
+        }
     }
 
     /// R11/UI-B4：同步写 ui_theme 与历史键 ui_appearance，避免两键分裂
     fn set_theme(&mut self, v: &str) {
-        self.theme = v.to_string();
         let val = serde_json::Value::String(v.into());
-        if let Err(e) = store::patch_multi(&self.cfg_path, &[(&["ui_theme"], val.clone()), (&["ui_appearance"], val)]) {
-            eprintln!("[gui] 写回失败 ui_theme/ui_appearance: {}", e);
-            self.notify("设置写入失败，请检查 config.json 权限");
+        if self.send_patch(&[(&["ui_theme"], val.clone()), (&["ui_appearance"], val)]) {
+            self.theme = v.to_string();
         }
-        self.cfg.invalidate();
     }
 
-    fn set_bool(&mut self, key: &str, value: bool) {
-        if let Err(e) = store::patch_key(&self.cfg_path, key, serde_json::Value::Bool(value)) {
-            eprintln!("[gui] 写回失败 {}: {}", key, e);
-            self.notify("设置写入失败，请检查 config.json 权限");
-        }
-        self.cfg.invalidate();
+    fn set_bool(&mut self, key: &str, value: bool) -> bool {
+        let parts = store::split_key(key);
+        self.send_patch(&[(parts.as_slice(), serde_json::Value::Bool(value))])
     }
 
-    fn set_i64(&mut self, key: &str, value: i64) {
-        if let Err(e) = store::patch_key(&self.cfg_path, key, serde_json::Number::from(value).into()) {
-            eprintln!("[gui] 写回失败 {}: {}", key, e);
-            self.notify("设置写入失败，请检查 config.json 权限");
-        }
-        self.cfg.invalidate();
+    fn set_i64(&mut self, key: &str, value: i64) -> bool {
+        let parts = store::split_key(key);
+        self.send_patch(&[(parts.as_slice(), serde_json::Number::from(value).into())])
     }
 
     fn notify(&mut self, msg: &str) {
@@ -1142,21 +1154,6 @@ mod tests {
     }
 
     #[test]
-    fn patch_multi_theme_syncs_ui_theme_and_ui_appearance() {
-        let dir = std::env::temp_dir().join(format!("wbox-r11-uib4-theme-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_p = dir.join("config.json");
-        std::fs::write(&cfg_p, r#"{"ui_appearance":"dark"}"#).unwrap();
-        let val = serde_json::Value::String("light".into());
-        store::patch_multi(&cfg_p, &[(&["ui_theme"], val.clone()), (&["ui_appearance"], val)]).unwrap();
-        let snap = store::Snapshot::new(&cfg_p);
-        assert_eq!(snap.get_str(&["ui_theme"], ""), "light");
-        assert_eq!(snap.get_str(&["ui_appearance"], ""), "light");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn notice_text_sanitizes_newlines_and_truncates() {
         let raw = "操作失败：COM 失败\r\nPowerShell 兜底也失败：\t很长的错误信息很长的错误信息";
         let clean = sanitize_notice(raw);
@@ -1166,4 +1163,3 @@ mod tests {
         assert!(cut.chars().count() as f32 * 10.0 <= 120.0);
     }
 }
-

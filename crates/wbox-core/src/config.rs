@@ -907,6 +907,24 @@ impl Config {
         }
     }
 
+    /// 无条件重读并校验（守护收到命名管道配置补丁命令后主动刷新用；
+    /// 避免文件系统 mtime 粒度导致刚写入的配置未被热加载看到）。
+    pub fn reload_now_checked(
+        &mut self,
+        path: &Path,
+    ) -> Option<Vec<crate::config_schema::Issue>> {
+        let mtime = Self::mtime_of(path);
+        let text = std::fs::read_to_string(path).ok()?;
+        match Self::parse_text_checked(&text) {
+            Ok((cfg, issues)) => {
+                *self = cfg;
+                self.last_mtime = mtime;
+                Some(issues)
+            }
+            Err(_) => None,
+        }
+    }
+
     fn mtime_of(path: &Path) -> Option<SystemTime> {
         std::fs::metadata(path).and_then(|m| m.modified()).ok()
     }

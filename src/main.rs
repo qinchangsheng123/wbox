@@ -146,6 +146,141 @@ fn note_config_issues(
     }
 }
 
+/// 守护侧命名管道命令上下文（入口与面板通过命令交互的共享状态）。
+struct DaemonCtx {
+    app_dir: std::path::PathBuf,
+    cfg_path: std::path::PathBuf,
+    config_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn set_config_path(root: &mut serde_json::Value, path: &[String], value: serde_json::Value) {
+    if !root.is_object() {
+        *root = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let mut cur = root;
+    let last = path.len().saturating_sub(1);
+    for (i, key) in path.iter().enumerate() {
+        if i == last {
+            if let Some(map) = cur.as_object_mut() {
+                map.insert(key.clone(), value);
+            }
+            return;
+        }
+        if !cur.is_object() {
+            *cur = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let map = cur.as_object_mut().unwrap();
+        let entry = map
+            .entry(key.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        cur = entry;
+    }
+}
+
+fn parse_patch_items(
+    req: &serde_json::Value,
+) -> Result<Vec<(Vec<String>, serde_json::Value)>, String> {
+    let arr = req
+        .get("items")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "config_patch 缺少 items 数组".to_string())?;
+    let mut items = Vec::with_capacity(arr.len());
+    for item in arr {
+        let path = item
+            .get("path")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| "config_patch item 缺少 path 数组".to_string())?;
+        let mut segs = Vec::with_capacity(path.len());
+        for seg in path {
+            let s = seg
+                .as_str()
+                .ok_or_else(|| "config_patch path 元素必须是字符串".to_string())?;
+            if s.is_empty() || s.contains('\0') {
+                return Err("config_patch path 含非法键".into());
+            }
+            segs.push(s.to_string());
+        }
+        if segs.is_empty() {
+            return Err("config_patch path 不能为空".into());
+        }
+        let value = item
+            .get("value")
+            .cloned()
+            .ok_or_else(|| "config_patch item 缺少 value".to_string())?;
+        items.push((segs, value));
+    }
+    Ok(items)
+}
+
+fn read_config_for_command(path: &std::path::Path) -> Result<serde_json::Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let v: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("config.json 解析失败: {}", e))?;
+            if !v.is_object() {
+                return Err("config.json 顶层不是 JSON 对象".into());
+            }
+            Ok(v)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(serde_json::Value::Object(serde_json::Map::new()))
+        }
+        Err(e) => Err(format!("读取 config.json 失败: {}", e)),
+    }
+}
+
+/// 守护侧核心配置补丁：保留未知键 → 按 config_schema 校验修正 → 原子落盘。
+fn apply_config_patch(
+    path: &std::path::Path,
+    items: &[(Vec<String>, serde_json::Value)],
+) -> Result<(serde_json::Value, Vec<config_schema::Issue>), String> {
+    let mut root = read_config_for_command(path)?;
+    for (key_path, value) in items {
+        set_config_path(&mut root, key_path, value.clone());
+    }
+    let defaults = config::Config::production_defaults();
+    let issues = config_schema::validate(&mut root, &defaults);
+    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    wbox_core::win_util::atomic_write_bytes(path, text.as_bytes())?;
+    Ok((root, issues))
+}
+
+fn handle_config_get(
+    path: &std::path::Path,
+) -> Result<(serde_json::Value, Vec<config_schema::Issue>), String> {
+    let mut root = read_config_for_command(path)?;
+    let defaults = config::Config::production_defaults();
+    let issues = config_schema::validate(&mut root, &defaults);
+    Ok((root, issues))
+}
+
+fn dispatch_daemon_json(
+    ctx: &DaemonCtx,
+    req: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let cmd = req
+        .get("cmd")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "请求缺少 cmd 字段".to_string())?;
+    match cmd {
+        "config_get" => {
+            let (config, issues) = handle_config_get(&ctx.cfg_path)?;
+            Ok(serde_json::json!({"ok": true, "config": config, "issues": issues}))
+        }
+        "config_patch" => {
+            let items = parse_patch_items(req)?;
+            let (config, issues) = apply_config_patch(&ctx.cfg_path, &items)?;
+            ctx.config_refresh
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({"ok": true, "config": config, "issues": issues}))
+        }
+        other => Err(format!("未知命令: {}", other)),
+    }
+}
+
 fn main() -> ExitCode {
     let _crash_hook_previous =
         install_crash_hook(std::env::current_dir().unwrap_or_default());
@@ -577,23 +712,18 @@ fn cmd_run() -> Result<(), String> {
     let wmi_health = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // (启用, 总数, degraded, 累计错误)
     let plugin_health = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize, 0usize, 0u64)));
+    // 命名管道配置补丁落盘后置位：主循环下一拍无条件重读 config.json 并热分发
+    let config_refresh = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // P10/v0.9.14：idle_shutdown 关机失败告警文件（插件落盘；*.tmp 不进观察窗文件数判据）
     let shutdown_alert_path = app_dir_run.join("shutdown_alert.tmp");
     {
         let wmi = std::sync::Arc::clone(&wmi_health);
         let counts = std::sync::Arc::clone(&plugin_health);
-        pipe::serve_forever(
-            &cfg.pipe_name,
-            move |text| {
-                if text != "status" && text != "ping" {
-                    let safe = pipe::sanitize_log_text(&text);
-                    log_beat.write("beat", &format!("beat: {}", safe));
-                }
-            },
-            move || {
+        let alert_path = shutdown_alert_path.clone();
+        let status_reply = move || {
                 let (on, total, degraded, errors) =
                     *counts.lock().unwrap_or_else(|e| e.into_inner());
-                let (alert_on, alert_errors) = read_shutdown_alert(&shutdown_alert_path);
+                let (alert_on, alert_errors) = read_shutdown_alert(&alert_path);
                 serde_json::json!({
                     "wmi": wmi.load(std::sync::atomic::Ordering::SeqCst),
                     "on": on,
@@ -602,6 +732,42 @@ fn cmd_run() -> Result<(), String> {
                     "errors": errors + alert_errors,
                 })
                 .to_string()
+            };
+        let ctx = DaemonCtx {
+            app_dir: app_dir_run.clone(),
+            cfg_path: cfg_path.to_path_buf(),
+            config_refresh: std::sync::Arc::clone(&config_refresh),
+        };
+        pipe::serve_forever_with(
+            &cfg.pipe_name,
+            move |text| {
+                let trimmed = text.trim();
+                if trimmed != "status" && trimmed != "ping" && !trimmed.starts_with('{') {
+                    let safe = pipe::sanitize_log_text(text);
+                    log_beat.write("beat", &format!("beat: {}", safe));
+                }
+            },
+            move |text| {
+                let trimmed = text.trim();
+                if trimmed == "ping" {
+                    return "pong".to_string();
+                }
+                if trimmed == "status" {
+                    return status_reply();
+                }
+                if trimmed.starts_with('{') {
+                    let resp = match serde_json::from_str::<serde_json::Value>(trimmed) {
+                        Ok(v) => match dispatch_daemon_json(&ctx, &v) {
+                            Ok(r) => r,
+                            Err(e) => serde_json::json!({"ok": false, "error": e}),
+                        },
+                        Err(e) => {
+                            serde_json::json!({"ok": false, "error": format!("请求 JSON 解析失败: {}", e)})
+                        }
+                    };
+                    return resp.to_string();
+                }
+                "pong".to_string()
             },
         );
     stage(2, "pipe-serve-spawned", t_boot, &log);
@@ -799,8 +965,15 @@ fn cmd_run() -> Result<(), String> {
                 }
             }
         }
-        // ① 配置热加载：mtime 变了立即重读并分发（不等 tick）
-        if let Some(issues) = cfg.reload_if_changed_checked(cfg_path) {
+        // ① 配置热加载：mtime 变了立即重读并分发（不等 tick）；
+        // 管道配置补丁已落盘时强制无条件重读，避免 mtime 粒度导致漏刷新。
+        let force_cfg_reload = config_refresh.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let cfg_reloaded = if force_cfg_reload {
+            cfg.reload_now_checked(cfg_path)
+        } else {
+            cfg.reload_if_changed_checked(cfg_path)
+        };
+        if let Some(issues) = cfg_reloaded {
             log_tick.reload_limit(cfg_path);
             note_config_issues(&app_dir_run, &issues, &log_tick, &mut cfg_issue_sig);
             *watch_filter.write().unwrap_or_else(|e| e.into_inner()) = (
@@ -1063,7 +1236,11 @@ fn cmd_run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{install_crash_hook, read_shutdown_alert, run_probe_with_timeout};
+    use super::{
+        dispatch_daemon_json, install_crash_hook, read_shutdown_alert, run_probe_with_timeout,
+        DaemonCtx,
+    };
+    use serde_json::json;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1167,6 +1344,115 @@ mod tests {
             run_probe_with_timeout(Duration::from_millis(1000), || 7usize),
             Some(7)
         );
+    }
+
+    fn temp_cfg_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-cmd-{}-{}-{}",
+            tag,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_patch_validates_preserves_unknown_keys_and_triggers_refresh() {
+        let dir = temp_cfg_dir("config-patch");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"ui_skin":"midnight","ui_appearance":"dark","x_unknown":7,"afterburner":{"enabled":true,"path":"C:/ab"}}"#,
+        )
+        .unwrap();
+        let refresh = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = DaemonCtx {
+            app_dir: dir.clone(),
+            cfg_path: cfg_path.clone(),
+            config_refresh: std::sync::Arc::clone(&refresh),
+        };
+        let resp = dispatch_daemon_json(
+            &ctx,
+            &json!({
+                "cmd": "config_patch",
+                "items": [
+                    {"path": ["afterburner", "enabled"], "value": false},
+                    {"path": ["ace_throttle", "delay_sec"], "value": 999},
+                    {"path": ["desktop_hud", "position"], "value": "居中"},
+                    {"path": ["icon_style"], "value": "black"},
+                    {"path": ["ui_theme"], "value": "light"},
+                    {"path": ["ui_appearance"], "value": "light"}
+                ]
+            }),
+        )
+        .expect("config_patch 应成功");
+        assert_eq!(resp["ok"], true);
+        assert!(
+            refresh.load(std::sync::atomic::Ordering::SeqCst),
+            "落盘后必须置位配置刷新标志"
+        );
+        let issues = resp["issues"].as_array().unwrap();
+        assert!(issues.iter().any(|i| i["path"] == "ace_throttle.delay_sec"));
+        assert!(issues.iter().any(|i| i["path"] == "desktop_hud.position"));
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(on_disk["ui_skin"], "midnight", "未知键必须保留");
+        assert_eq!(on_disk["x_unknown"], 7, "未知键必须保留");
+        assert_eq!(on_disk["afterburner"]["enabled"], false);
+        assert_eq!(on_disk["afterburner"]["path"], "C:/ab");
+        assert_eq!(on_disk["ace_throttle"]["delay_sec"], 600, "越界值必须被 config_schema 压到上限");
+        assert_eq!(on_disk["desktop_hud"]["position"], "top-right", "非法枚举必须回落默认");
+        assert_eq!(on_disk["icon_style"], "black");
+        assert_eq!(on_disk["ui_theme"], "light");
+        assert_eq!(on_disk["ui_appearance"], "light", "主题双键必须同步");
+
+        let got = dispatch_daemon_json(&ctx, &json!({"cmd": "config_get"})).unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(got["config"]["afterburner"]["enabled"], false);
+        assert_eq!(got["config"]["ui_skin"], "midnight");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_commands_report_bad_json_and_unknown_command() {
+        let dir = temp_cfg_dir("config-bad");
+        let cfg_path = dir.join("config.json");
+        let ctx = DaemonCtx {
+            app_dir: dir.clone(),
+            cfg_path: cfg_path.clone(),
+            config_refresh: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        // 文件缺失：config_get 按空对象读取
+        let resp = dispatch_daemon_json(&ctx, &json!({"cmd": "config_get"})).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["config"], json!({}));
+        // 损坏 JSON：明确报错且不覆写用户文件
+        std::fs::write(&cfg_path, "{broken").unwrap();
+        let err = dispatch_daemon_json(&ctx, &json!({"cmd": "config_get"})).unwrap_err();
+        assert!(err.contains("解析失败"), "{}", err);
+        let err = dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "config_patch", "items": [{"path": ["icon_style"], "value": "red"}]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("解析失败"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{broken");
+        // 非对象顶层拒绝
+        std::fs::write(&cfg_path, "[]").unwrap();
+        assert!(dispatch_daemon_json(&ctx, &json!({"cmd": "config_get"})).is_err());
+        // 未知命令/非法路径
+        assert!(dispatch_daemon_json(&ctx, &json!({"cmd": "nope"})).is_err());
+        assert!(dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "config_patch", "items": [{"path": [], "value": 1}]})
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
