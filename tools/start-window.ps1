@@ -12,7 +12,7 @@
 param(
   [string]$Project = 'C:\wbox-rs',
   [string]$Root = 'C:\wbox-rs-install',
-  [string]$Version = '1.0.0-rc.13',
+  [string]$Version = '1.0.0-rc.14',
   [int]$DurationHours = 24,
   [int]$IntervalMinutes = 10,
   [int]$Samples = 145,

@@ -612,11 +612,14 @@ impl CPApp {
     }
 
     fn expand(&mut self, meta: &PluginMeta) {
-        if self.expanded.as_deref() == Some(meta.id.as_str()) {
+        let target_id = meta.id.clone();
+        if self.expanded.as_deref() == Some(target_id.as_str()) {
             self.expanded = None;
             self.show_all = false;
         } else {
-            self.expanded = Some(meta.id.clone());
+            // rc.14 动态设置项刷新：面板仍只经守护 plugin_list 管道取元数据，不在本地扫盘/读配置
+            self.refresh_plugins();
+            self.expanded = Some(target_id);
             self.show_all = false;
             self.editing_path = None;
         }

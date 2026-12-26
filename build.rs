@@ -19,7 +19,7 @@ fn ensure_windres() {
     if windres_available() {
         return;
     }
-    for candidate in ["C:/Tools/mingw64/bin", "C:/msys64/mingw64/bin", "C:/MinGW/bin"] {
+    for candidate in ["C:/Tools/mingw64/bin", "D:/01-Tools/mingw64/bin", "C:/msys64/mingw64/bin", "C:/MinGW/bin"] {
         let dir = PathBuf::from(candidate);
         if !dir.join("windres.exe").is_file() {
             continue;

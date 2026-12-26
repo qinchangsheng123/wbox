@@ -183,6 +183,12 @@ pub fn invalidate_rect(h: Hwnd) {
     }
 }
 
+pub fn update_window(h: Hwnd) {
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd(h));
+    }
+}
+
 pub fn post_message(h: Hwnd, msg: u32, wparam: usize, lparam: isize) -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     unsafe {
@@ -482,6 +488,29 @@ pub fn dispatch_message(msg: &WindowMsg) {
     unsafe {
         let _ = TranslateMessage(&msg.raw);
         let _ = DispatchMessageW(&msg.raw);
+    }
+}
+
+/// 泵出线程消息队列中的待处理消息；跳过关机会话广播（由窗口过程专门处理），
+/// 打印/等待窗口期间保持消息循环活着。
+pub fn pump_pending_messages_except_session() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE,
+        WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if msg.message == WM_QUERYENDSESSION || msg.message == WM_ENDSESSION {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
     }
 }
 

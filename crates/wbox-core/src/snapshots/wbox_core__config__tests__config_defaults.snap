@@ -43,8 +43,12 @@ expression: cfg.to_json()
     "countdown_sec": 60,
     "probe_processes": [
       "workbuddy.exe",
+      "WorkBuddy-app.exe",
       "qoder.exe",
-      "doubaowork.exe",
+      "Antigravity.exe",
+      "DeepSeek Harness.exe",
+      "dsh-cua-windows.exe",
+      "Orca.exe",
       "python.exe",
       "pythonw.exe"
     ],

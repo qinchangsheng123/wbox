@@ -65,12 +65,18 @@ fn d_rtss() -> Vec<String> {
     ]
 }
 fn d_probe() -> Vec<String> {
-    // doubowork.exe = 豆包工作（DoubaoWork.exe）：它在跑/吃 CPU 时不能关机，
-    // 否则「任务跑在豆包里」也会被判定空闲（v0.7.6 按用户要求补上）
+    // idle_shutdown v1.3.0（2026-12-23 按用户要求）：监控 WorkBuddy / Qoder /
+    // 反重力 Antigravity / dsh(DeepSeek Harness) / Orca；豆包工作移除。
+    // WorkBuddy-app.exe 才是桌面主程序（versions\<ver>\ 下），workbuddy.exe 只是启动器；
+    // dsh-cua-windows.exe 是 dsh 的电脑操作工作进程（任务期间吃 CPU）。
     vec![
         "workbuddy.exe".into(),
+        "WorkBuddy-app.exe".into(),
         "qoder.exe".into(),
-        "doubaowork.exe".into(),
+        "Antigravity.exe".into(),
+        "DeepSeek Harness.exe".into(),
+        "dsh-cua-windows.exe".into(),
+        "Orca.exe".into(),
         "python.exe".into(),
         "pythonw.exe".into(),
     ]
@@ -153,9 +159,12 @@ pub struct IdleShutdownConf {
     pub watch_workbuddy: bool,
     #[serde(default = "d_true")]
     pub watch_qoder: bool,
-    /// 是否把豆包工作（DoubaoWork）也算作「任务在跑」：进程组 CPU + 会话文件龄
+    /// 废弃（idle_shutdown v1.3.0 起插件不再读取）：豆包工作监视已按用户要求删除。
+    /// 字段保留只为维持 Config 布局冻结（隐式 ABI），勿删勿挪。
     #[serde(default = "d_true")]
     pub watch_doubao: bool,
+    /// 废弃（idle_shutdown v1.3.0 起插件不再读取）：飞牛 NAS 联动已按用户要求删除。
+    /// 字段保留只为维持 Config 布局冻结（隐式 ABI），勿删勿挪。
     #[serde(default)]
     pub nas_shutdown: bool,
     #[serde(default)]
@@ -164,6 +173,8 @@ pub struct IdleShutdownConf {
     pub poll_sec: u64,
     #[serde(default = "d_cpu_max")]
     pub cpu_max: f64,
+    /// 废弃（idle_shutdown v1.3.0 起插件不再读取）：NAS 联动辅助脚本路径。
+    /// 字段保留只为维持 Config 布局冻结（隐式 ABI），勿删勿挪。
     #[serde(default)]
     pub nas_helper: String,
     #[serde(default = "d_reason")]
@@ -978,6 +989,29 @@ mod tests {
         assert_eq!(c.cooldown_sec, 600);
         assert_eq!(c.tick_sec, 60);
         assert!(c.watch_exes.contains(&"crossfire.exe".to_string()));
+    }
+
+    /// idle_shutdown v1.3.0：监控名单新增 反重力/dsh/Orca（含 dsh 的 CUA 工作进程
+    /// 与 WorkBuddy 桌面主程序），豆包工作移除。名单是值不是布局，ABI 不受影响。
+    #[test]
+    fn probe_defaults_v130_cover_new_apps_and_drop_doubao() {
+        let c = Config::default();
+        let p = &c.idle_shutdown.probe_processes;
+        for want in [
+            "workbuddy.exe",
+            "WorkBuddy-app.exe",
+            "qoder.exe",
+            "Antigravity.exe",
+            "DeepSeek Harness.exe",
+            "dsh-cua-windows.exe",
+            "Orca.exe",
+            "python.exe",
+            "pythonw.exe",
+        ] {
+            assert!(p.iter().any(|x| x.eq_ignore_ascii_case(want)), "缺 {}", want);
+        }
+        assert!(!p.iter().any(|x| x.eq_ignore_ascii_case("doubaowork.exe")), "豆包工作必须已移除");
+        assert_eq!(p.len(), 9);
     }
 
     #[test]

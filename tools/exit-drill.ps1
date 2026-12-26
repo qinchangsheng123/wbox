@@ -1,7 +1,7 @@
-# exit-drill.ps1 -- P21/C10 exit-path drill for the v1.0.0-rc.13 candidate.
+# exit-drill.ps1 -- P21/C10 exit-path drill for the v1.0.0-rc.14 candidate.
 # WRITTEN ONLY IN THE OBSERVATION WINDOW; DO NOT RUN IT NOW.
 # Run only after the observation window is closed and the candidate bundle
-# (target\dist-release\v1.0.0-rc.13) exists. 20 x (cold start -> plugins/HUD healthy
+# (target\dist-release\v1.0.0-rc.14) exists. 20 x (cold start -> plugins/HUD healthy
 # + 3s stable -> stop.flag graceful stop). Each cycle records exit code, duration,
 # dump count before/after and the last 3 log lines. One extra run triggers 10
 # hot reloads (plugins_reload.flag) and records the C2 "plugin bytes kept alive"
@@ -15,7 +15,7 @@
 param(
   [string]$Project = 'C:\wbox-rs',
   [string]$Bundle = '',
-  [string]$Version = '1.0.0-rc.13',
+  [string]$Version = '1.0.0-rc.14',
   [string]$Ev = '',
   [string]$Work = '',
   [int]$Cycles = 20,

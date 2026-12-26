@@ -14,7 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-TOOLS = Path(r"C:\wbox-rs\tools")
+TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 import minisign_sign as ms  # noqa: E402
 
@@ -78,8 +78,9 @@ def verify_minisig(msg: bytes, sigtext: str, pubkey_b64: str):
 
 
 def main() -> int:
-    dist = Path(sys.argv[1] if len(sys.argv) > 1 else r"C:\wbox-rs\target\dist-release\v1.0.0-rc.13")
-    src = Path(r"C:\wbox-rs\src\plugin_sign.rs").read_text(encoding="utf-8", errors="replace")
+    root = Path(__file__).resolve().parent.parent
+    dist = Path(sys.argv[1]) if len(sys.argv) > 1 else (root / "target" / "dist-release" / "v1.0.0-rc.14")
+    src = (root / "src" / "plugin_sign.rs").read_text(encoding="utf-8", errors="replace")
     m = re.search(r'PLUGIN_PUBKEY_B64\s*:\s*&str\s*=\s*"([^"]+)"', src)
     if not m:
         print("FAIL pubkey not found in src/plugin_sign.rs")

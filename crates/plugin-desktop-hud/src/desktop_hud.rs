@@ -19,11 +19,10 @@ use wbox_core::platform::win_sys;
 use wbox_core::platform::win_ui as wui;
 use wbox_core::platform::win_ui::{Color, GdiObj, Hdc, Hwnd};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const SHUTDOWN_LEVEL: u32 = 0x100;
 /// 采样线程 → 窗口线程的自定义消息（对齐生产 WM_APP_SAMPLE）：
 /// 采样在线程里做，窗口线程只读快照重绘，驱动查询偶发变慢不再卡拖拽/菜单。
 const WM_APP_SAMPLE: u32 = 0x8000 + 1;
@@ -130,6 +129,8 @@ struct HudState {
     hidden: AtomicBool,
     starting: AtomicBool,
     stopping: AtomicBool,
+    stop_wake: (Mutex<bool>, Condvar),
+    watcher_alive: (Mutex<bool>, Condvar),
     cpu_prev: Mutex<(u64, u64, u64)>,
     metrics: Mutex<Metrics>,
     hwnd: Mutex<Option<isize>>,
@@ -145,6 +146,8 @@ struct HudState {
     adl: Mutex<Option<win_sys::AdlClock>>,
     /// 上次尝试打开 ADL 的时刻（生产 RETRY_SEC=60 退避）
     adl_try: Mutex<Option<Instant>>,
+    sample_count: AtomicU32,
+    last_place_sig: Mutex<String>,
     log: wbox_core::events::EventLog,
 }
 
@@ -271,6 +274,38 @@ fn apply_key_to_conf(cfg: &mut DesktopHudConf, key: &str, value: &serde_json::Va
 impl HudState {
     fn log(&self, msg: &str) {
         self.log.write("desktop_hud", msg);
+    }
+
+    fn signal_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        *lock_or(&self.stop_wake.0) = true;
+        self.stop_wake.1.notify_all();
+    }
+
+    fn reset_stop(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+        *lock_or(&self.stop_wake.0) = false;
+    }
+
+    fn wait_watcher_exit(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut alive = lock_or(&self.watcher_alive.0);
+        while *alive {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, res) = self
+                .watcher_alive
+                .1
+                .wait_timeout(alive, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            alive = guard;
+            if res.timed_out() && *alive {
+                return false;
+            }
+        }
+        true
     }
 
     fn patch_cfg(&self, hud_updates: &[(&str, serde_json::Value)], top_enabled: Option<bool>) {
@@ -427,11 +462,7 @@ impl HudState {
             "hidden": self.user_hidden.load(Ordering::SeqCst),
         });
         let _ = std::fs::create_dir_all(&self.data_dir);
-        let tmp = self.data_dir.join("hud.json.tmp");
-        let dst = self.data_dir.join("hud.json");
-        if std::fs::write(&tmp, doc.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
-        }
+        let _ = win_sys::atomic_write_bytes(&self.data_dir.join("hud.json"), doc.to_string().as_bytes());
     }
 
     /// GPU 频率（生产 hud_metrics 顺序：有 N 卡先问 nvidia-smi，AMD 走 ADL PMLog）。
@@ -524,13 +555,9 @@ impl HudState {
             m.gpu_freq = gpu_freq;
         }
         // 采样第 3 拍再记一次 GPU 后端诊断（第 1 拍是 PDH 预热，第 2 拍才有 delta）
-        {
-            static DIAG_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = DIAG_N.fetch_add(1, Ordering::SeqCst);
-            if n == 2 {
-                let diag = lock_or(&self.gpu).diagnostics();
-                self.log(&format!("GPU 采样诊断: gpu={:?} vram={:?} {}", gpu, vram, diag));
-            }
+        if self.sample_count.fetch_add(1, Ordering::Relaxed) == 2 {
+            let diag = lock_or(&self.gpu).diagnostics();
+            self.log(&format!("GPU 采样诊断: gpu={:?} vram={:?} {}", gpu, vram, diag));
         }
     }
 
@@ -566,7 +593,6 @@ impl HudState {
         let prev_ctx = wui::set_thread_dpi_awareness();
         let (sm_w, sm_h) = wui::screen_size();
         let (pad, line_h, fpx, scale) = hud_metrics(&cfg, hwnd);
-        self.log(&format!("HUD DPI 自证: prev_ctx={:#x} screen={}x{}", prev_ctx, sm_w, sm_h));
         self.ensure_font(fpx);
         let font = *lock_or(&self.font);
         let cells = hud_cells(hwnd, font, &self.build_lines(&cfg), pad);
@@ -578,10 +604,7 @@ impl HudState {
         let ay = work.top;
         let vw = work.right - work.left;
         let vh = work.bottom - work.top;
-        self.log(&format!(
-            "HUD 定位: work={}x{}+{},{} scale={:.2} pos={} dpi={} size={}x{} font={}px",
-            vw, vh, ax, ay, scale, cfg.position, hud_dpi(hwnd), w, h, fpx
-        ));
+        let dpi = hud_dpi(hwnd);
         let (mut x, mut y) = if cfg.position == "custom" {
             let p = lock_or(&self.prefs);
             let px = p.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -677,11 +700,20 @@ impl HudState {
         let alpha = cfg.opacity.clamp(40, 255) as u8;
         let _ = wui::set_layered_window_alpha(hwnd, alpha);
         if let Some(got) = wui::window_rect(hwnd) {
-            self.log(&format!(
-                "HUD 实测矩形: req={}x{} at {},{} → got={}x{} at {},{}",
-                w, h, x, y,
-                got.right - got.left, got.bottom - got.top, got.left, got.top
-            ));
+            let got_w = got.right - got.left;
+            let got_h = got.bottom - got.top;
+            let sig = format!(
+                "{}x{}@{}x{}:{}:{}:{}:{}",
+                w, h, got_w, got_h, got.left, got.top, dpi, cfg.position
+            );
+            let mut prev_sig = lock_or(&self.last_place_sig);
+            if *prev_sig != sig {
+                *prev_sig = sig;
+                self.log(&format!(
+                    "HUD 实测定位: screen={}x{} prev_ctx={:#x} work={}x{} dpi={} scale={:.2} pos={} req={}x{}@{},{} -> got={}x{}@{},{}",
+                    sm_w, sm_h, prev_ctx, vw, vh, dpi, scale, cfg.position, w, h, x, y, got_w, got_h, got.left, got.top
+                ));
+            }
         }
     }
 
@@ -1004,7 +1036,7 @@ unsafe extern "system" fn hud_wndproc(
             }
             wui::WM_DESTROY => {
                 *lock_or(&state.hwnd) = None;
-                state.stopping.store(true, Ordering::SeqCst);
+                state.signal_stop();
                 wui::post_quit_message(0);
                 0
             }
@@ -1017,6 +1049,11 @@ struct StartingReset(Arc<HudState>);
 impl Drop for StartingReset {
     fn drop(&mut self) {
         self.0.starting.store(false, Ordering::SeqCst);
+        HUD.with(|cell| *cell.borrow_mut() = None);
+        {
+            *lock_or(&self.0.watcher_alive.0) = false;
+        }
+        self.0.watcher_alive.1.notify_all();
     }
 }
 
@@ -1024,7 +1061,6 @@ fn watcher_main(state: Arc<HudState>) {
     let _reset = StartingReset(Arc::clone(&state));
     HUD.with(|cell| *cell.borrow_mut() = Some(state.clone()));
     wui::set_thread_dpi_awareness();
-    win_sys::set_process_shutdown_parameters(SHUTDOWN_LEVEL);
     let class = match wui::register_class_with_retry("WBOX_rs_desktop_hud", hud_wndproc) {
         Ok(c) => c,
         Err(e) => {
@@ -1106,10 +1142,10 @@ fn watcher_main(state: Arc<HudState>) {
     lock_or(&state.gpu).set_select("auto");
     state.starting.store(false, Ordering::SeqCst);
     let ms = cfg.refresh_ms.clamp(200, 5000) as u32;
-    {
+    let sampler_jh = {
         let st = Arc::clone(&state);
-        std::thread::spawn(move || sampler_thread(st, hwnd));
-    }
+        std::thread::spawn(move || sampler_thread(st, hwnd))
+    };
     state.log(&format!(
         "桌面监控悬浮窗已启动（{}ms 刷新，穿透={}，位置={}，采样线程独立）",
         ms, cfg.click_through, cfg.position
@@ -1134,8 +1170,11 @@ fn watcher_main(state: Arc<HudState>) {
         }
         wui::dispatch_message(&msg);
     }
-    state.stopping.store(true, Ordering::SeqCst);
+    state.signal_stop();
+    let _ = sampler_jh.join();
     *lock_or(&state.hwnd) = None;
+    *lock_or(&state.adl) = None;
+    *lock_or(&state.perf) = None;
     if let Some(f) = lock_or(&state.font).take() {
         wui::delete_object(f);
     }
@@ -1157,13 +1196,23 @@ pub fn build() -> Box<dyn Plugin> {
 
 /// 采样线程（对齐生产 v1.6.0 三段模型的「采样线程」）：
 /// 只做 PDH/ADL/DXGI 采样并 PostMessage 通知，绝不触碰窗口与消息循环。
-/// 窗口销毁后（IsWindow 为假）自然退出；游戏期 pause_in_game 时跳过采样。
+/// stop_wake Condvar 支持退出/热重载时毫秒级唤醒退出；游戏期 pause_in_game 时跳过采样。
 fn sampler_thread(state: Arc<HudState>, hwnd: Hwnd) {
     loop {
         let ms = state.effective().refresh_ms.clamp(200, 5000) as u64;
-        std::thread::sleep(Duration::from_millis(ms));
-        if state.stopping.load(Ordering::SeqCst) {
-            break;
+        {
+            let mut stopped = lock_or(&state.stop_wake.0);
+            if !*stopped && !state.stopping.load(Ordering::SeqCst) {
+                let (guard, _) = state
+                    .stop_wake
+                    .1
+                    .wait_timeout(stopped, Duration::from_millis(ms))
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
+            }
+            if *stopped || state.stopping.load(Ordering::SeqCst) {
+                break;
+            }
         }
         let c = state.effective();
         if !c.enabled || (c.pause_in_game && state.in_game.load(Ordering::SeqCst)) {
@@ -1259,6 +1308,8 @@ impl DesktopHudPlugin {
                 hidden: AtomicBool::new(false),
                 starting: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
+                stop_wake: (Mutex::new(false), Condvar::new()),
+                watcher_alive: (Mutex::new(false), Condvar::new()),
                 cpu_prev: Mutex::new((0, 0, 0)),
                 metrics: Mutex::new(Metrics::default()),
                 hwnd: Mutex::new(None),
@@ -1271,6 +1322,8 @@ impl DesktopHudPlugin {
                 gpu_freq_cache: Mutex::new((None, None)),
                 adl: Mutex::new(None),
                 adl_try: Mutex::new(None),
+                sample_count: AtomicU32::new(0),
+                last_place_sig: Mutex::new(String::new()),
                 log: env.log.clone(),
             }));
         }
@@ -1304,7 +1357,7 @@ impl Plugin for DesktopHudPlugin {
         "desktop_hud"
     }
     fn version(&self) -> &'static str {
-        "1.2.9"
+        "1.2.11"
     }
     fn enabled(&self) -> bool {
         self.cfg.enabled
@@ -1332,7 +1385,7 @@ impl Plugin for DesktopHudPlugin {
             s.invalidate_effective();
             // R10/P-B2：热禁用 desktop_hud 时落盘偏好并优雅关闭 HUD 窗口（自动结束窗口线程与采样线程、释放句柄）
             if !cfg.desktop_hud.enabled {
-                s.stopping.store(true, Ordering::SeqCst);
+                s.signal_stop();
                 s.persist();
                 let hwnd = lock_or(&s.hwnd).take();
                 if let Some(h) = hwnd {
@@ -1383,16 +1436,17 @@ impl Plugin for DesktopHudPlugin {
         }
     }
 
-    /// 守护退出（对齐生产 on_exit）：先排空偏好落盘（空闲节拍最长 30s，
-    /// 不排空刚改的偏好会丢），再关窗收线程。
+    /// 守护退出（对齐生产 on_exit）：先排空偏好落盘，再唤醒采样与窗口线程并在 1.5s 内同步回收（满足 <=2s 契约）。
     fn on_exit(&mut self, _reason: &str, _log: &dyn Fn(&str)) {
         if let Some(s) = self.state.as_ref() {
-            s.stopping.store(true, Ordering::SeqCst);
+            s.signal_stop();
             s.persist();
             if let Some(h) = lock_or(&s.hwnd).take() {
                 let _ = wui::post_message(h, wui::WM_CLOSE, 0, 0);
             }
+            let _ = s.wait_watcher_exit(Duration::from_millis(1500));
         }
+        self.state = None;
     }
 
     fn on_tick(&mut self, env: &mut TickEnv) {
@@ -1408,10 +1462,12 @@ impl Plugin for DesktopHudPlugin {
         );
         state.in_game.store(paused, Ordering::SeqCst);
         Self::apply_game_state(&state);
-        // 首次 tick 拉起窗口线程（starting 原子CAS + hwnd 双重防重）
+        // 首次 tick 拉起窗口线程（starting + watcher_alive + hwnd 三重防重）
         let hwnd_alive = lock_or(&state.hwnd).is_some();
-        if !hwnd_alive && self.cfg.enabled && !state.starting.swap(true, Ordering::SeqCst) {
-            state.stopping.store(false, Ordering::SeqCst);
+        let watcher_busy = *lock_or(&state.watcher_alive.0);
+        if !hwnd_alive && !watcher_busy && self.cfg.enabled && !state.starting.swap(true, Ordering::SeqCst) {
+            state.reset_stop();
+            *lock_or(&state.watcher_alive.0) = true;
             std::thread::spawn(move || watcher_main(state));
         }
     }
@@ -1595,6 +1651,8 @@ mod tests {
             hidden: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            stop_wake: (Mutex::new(false), Condvar::new()),
+            watcher_alive: (Mutex::new(false), Condvar::new()),
             cpu_prev: Mutex::new((0, 0, 0)),
             metrics: Mutex::new(Metrics::default()),
             hwnd: Mutex::new(None),
@@ -1607,6 +1665,8 @@ mod tests {
             gpu_freq_cache: Mutex::new((None, None)),
             adl: Mutex::new(None),
             adl_try: Mutex::new(None),
+            sample_count: AtomicU32::new(0),
+            last_place_sig: Mutex::new(String::new()),
             log: wbox_core::events::EventLog::new(dir),
         });
         (state, daemon)
@@ -1792,5 +1852,33 @@ mod tests {
         assert!(!should_relayout(252, 144, 240, 144));
         // 行数或 DPI 引起高度变化：同步调整
         assert!(should_relayout(252, 144, 252, 114));
+    }
+
+    #[test]
+    fn stop_wake_wakes_waiter_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-hud-stop-wake-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let (state, _daemon) = test_hud_state(&dir, false);
+        let st2 = std::sync::Arc::clone(&state);
+        let t0 = Instant::now();
+        let jh = std::thread::spawn(move || {
+            let guard = lock_or(&st2.stop_wake.0);
+            if !*guard {
+                let _ = st2.stop_wake.1.wait_timeout(guard, Duration::from_secs(5));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        state.signal_stop();
+        jh.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "stop_wake 应立即唤醒等待线程，实际 {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

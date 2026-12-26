@@ -4,6 +4,11 @@
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 
+/// 原子写文件（经核心共享 win_util；插件只经平台门面调用，不直接依赖核心内部工具模块）。
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+    crate::win_util::atomic_write_bytes(path, data)
+}
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
@@ -335,7 +340,7 @@ struct AdlPmLog {
 
 type AdlAlloc = unsafe extern "C" fn(i32) -> *mut std::ffi::c_void;
 type FnAdlCreate = unsafe extern "C" fn(AdlAlloc, i32, *mut *mut std::ffi::c_void) -> i32;
-type FnAdlDestroy = unsafe extern "C" fn(*mut *mut std::ffi::c_void) -> i32;
+type FnAdlDestroy = unsafe extern "C" fn(*mut std::ffi::c_void) -> i32;
 type FnAdlNum = unsafe extern "C" fn(*mut std::ffi::c_void, *mut i32) -> i32;
 type FnAdlActive = unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut i32) -> i32;
 type FnAdlPm = unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut AdlPmLog) -> i32;
@@ -363,8 +368,10 @@ impl Drop for AdlClock {
     fn drop(&mut self) {
         unsafe {
             if let Some(d) = self.destroy {
-                if !self.ctx.is_null() {
-                    let _ = d(&mut self.ctx);
+                let ctx = self.ctx;
+                if !ctx.is_null() {
+                    self.ctx = std::ptr::null_mut();
+                    let _ = d(ctx);
                 }
             }
             if !self.lib.is_invalid() {
@@ -410,10 +417,10 @@ impl AdlClock {
             let _ = FreeLibrary(lib);
             return None;
         }
-        let cleanup = |mut c: *mut std::ffi::c_void| {
+        let cleanup = |c: *mut std::ffi::c_void| {
             if let Some(d) = destroy {
                 if !c.is_null() {
-                    let _ = d(&mut c);
+                    let _ = d(c);
                 }
             }
             let _ = FreeLibrary(lib);
@@ -505,4 +512,301 @@ pub fn open_in_notepad(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// 读取本机“应用和功能”卸载项的 DisplayName 列表（只读；idle_shutdown 扫描已安装 Agent 用）。
+pub fn uninstall_display_names() -> Vec<String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
+    };
+
+    let mut names = Vec::new();
+    let targets: [(HKEY, PCWSTR); 3] = [
+        (
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
+        ),
+    ];
+
+    unsafe {
+        for (root, sub) in targets {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(root, sub, Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                continue;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut key_buf = [0u16; 256];
+                let rc = RegEnumKeyW(hkey, idx, Some(&mut key_buf));
+                if rc != ERROR_SUCCESS {
+                    break;
+                }
+                idx += 1;
+                let mut val_buf = [0u16; 256];
+                let mut bytes = (val_buf.len() * 2) as u32;
+                let vrc = RegGetValueW(
+                    hkey,
+                    PCWSTR::from_raw(key_buf.as_ptr()),
+                    w!("DisplayName"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(val_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    Some(&mut bytes),
+                );
+                if vrc == ERROR_SUCCESS && bytes >= 2 {
+                    let chars = (bytes as usize / 2).saturating_sub(1);
+                    let s = String::from_utf16_lossy(&val_buf[..chars]);
+                    if !s.trim().is_empty() {
+                        names.push(s);
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    names
+}
+
+/// 当前用户 SID 字符串（如 S-1-5-21-...）；回收站 `$Recycle.Bin\<SID>` 定位用。
+pub fn current_user_sid_string() -> Option<String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+        IsValidSid, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token).ok()?;
+        let _token = HandleGuard(raw_token);
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(raw_token, TokenUser, None, 0, &mut needed);
+        if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            raw_token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .ok()?;
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let psid: PSID = token_user.User.Sid;
+        if psid.0.is_null() || !IsValidSid(psid).as_bool() {
+            return None;
+        }
+        let auth_ptr = GetSidIdentifierAuthority(psid);
+        let sub_cnt_ptr = GetSidSubAuthorityCount(psid);
+        if auth_ptr.is_null() || sub_cnt_ptr.is_null() {
+            return None;
+        }
+        let v = (*auth_ptr).Value;
+        let auth_val = u64::from_be_bytes([0, 0, v[0], v[1], v[2], v[3], v[4], v[5]]);
+        let sub_cnt = *sub_cnt_ptr as u32;
+        let mut out = format!("S-1-{}", auth_val);
+        for i in 0..sub_cnt {
+            let sub_ptr = GetSidSubAuthority(psid, i);
+            if sub_ptr.is_null() {
+                return None;
+            }
+            out.push_str(&format!("-{}", *sub_ptr));
+        }
+        Some(out)
+    }
+}
+
+fn extended_path(p: &Path) -> std::path::PathBuf {
+    let raw = p.as_os_str().to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        return p.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\") {
+        return std::path::PathBuf::from(format!(r"\\?\UNC\{}", rest));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return std::path::PathBuf::from(format!(r"\\?\{}", raw));
+    }
+    p.to_path_buf()
+}
+
+/// 列出各固定盘 `$Recycle.Bin\<SID>`（跳过重解析点目录）。
+pub fn fixed_recycle_dirs_for_sid(sid: &str) -> Vec<std::path::PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetLogicalDriveStringsW, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    const DRIVE_FIXED: u32 = 3;
+    let mut dirs = Vec::new();
+    let len = unsafe { GetLogicalDriveStringsW(None) };
+    if len == 0 {
+        return dirs;
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let got = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) };
+    if got == 0 {
+        return dirs;
+    }
+    for slice in buf[..got as usize].split(|&c| c == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let root_w: Vec<u16> = slice.iter().copied().chain([0]).collect();
+        let dtype = unsafe { GetDriveTypeW(windows::core::PCWSTR::from_raw(root_w.as_ptr())) };
+        if dtype != DRIVE_FIXED {
+            continue;
+        }
+        let root = String::from_utf16_lossy(slice);
+        let candidate = Path::new(&root).join("$Recycle.Bin").join(sid);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.is_dir()
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+            {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+/// 删除单文件/空目录；只读属性时先清属性再重试一次。
+pub fn remove_path_retry(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
+    };
+    let ext = extended_path(path);
+    let run = |p: &Path| {
+        if is_dir {
+            std::fs::remove_dir(p)
+        } else {
+            std::fs::remove_file(p)
+        }
+    };
+    match run(&ext) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let ext_w = wide(&ext.to_string_lossy());
+            unsafe {
+                let _ = SetFileAttributesW(
+                    windows::core::PCWSTR::from_raw(ext_w.as_ptr()),
+                    FILE_ATTRIBUTE_NORMAL,
+                );
+            }
+            run(&ext)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 读取符号链接元数据的 Windows 文件属性位。
+pub fn symlink_file_attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    let ext = extended_path(path);
+    std::fs::symlink_metadata(ext).ok().map(|m| m.file_attributes())
+}
+
+/// 设置文件为普通属性（用于清理只读测试文件）。
+pub fn set_file_attributes_normal(path: &Path) {
+    use windows::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
+    };
+    let ext = extended_path(path);
+    let w = wide(&ext.to_string_lossy());
+    unsafe {
+        let _ = SetFileAttributesW(windows::core::PCWSTR::from_raw(w.as_ptr()), FILE_ATTRIBUTE_NORMAL);
+    }
+}
+
+/// 设置文件只读属性（回收站直删测试用）。
+pub fn set_file_readonly(path: &Path, readonly: bool) {
+    use windows::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    };
+    let ext = extended_path(path);
+    let w = wide(&ext.to_string_lossy());
+    let attr = if readonly {
+        FILE_ATTRIBUTE_READONLY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    unsafe {
+        let _ = SetFileAttributesW(windows::core::PCWSTR::from_raw(w.as_ptr()), attr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adl_destroy_passes_handle_by_value() {
+        use std::sync::atomic::AtomicUsize;
+        static GOT_ARG: AtomicUsize = AtomicUsize::new(0);
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn mock_destroy(ctx: *mut std::ffi::c_void) -> i32 {
+            CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            GOT_ARG.store(ctx as usize, std::sync::atomic::Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn mock_pm(_: *mut std::ffi::c_void, _: i32, _: *mut AdlPmLog) -> i32 {
+            -1
+        }
+        let fake_ctx = 0x1234_5678usize as *mut std::ffi::c_void;
+        let clk = AdlClock {
+            lib: windows::Win32::Foundation::HMODULE(core::ptr::null_mut()),
+            ctx: fake_ctx,
+            destroy: Some(mock_destroy),
+            idx: 0,
+            pm: mock_pm,
+        };
+        drop(clk);
+        assert_eq!(CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(GOT_ARG.load(std::sync::atomic::Ordering::SeqCst), fake_ctx as usize);
+
+        let null_clk = AdlClock {
+            lib: windows::Win32::Foundation::HMODULE(core::ptr::null_mut()),
+            ctx: core::ptr::null_mut(),
+            destroy: Some(mock_destroy),
+            idx: 0,
+            pm: mock_pm,
+        };
+        drop(null_clk);
+        assert_eq!(CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn adl_open_and_drop_twice_no_crash() {
+        for round in 0..2 {
+            if let Some(clk) = AdlClock::open() {
+                let _ = clk.mhz();
+                drop(clk);
+                eprintln!("adl_open_and_drop_twice_no_crash round={} ok", round);
+            }
+        }
+    }
 }

@@ -144,6 +144,8 @@ static RULES: &[(&str, Rule)] = &[
     ("idle_shutdown.idle_min", int_r(5.0, 60.0)),
     ("idle_shutdown.grace_sec", int_r(30.0, 300.0)),
     ("idle_shutdown.require_activity", bool_r()),
+    // 废弃键（idle_shutdown v1.3.0 删了这两个设置项）：Config 布局冻结保留字段，
+    // 校验规则留着，防旧配置里的坏类型把整份 serde 反序列化带崩。
     ("idle_shutdown.watch_doubao", bool_r()),
     ("idle_shutdown.nas_shutdown", bool_r()),
     // ---- Rust 宿主实际读取的其余类型化字段 ----

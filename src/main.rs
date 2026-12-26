@@ -234,7 +234,7 @@ fn build_plugin_metadata(
 ) -> Result<Vec<registry::PluginMeta>, String> {
     let manifests = plugins_loader::manifests(app_dir);
     let defaults = config::Config::production_defaults();
-    let mut metas = registry::parse_manifests(&manifests, &defaults);
+    let mut metas = registry::parse_manifests(&manifests, &defaults, app_dir);
     let cfg_raw: serde_json::Value = std::fs::read_to_string(cfg_path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())

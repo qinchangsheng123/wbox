@@ -279,7 +279,8 @@ impl PopupGuard {
             kids.entry(*ppid).or_default().push(*pid);
         }
 
-        self.path_cache.clear();
+        let alive: HashSet<u32> = parent.keys().copied().collect();
+        self.path_cache.retain(|pid, _| alive.contains(pid));
         let mut hits: Vec<(u32, String, String)> = Vec::new();
         for (pid, exe, _pp) in &rows {
             if *pid <= 4 {
@@ -410,7 +411,8 @@ impl PopupGuard {
             return 0;
         }
 
-        self.path_cache.clear();
+        let alive: HashSet<u32> = wins.iter().map(|w| w.pid).collect();
+        self.path_cache.retain(|pid, _| alive.contains(pid));
         let mut by_pid: HashMap<u32, Vec<&WindowInfo>> = HashMap::new();
         for w in &wins {
             let name = procs.get(&w.pid).cloned().unwrap_or_default();
@@ -501,8 +503,10 @@ impl PopupGuard {
         // 窗口层兜底：宿主被重新拉起时再清一次进程（仅静默未发现，命中查杀正常写日志）
         self.sweep_inner("监视期", procs, game_alive, true, log);
 
-        self.path_cache.clear();
-        for w in enum_windows_info(true) {
+        let wins = enum_windows_info(true);
+        let alive: HashSet<u32> = wins.iter().map(|w| w.pid).collect();
+        self.path_cache.retain(|pid, _| alive.contains(pid));
+        for w in wins {
             if self.baseline.contains(&w.hwnd) || self.handled.contains(&w.hwnd) {
                 continue;
             }
@@ -549,7 +553,6 @@ impl PopupGuard {
             let reason = if hit_proc { "proc" } else { "kw" };
             if self.cfg.observe_only {
                 self.handled.insert(w.hwnd);
-                self.seen += 1;
                 log(&format!(
                     "[观察模式] 本应关闭 {} (pid {}) 标题={:?} 规则={}（未关闭）",
                     name, w.pid, w.title, reason
@@ -576,13 +579,11 @@ impl PopupGuard {
 /// 插件壳：on_session/on_tick 接到 PopupGuard
 pub struct PopupPlugin {
     guard: Option<PopupGuard>,
-    early_seen_game: bool,
 }
 
 pub fn build() -> Box<dyn Plugin> {
     Box::new(PopupPlugin {
         guard: None,
-        early_seen_game: false,
     })
 }
 
@@ -599,7 +600,7 @@ impl Plugin for PopupPlugin {
         "popup"
     }
     fn version(&self) -> &'static str {
-        "1.1.2"
+        "1.1.3"
     }
     fn enabled(&self) -> bool {
         self.guard.as_ref().map(|g| g.cfg.enabled).unwrap_or(false)
@@ -622,10 +623,10 @@ impl Plugin for PopupPlugin {
         match ev {
             SessionEvent::Start => {
                 g.begin_session();
-                self.early_seen_game = true;
             }
             SessionEvent::Resume => {
-                // 宽限期内闪断重进（对齐生产 on_session_resume）：监视继续，不重启
+                // 宽限期内闪断重进：撤销已激活的监视期并拍回会话态，不再继续对空闲桌面查杀
+                g.armed = false;
             }
             SessionEvent::End => {
                 let game_alive = env.session_active;

@@ -13,7 +13,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = (New-Object System.Text.UTF8Encoding($false))
-$Project = 'C:\wbox-rs'
+$Project = Split-Path -Parent $PSScriptRoot
 if (-not $OutRoot) { $OutRoot = Join-Path $Project 'target\dist-release' }
 $OutRoot = [System.IO.Path]::GetFullPath($OutRoot).TrimEnd('\')
 $Dest = Join-Path $OutRoot ("v" + $Version)
@@ -25,7 +25,7 @@ $Plugins = Join-Path $Project 'plugins'
 $Key = Join-Path $Project 'tools\minisign.key'
 $Signer = Join-Path $Project 'tools\minisign_sign.py'
 $VerifyRoot = Join-Path $Project 'target\p9-pack-verify'
-$ScriptVer = 'v1.0.0-rc.13'
+$ScriptVer = 'v1.0.0-rc.14'
 
 function Assert([bool]$ok, [string]$msg) { if (-not $ok) { throw "PRECHECK_FAILED: $msg" } }
 function Pre([string]$tag) { "PRECHECK[$tag] time=$((Get-Date).ToString('o')) version=$Version out=$Dest" }
