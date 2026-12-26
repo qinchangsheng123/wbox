@@ -25,23 +25,37 @@ impl HostGpuSampler for RealGpuSampler {
             (None, None, None, None)
         }
     }
-}
-
-struct RealSingleCounter {
-    #[cfg(feature = "gpu")]
-    inner: super::gpu::SingleCounter,
-}
-
-impl HostSingleCounter for RealSingleCounter {
-    fn value(&mut self) -> Option<f64> {
+    fn set_select(&mut self, s: &str) {
         #[cfg(feature = "gpu")]
         {
-            self.inner.value()
+            self.0.set_select(s);
         }
         #[cfg(not(feature = "gpu"))]
         {
-            None
+            let _ = s;
         }
+    }
+    fn diagnostics(&self) -> String {
+        #[cfg(feature = "gpu")]
+        {
+            self.0.diagnostics()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            String::new()
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+struct RealSingleCounter {
+    inner: super::gpu::SingleCounter,
+}
+
+#[cfg(feature = "gpu")]
+impl HostSingleCounter for RealSingleCounter {
+    fn value(&mut self) -> Option<f64> {
+        self.inner.value()
     }
 }
 
@@ -53,14 +67,34 @@ impl HostAdlClock for RealAdlClock {
     }
 }
 
-struct RealMenu(win_ui::Menu);
+struct RealMenu(std::sync::Arc<std::sync::Mutex<Option<win_ui::Menu>>>);
 
 impl HostMenu for RealMenu {
     fn append_item(&self, label: &str, id: usize, checked: bool) {
-        self.0.append_item(label, id, checked);
+        if let Some(m) = self.0.lock().unwrap().as_ref() {
+            m.append_item(label, id, checked);
+        }
     }
     fn track_popup(&self, hwnd: Hwnd, x: i32, y: i32) {
-        self.0.track_popup(hwnd, x, y);
+        if let Some(m) = self.0.lock().unwrap().as_ref() {
+            m.track_popup(hwnd, x, y);
+        }
+    }
+    fn append_separator(&self) {
+        if let Some(m) = self.0.lock().unwrap().as_ref() {
+            m.append_separator();
+        }
+    }
+    fn append_submenu(&self, label: &str, sub: Box<dyn HostMenu>) {
+        if let Some(sub) = sub.as_any().downcast_ref::<RealMenu>() {
+            let took = sub.0.lock().unwrap().take();
+            if let (Some(sub_m), Some(parent)) = (took, self.0.lock().unwrap().as_ref()) {
+                parent.append_submenu(label, sub_m);
+            }
+        }
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -125,7 +159,7 @@ impl HostApiTrait for RealHostApi {
         }
         #[cfg(not(feature = "gpu"))]
         {
-            Box::new(RealGpuSampler)
+            Box::new(RealGpuSampler())
         }
     }
 
@@ -395,7 +429,10 @@ impl HostApiTrait for RealHostApi {
         win_ui::find_desktop_workerw()
     }
     fn get_message(&self) -> Option<WindowMsg> {
-        win_ui::get_message().map(|m| WindowMsg::new(Box::new(m)))
+        win_ui::get_message().map(|m| {
+            let (message, wparam, lparam) = (m.message(), m.wparam(), m.lparam());
+            WindowMsg::new(Box::new(m), message, wparam, lparam)
+        })
     }
     fn dispatch_message(&self, msg: &WindowMsg) {
         if let Some(m) = msg.inner.downcast_ref::<win_ui::WindowMsg>() {
@@ -453,6 +490,9 @@ impl HostApiTrait for RealHostApi {
         win_ui::text_out(hdc, x, y, text)
     }
     fn menu_popup(&self) -> Option<Box<dyn HostMenu>> {
-        win_ui::Menu::popup().map(|m| Box::new(RealMenu(m)) as Box<dyn HostMenu>)
+        win_ui::Menu::popup().map(|m| {
+            Box::new(RealMenu(std::sync::Arc::new(std::sync::Mutex::new(Some(m)))))
+                as Box<dyn HostMenu>
+        })
     }
 }

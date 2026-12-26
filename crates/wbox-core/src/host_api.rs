@@ -36,11 +36,33 @@ impl WindowClass {
 /// 消息句柄（宿主封装真实 MSG；插件只透传给 dispatch_message）。
 pub struct WindowMsg {
     pub(crate) inner: Box<dyn std::any::Any>,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
 }
 
 impl WindowMsg {
-    pub(crate) fn new(inner: Box<dyn std::any::Any>) -> Self {
-        WindowMsg { inner }
+    pub(crate) fn new(
+        inner: Box<dyn std::any::Any>,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> Self {
+        WindowMsg {
+            inner,
+            message,
+            wparam,
+            lparam,
+        }
+    }
+    pub fn message(&self) -> u32 {
+        self.message
+    }
+    pub fn wparam(&self) -> usize {
+        self.wparam
+    }
+    pub fn lparam(&self) -> isize {
+        self.lparam
     }
 }
 
@@ -102,6 +124,11 @@ pub const INSERT_BOTTOM: isize = -2;
 pub trait HostGpuSampler: Send {
     /// (GPU 占用 %, 显存占用 %, 显存已用字节, 显存总字节)
     fn sample(&mut self) -> (Option<f64>, Option<f64>, Option<u64>, Option<u64>);
+    /// 选卡模式（auto/load/luid:<key>）；仅宿主实现消费。
+    fn set_select(&mut self, _s: &str) {}
+    fn diagnostics(&self) -> String {
+        String::new()
+    }
 }
 
 pub trait HostSingleCounter: Send {
@@ -114,7 +141,10 @@ pub trait HostAdlClock: Send {
 
 pub trait HostMenu {
     fn append_item(&self, label: &str, id: usize, checked: bool);
+    fn append_separator(&self) {}
+    fn append_submenu(&self, _label: &str, _sub: Box<dyn HostMenu>) {}
     fn track_popup(&self, hwnd: Hwnd, x: i32, y: i32);
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 pub trait HostComGuard {}
