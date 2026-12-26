@@ -311,8 +311,17 @@ pub fn stop_guard(base: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 生成诊断包：meta.json + config.json + guard_rs.log + 插件状态，打成 zip 到工作目录
+/// 生成诊断包（仅宿主固定运行态文件；插件私有状态文件清单由调用方传入）。
+#[allow(dead_code)]
 pub fn bundle_diag(base: &std::path::Path) -> Result<String, String> {
+    bundle_diag_with(base, &[])
+}
+
+/// 生成诊断包：meta.json + 宿主运行态/日志 + 调用方传入的插件私有 data 文件清单。
+pub fn bundle_diag_with(
+    base: &std::path::Path,
+    plugin_data_files: &[&str],
+) -> Result<String, String> {
     let stamp = local_stamp();
     let out = base.join(format!("wbox-rs-diag-{}.zip", stamp));
     let tmp = base.join(format!("wbox-rs-diag-{}.zip.tmp", stamp));
@@ -332,17 +341,15 @@ pub fn bundle_diag(base: &std::path::Path) -> Result<String, String> {
             files.push((name.to_string(), data));
         }
     }
-    // R11/UI-B3：守护把 plugins_state.json 等运行态文件落在 data\ 子目录，必须一并打入诊断包
+    // 守护固定运行态文件在 data\ 子目录；插件私有状态文件名由调用方参数化传入
     let data_dir = base.join("data");
-    for name in [
-        "plugins_state.json",
-        "config_issues.json",
-        "hud.json",
-        "ace_decisions.json",
-        "ace_state.json",
-        "ace_recovery.json",
-        "local_ai_ready.json",
-    ] {
+    let mut data_names: Vec<&str> = vec!["plugins_state.json", "config_issues.json"];
+    for name in plugin_data_files {
+        if !data_names.contains(name) {
+            data_names.push(name);
+        }
+    }
+    for name in data_names {
         if let Ok(data) = std::fs::read(data_dir.join(name)) {
             files.push((format!("data/{}", name), data));
         }
@@ -451,10 +458,10 @@ mod tests {
             std::fs::write(dir.join(name), format!("{}", name)).unwrap();
         }
         std::fs::create_dir_all(dir.join("data")).unwrap();
-        for name in ["plugins_state.json", "config_issues.json", "hud.json"] {
+        for name in ["plugins_state.json", "config_issues.json", "plugin_a.json", "plugin_b.json"] {
             std::fs::write(dir.join("data").join(name), format!("data-{}", name)).unwrap();
         }
-        let path = bundle_diag(&dir).unwrap();
+        let path = bundle_diag_with(&dir, &["plugin_a.json", "plugin_b.json"]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let mut zip = zip::ZipArchive::new(file).unwrap();
         let names: Vec<String> = (0..zip.len())
@@ -462,7 +469,8 @@ mod tests {
             .collect();
         for required in [
             "meta.json", "config.json", "config_issues.json", "plugins_state.json",
-            "data/plugins_state.json", "data/config_issues.json", "data/hud.json",
+            "data/plugins_state.json", "data/config_issues.json",
+            "data/plugin_a.json", "data/plugin_b.json",
             "guard_rs.log", "guard_rs.log.1", "guard_rs.log.2", "guard_rs.log.3",
             "crash-20261215-000000-000.log",
         ] {

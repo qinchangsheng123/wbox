@@ -1,8 +1,6 @@
 // 四道闸门状态机：与 WBOX v2.18.2 常量对齐（Grace 180 / AceAge 300 / 静默 30 / Cooldown 600，每 60s 判定）
 // 语义来源：AfterburnerGuard 项目卡片 L2「四道闸门（全满足才 CLEAN）」
 
-use std::path::Path;
-
 pub const GRACE_SEC: u64 = 180;
 pub const ACE_AGE_MIN_SEC: u64 = 300;
 pub const QUIET_SEC: u64 = 30;
@@ -27,7 +25,7 @@ pub struct GateInput {
     pub ace_age_sec: Option<u64>,
     /// observe() 后静默秒数；None = 未观测
     pub quiet_sec: Option<u64>,
-    /// 冷却剩余秒数（ace_state.json 落盘恢复）
+    /// 冷却剩余秒数（由调用方注入的冷却状态参数算出）
     pub cooldown_left_sec: u64,
 }
 
@@ -159,50 +157,20 @@ pub fn cooldown_left_from_ts(last: f64, now: f64, cooldown_sec: u64) -> u64 {
     if remain <= 0.0 { 0 } else { remain.ceil() as u64 }
 }
 
-/// 闸门 4 的剩余冷却：经平台状态抽象（P0-1）注入最近清理时间戳，核心规则层不直接读文件。
-pub fn cooldown_left_sec_with(
-    source: &dyn crate::platform::AceStateSource,
-    app_dir: &Path,
-    cooldown_sec: u64,
-) -> u64 {
-    let last = source.last_clean_ts(app_dir).unwrap_or(0.0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    cooldown_left_from_ts(last, now, cooldown_sec)
-}
-
-/// 兼容入口：使用平台默认状态来源；宿主可通过 `cooldown_left_sec_with` 注入自有状态。
-pub fn cooldown_left_sec(app_dir: &Path, cooldown_sec: u64) -> u64 {
-    cooldown_left_sec_with(crate::platform::default_ace_state_source(), app_dir, cooldown_sec)
+/// 闸门 4 的剩余冷却（P1-1）：纯规则函数，最近清理时间戳由宿主/调用方注入，
+/// 核心闸门模块不直接读取插件私有状态文件。
+pub fn cooldown_left_sec(last_clean_ts: Option<f64>, now_secs: f64, cooldown_sec: u64) -> u64 {
+    cooldown_left_from_ts(last_clean_ts.unwrap_or(0.0), now_secs, cooldown_sec)
 }
 
 #[cfg(test)]
 mod platform_mock_tests {
     use super::*;
 
-    struct MockAceStateSource(Option<f64>);
-
-    impl crate::platform::AceStateSource for MockAceStateSource {
-        fn last_clean_ts(&self, _app_dir: &Path) -> Option<f64> {
-            self.0
-        }
-    }
-
     #[test]
-    fn cooldown_rules_use_in_memory_platform_state() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let mock = MockAceStateSource(Some(now - 10.0));
-        let left = cooldown_left_sec_with(&mock, Path::new("unused"), 600);
-        assert!(left > 0 && left <= 600, "冷却剩余应落在 (0,600]：{}", left);
-        assert_eq!(
-            cooldown_left_sec_with(&MockAceStateSource(None), Path::new("unused"), 600),
-            0
-        );
+    fn cooldown_rules_use_injected_state_only() {
+        assert_eq!(cooldown_left_sec(Some(1000.0), 1010.0, 600), 590);
+        assert_eq!(cooldown_left_sec(None, 1010.0, 600), 0);
         assert_eq!(cooldown_left_from_ts(1000.0, 1010.0, 600), 590);
         assert_eq!(cooldown_left_from_ts(1000.0, 1600.0, 600), 0);
         assert_eq!(cooldown_left_from_ts(2000.0, 1000.0, 600), 600);

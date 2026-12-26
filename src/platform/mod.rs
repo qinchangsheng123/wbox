@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod state;
+
 /// 守护可能写入的核心日志文件名（面板只经 platform 探测，不直接拼路径）。
 pub const CORE_LOG_FILE: &str = "guard_rs.log";
 

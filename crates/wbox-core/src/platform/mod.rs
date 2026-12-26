@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 pub mod daemon;
 pub mod proc_win;
-pub mod state;
 pub mod throttle;
 pub mod win_sys;
 pub mod win_ui;
@@ -22,8 +21,6 @@ pub mod gpu;
 pub mod sysinfo;
 #[cfg(feature = "wmi")]
 pub mod wmi_events;
-
-pub use state::{default_ace_state_source, AceStateSource};
 
 // ---------------- 进程快照平台抽象 ----------------
 

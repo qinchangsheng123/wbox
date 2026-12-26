@@ -31,21 +31,6 @@ use wbox_core::plugin::{SessionEvent, TickEnv};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-/// P10/v0.9.14：读 idle_shutdown 关机失败告警（shutdown_alert.tmp）。
-/// 1 小时内有效 → (degraded=true, 累计失败次数)；读不到/过期/损坏 = 无告警。
-/// 不改 Plugin trait（跨 DLL vtable 冻结，见 §13.4/§15），走文件侧通道点亮面板红点。
-fn read_shutdown_alert(path: &std::path::Path) -> (bool, u64) {
-    let Ok(text) = std::fs::read_to_string(path) else { return (false, 0) };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return (false, 0) };
-    let ts = v["ts"].as_u64().unwrap_or(0);
-    let count = v["count"].as_u64().unwrap_or(1);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if now.saturating_sub(ts) < 3600 { (true, count.max(1)) } else { (false, 0) }
-}
-
 /// SystemTime 秒 → UTC ISO-8601（config_issues.json 的 checked_at，避免引入日期库）
 fn iso_utc(secs: u64) -> String {
     let days = (secs / 86400) as i64;
@@ -297,7 +282,10 @@ fn dispatch_daemon_json(
             Ok(serde_json::json!({"ok": true}))
         }
         "diag_export" => {
-            let path = guardctl::bundle_diag(&ctx.app_dir)?;
+            let path = guardctl::bundle_diag_with(
+                &ctx.app_dir,
+                crate::platform::state::plugin_state_files(),
+            )?;
             Ok(serde_json::json!({"ok": true, "path": path}))
         }
         "plugin_list" => {
@@ -559,7 +547,7 @@ fn cmd_events() -> Result<(), String> {
 /// C20：生成诊断包并输出 zip 路径（复用 guardctl::bundle_diag）。
 fn cmd_diag() -> Result<(), String> {
     let app_dir = std::env::current_dir().unwrap_or_default();
-    let path = guardctl::bundle_diag(&app_dir)?;
+    let path = guardctl::bundle_diag_with(&app_dir, crate::platform::state::plugin_state_files())?;
     println!("{}", path);
     Ok(())
 }
@@ -743,7 +731,8 @@ fn cmd_run() -> Result<(), String> {
         let status_reply = move || {
                 let (on, total, degraded, errors) =
                     *counts.lock().unwrap_or_else(|e| e.into_inner());
-                let (alert_on, alert_errors) = read_shutdown_alert(&alert_path);
+                let (alert_on, alert_errors) =
+                    crate::platform::state::read_shutdown_alert(&alert_path);
                 serde_json::json!({
                     "wmi": wmi.load(std::sync::atomic::Ordering::SeqCst),
                     "on": on,
@@ -1158,8 +1147,11 @@ fn cmd_run() -> Result<(), String> {
                 // 从未见过更新组件 = 本来就静默（与生产「更新退出后静默 30s」同义）
                 None => Some(u64::MAX),
             };
-            let cooldown_left_sec =
-                wbox_core::gates::cooldown_left_sec(&app_dir_run, cfg.ace_cleanup.cooldown_sec);
+            let cooldown_left_sec = wbox_core::gates::cooldown_left_sec(
+                crate::platform::state::ace_last_clean_ts(&app_dir_run),
+                crate::platform::state::now_secs_f64(),
+                cfg.ace_cleanup.cooldown_sec,
+            );
             let now_epoch = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -1254,10 +1246,8 @@ fn cmd_run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        dispatch_daemon_json, install_crash_hook, read_shutdown_alert, run_probe_with_timeout,
-        DaemonCtx,
-    };
+    use super::{dispatch_daemon_json, install_crash_hook, run_probe_with_timeout, DaemonCtx};
+    use crate::platform::state::read_shutdown_alert;
     use serde_json::json;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
