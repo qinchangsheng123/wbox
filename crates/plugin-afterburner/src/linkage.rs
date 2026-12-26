@@ -10,7 +10,9 @@
 
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use wbox_core::config::{Config, LinkageConf};
+use wbox_core::host_api::{HostHandle, NullHost};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct LinkageSpec {
@@ -47,6 +49,7 @@ pub struct Linkage {
     close_wait_until: Option<Instant>,
     close_stage: CloseStage,
     last_launch_fail: Option<Instant>,
+    host: HostHandle,
 }
 
 /// 拉起后等待目标进程出现的超时（秒）；生产版靠「会话中目标不在跑就重试」达到同等效果
@@ -68,6 +71,7 @@ impl Linkage {
             close_wait_until: None,
             close_stage: CloseStage::None,
             last_launch_fail: None,
+            host: Arc::new(NullHost),
         }
     }
 
@@ -146,7 +150,7 @@ impl Linkage {
                 return;
             }
         }
-        match wbox_core::platform::proc_win::launch(&self.conf.path, &self.conf.args) {
+        match self.host.proc_launch(&self.conf.path, &self.conf.args) {
             Ok(pid) => {
                 env.log.write(
                     self.spec.id,
@@ -178,11 +182,11 @@ impl Linkage {
             .collect()
     }
 
-    fn pid_matches_created(pid: u32, expected: Option<u64>) -> bool {
+    fn pid_matches_created(&self, pid: u32, expected: Option<u64>) -> bool {
         let Some(want) = expected else {
             return false;
         };
-        let Some(have) = wbox_core::platform::proc_win::created_sec(pid) else {
+        let Some(have) = self.host.proc_created_sec(pid) else {
             return false;
         };
         have.abs_diff(want) <= 2
@@ -213,6 +217,10 @@ impl Plugin for Linkage {
         self.conf.enabled
     }
 
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
+    }
+
     fn on_config(&mut self, cfg: &Config) {
         let mut conf = cfg.linkage(self.spec.id).clone();
         // afterburner 的家族开关还受 spec 约束（gamepp spec 关掉家族管理）
@@ -241,13 +249,13 @@ impl Plugin for Linkage {
         }
         if let CloseStage::WmCloseSent { family, .. } = &self.close_stage {
             for (pid, created) in family {
-                if Self::pid_matches_created(*pid, *created) {
+                if self.pid_matches_created(*pid, *created) {
                     pids.push(*pid);
                 }
             }
         }
         if !pids.is_empty() {
-            let fc = wbox_core::platform::proc_win::close_windows_of_pids(&pids);
+            let fc = self.host.proc_close_windows_of_pids(&pids);
             log(&format!("守护退出收尾：向 {} 发送 WM_CLOSE x{}", self.pname(), fc));
         }
         self.reset_session_state();
@@ -390,7 +398,7 @@ impl Plugin for Linkage {
                 for (pid, _) in &family {
                     pids.push(*pid);
                 }
-                let fc = wbox_core::platform::proc_win::close_windows_of_pids(&pids);
+                let fc = self.host.proc_close_windows_of_pids(&pids);
                 env.log.write(
                     self.spec.id,
                     &format!("WM_CLOSE x{}（family {} 个）", fc, family.len()),
@@ -406,12 +414,12 @@ impl Plugin for Linkage {
                 let mut killed = 0usize;
                 if self.conf.force_close {
                     if let Some(o) = &self.owned {
-                        if Self::pid_matches_created(o.pid, o.created) && wbox_core::platform::proc_win::terminate(o.pid) {
+                        if self.pid_matches_created(o.pid, o.created) && self.host.proc_terminate(o.pid) {
                             killed += 1;
                         }
                     }
                     for (pid, created) in family {
-                        if Self::pid_matches_created(*pid, *created) && wbox_core::platform::proc_win::terminate(*pid) {
+                        if self.pid_matches_created(*pid, *created) && self.host.proc_terminate(*pid) {
                             killed += 1;
                         }
                     }
@@ -428,6 +436,18 @@ impl Plugin for Linkage {
 mod tests {
     use super::*;
     use wbox_core::procs::{ProcEntry, ProcSnapshot};
+    use wbox_core::host_api::HostApi;
+
+    struct MockHost {
+        closed: std::sync::Mutex<Vec<Vec<u32>>>,
+    }
+
+    impl HostApi for MockHost {
+        fn proc_close_windows_of_pids(&self, pids: &[u32]) -> usize {
+            self.closed.lock().unwrap().push(pids.to_vec());
+            pids.len()
+        }
+    }
 
     fn ab(pid: u32, created: u64) -> ProcEntry {
         ProcEntry {
@@ -445,6 +465,10 @@ mod tests {
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
+        let mock = Arc::new(MockHost {
+            closed: std::sync::Mutex::new(Vec::new()),
+        });
+        lk.bind_host(mock.clone());
         let mut cfg = Config::default();
         cfg.afterburner.enabled = true;
         lk.on_config(&cfg);
@@ -458,6 +482,11 @@ mod tests {
         assert!(lk.owned.is_none());
         assert!(matches!(lk.close_stage, CloseStage::None));
         assert!(!logs.lock().unwrap().is_empty());
+        assert_eq!(
+            *mock.closed.lock().unwrap(),
+            vec![vec![999_991]],
+            "退出收尾必须经 HostApi 回调发送 WM_CLOSE"
+        );
     }
 
     #[test]

@@ -8,11 +8,10 @@
 //   - 观察模式只判定只记录
 
 use wbox_core::config::PopupConf;
-use wbox_core::platform::proc_win::{
-    close_hwnd, enum_windows_info, proc_rows_ppid, process_path, terminate, WindowInfo,
-};
+use wbox_core::host_api::{HostHandle, NullHost, WindowInfo};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 进程树里可能混进来的系统进程，一律不碰（宁可漏杀，不可误杀）
@@ -172,6 +171,7 @@ pub struct PopupGuard {
     early_failed: HashSet<isize>,
     kill_fail_logged: HashMap<(u32, String, Option<u64>), u64>,
     path_cache: HashMap<u32, String>,
+    host: HostHandle,
 }
 
 impl PopupGuard {
@@ -195,7 +195,12 @@ impl PopupGuard {
             early_failed: HashSet::new(),
             kill_fail_logged: HashMap::new(),
             path_cache: HashMap::new(),
+            host: Arc::new(NullHost),
         }
+    }
+
+    fn set_host(&mut self, host: HostHandle) {
+        self.host = host;
     }
 
     fn begin_session(&mut self) {
@@ -235,7 +240,8 @@ impl PopupGuard {
         if !game_alive {
             self.sweep("游戏退出", procs, game_alive, log);
         }
-        self.baseline = enum_windows_info(true).iter().map(|w| w.hwnd).collect();
+        let host = self.host.clone();
+        self.baseline = host.proc_enum_windows_info(true).iter().map(|w| w.hwnd).collect();
         log(&format!(
             "弹窗监视开始：基线 {} 个窗口，往后 {} 秒内出现的新窗口才处理（本局提前拦截 {} 次）",
             self.baseline.len(),
@@ -266,7 +272,8 @@ impl PopupGuard {
         if !self.cfg.enabled || !self.cfg.kill_tree || game_alive {
             return 0;
         }
-        let rows = proc_rows_ppid();
+        let host = self.host.clone();
+        let rows = host.proc_rows_ppid();
         if rows.is_empty() {
             return 0;
         }
@@ -334,7 +341,7 @@ impl PopupGuard {
                 order.push(p);
             }
             walk(*pid, &kids, &mut visited, &mut order, 0);
-            let born = wbox_core::platform::proc_win::created_sec(*pid);
+            let born = host.proc_created_sec(*pid);
             let mut sub_ok = 0;
             for p in &order[..order.len().saturating_sub(1)] {
                 let sub_name = exe_of.get(p).cloned().unwrap_or_default().to_lowercase();
@@ -343,13 +350,13 @@ impl PopupGuard {
                 }
                 // ppid 复用保护：比宿主还老的进程不是它拉起来的
                 if let Some(b) = born {
-                    if let Some(cb) = wbox_core::platform::proc_win::created_sec(*p) {
+                    if let Some(cb) = host.proc_created_sec(*p) {
                         if cb + 1 < b {
                             continue;
                         }
                     }
                 }
-                if terminate(*p) {
+                if host.proc_terminate(*p) {
                     sub_ok += 1;
                 }
             }
@@ -357,7 +364,7 @@ impl PopupGuard {
             if let Some(root) = order.last() {
                 let rn = exe_of.get(root).cloned().unwrap_or_default().to_lowercase();
                 if !NEVER_KILL.contains(&rn.as_str()) {
-                    root_ok = terminate(*root);
+                    root_ok = host.proc_terminate(*root);
                 }
             }
             if root_ok || sub_ok > 0 {
@@ -387,7 +394,7 @@ impl PopupGuard {
         if let Some(p) = self.path_cache.get(&pid) {
             return p.clone();
         }
-        let p = process_path(pid);
+        let p = self.host.proc_process_path(pid);
         self.path_cache.insert(pid, p.clone());
         p
     }
@@ -401,7 +408,8 @@ impl PopupGuard {
         if !self.cfg.enabled || !self.cfg.early_close_enabled {
             return 0;
         }
-        let wins = enum_windows_info(true);
+        let host = self.host.clone();
+        let wins = host.proc_enum_windows_info(true);
         let visible: HashSet<isize> = wins.iter().map(|w| w.hwnd).collect();
         // 窗口消失后允许同一 hwnd 复用重新计数
         self.early_attempts.retain(|h, _| visible.contains(h));
@@ -462,7 +470,7 @@ impl PopupGuard {
                     continue;
                 }
                 self.early_attempts.insert(w.hwnd, tried + 1);
-                if close_hwnd(w.hwnd) {
+                if host.proc_close_hwnd(w.hwnd) {
                     done += 1;
                     self.session_early += 1;
                     if !self.early_logged.contains(&w.hwnd) {
@@ -503,7 +511,8 @@ impl PopupGuard {
         // 窗口层兜底：宿主被重新拉起时再清一次进程（仅静默未发现，命中查杀正常写日志）
         self.sweep_inner("监视期", procs, game_alive, true, log);
 
-        let wins = enum_windows_info(true);
+        let host = self.host.clone();
+        let wins = host.proc_enum_windows_info(true);
         let alive: HashSet<u32> = wins.iter().map(|w| w.pid).collect();
         self.path_cache.retain(|pid, _| alive.contains(pid));
         for w in wins {
@@ -559,7 +568,7 @@ impl PopupGuard {
                 ));
                 continue;
             }
-            if close_hwnd(w.hwnd) {
+            if host.proc_close_hwnd(w.hwnd) {
                 self.handled.insert(w.hwnd);
                 self.closed += 1;
                 log(&format!(
@@ -579,11 +588,13 @@ impl PopupGuard {
 /// 插件壳：on_session/on_tick 接到 PopupGuard
 pub struct PopupPlugin {
     guard: Option<PopupGuard>,
+    host: HostHandle,
 }
 
 pub fn build() -> Box<dyn Plugin> {
     Box::new(PopupPlugin {
         guard: None,
+        host: Arc::new(NullHost),
     })
 }
 
@@ -606,9 +617,18 @@ impl Plugin for PopupPlugin {
         self.guard.as_ref().map(|g| g.cfg.enabled).unwrap_or(false)
     }
 
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
+        if let Some(g) = self.guard.as_mut() {
+            g.set_host(self.host.clone());
+        }
+    }
+
     fn on_config(&mut self, cfg: &wbox_core::config::Config) {
         if self.guard.is_none() {
-            self.guard = Some(PopupGuard::new(cfg.popup_guard.clone()));
+            let mut guard = PopupGuard::new(cfg.popup_guard.clone());
+            guard.set_host(self.host.clone());
+            self.guard = Some(guard);
         } else if let Some(g) = self.guard.as_mut() {
             g.update_cfg(cfg.popup_guard.clone());
         }
@@ -661,6 +681,34 @@ impl Plugin for PopupPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wbox_core::host_api::HostApi;
+
+    struct MockHost {
+        terminated: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl HostApi for MockHost {
+        fn proc_rows_ppid(&self) -> Vec<(u32, String, u32)> {
+            vec![(100, "clientbrowser.exe".to_string(), 1)]
+        }
+        fn proc_process_path(&self, pid: u32) -> String {
+            if pid == 100 {
+                r"C:\Games\x\clientbrowser2\ClientBrowser.exe".to_string()
+            } else {
+                String::new()
+            }
+        }
+        fn proc_created_sec(&self, pid: u32) -> Option<u64> {
+            if pid == 100 { Some(1000) } else { None }
+        }
+        fn proc_terminate(&self, pid: u32) -> bool {
+            self.terminated.lock().unwrap().push(pid);
+            true
+        }
+        fn proc_close_hwnd(&self, _hwnd: isize) -> bool {
+            false
+        }
+    }
 
     fn rules() -> Rules {
         Rules::from_cfg(&PopupConf::default())
@@ -744,5 +792,21 @@ mod tests {
         assert_eq!(g.until, 12345);
         assert!(g.baseline.contains(&77));
         assert!(g.handled.contains(&88));
+    }
+
+    #[test]
+    fn sweep_uses_injected_host_callbacks() {
+        let mut g = PopupGuard::new(PopupConf::default());
+        let mock = Arc::new(MockHost {
+            terminated: std::sync::Mutex::new(Vec::new()),
+        });
+        g.set_host(mock.clone());
+        let n = g.sweep("单测", &HashMap::new(), false, &|_| {});
+        assert_eq!(n, 1, "命中规则后应结束宿主进程树");
+        assert_eq!(
+            *mock.terminated.lock().unwrap(),
+            vec![100],
+            "结束进程必须经 HostApi 回调执行"
+        );
     }
 }

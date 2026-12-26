@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wbox_core::config::{Config, LocalAiConf};
+use wbox_core::host_api::{HostApi, HostChild, HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::platform::win_sys::{self, atomic_write_bytes};
 
 const EXTERNAL_LOST_STREAK: u32 = 3;
 const READY_NAME: &str = "local_ai_ready.json";
@@ -34,7 +34,7 @@ pub enum St {
 
 pub struct Inner {
     pub state: Mutex<St>,
-    pub child: Mutex<Option<std::process::Child>>,
+    pub child: Mutex<Option<Box<dyn HostChild>>>,
     pub busy: AtomicBool,
     pub healthy: AtomicBool,
     pub probing: AtomicBool,
@@ -44,6 +44,7 @@ pub struct Inner {
     pub idle_since: Mutex<Option<Instant>>,
     pub log: wbox_core::events::EventLog,
     pub cfg: Mutex<LocalAiConf>,
+    pub host: HostHandle,
 }
 
 fn lock_or<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -79,12 +80,14 @@ pub fn build() -> Box<dyn Plugin> {
     Box::new(LocalAiPlugin {
         inner: None,
         pending_cfg: None,
+        host: Arc::new(NullHost),
     })
 }
 
 pub struct LocalAiPlugin {
     inner: Option<Arc<Inner>>,
     pending_cfg: Option<LocalAiConf>,
+    host: HostHandle,
 }
 
 fn now_f() -> f64 {
@@ -200,7 +203,12 @@ fn http_json(port: u16, path: &str, timeout_sec: u64) -> Result<serde_json::Valu
     parse_http_json(&buf)
 }
 
-fn write_ready(cfg: &LocalAiConf, status: &str, extra: &[(&str, serde_json::Value)]) {
+fn write_ready(
+    cfg: &LocalAiConf,
+    status: &str,
+    extra: &[(&str, serde_json::Value)],
+    host: &dyn HostApi,
+) {
     let mut obj = serde_json::json!({"status": status, "at": now_f(), "plugin": "local_ai"});
     if let Some(map) = obj.as_object_mut() {
         for (k, v) in extra {
@@ -211,7 +219,7 @@ fn write_ready(cfg: &LocalAiConf, status: &str, extra: &[(&str, serde_json::Valu
         .parent()
         .unwrap_or(Path::new("."))
         .join(READY_NAME);
-    let _ = atomic_write_bytes(&path, obj.to_string().as_bytes());
+    let _ = host.atomic_write_bytes(&path, obj.to_string().as_bytes());
 }
 
 fn health_ok(cfg: &LocalAiConf) -> bool {
@@ -240,22 +248,29 @@ fn do_start(inner: Arc<Inner>) {
         return;
     }
     if health_ok(&cfg) {
-        write_ready(&cfg, "ready", &[("pid", 0.into()), ("external", true.into())]);
+        write_ready(
+            &cfg,
+            "ready",
+            &[("pid", 0.into()), ("external", true.into())],
+            inner.host.as_ref(),
+        );
         inner.set_state(St::External);
         inner.log("本地 AI 服务已由外部启动，插件只等待请求、不接管关闭");
         return;
     }
-    write_ready(&cfg, "starting", &[]);
+    write_ready(&cfg, "starting", &[], inner.host.as_ref());
     let cold_start = Instant::now();
     let args = server_args(&cfg);
-    let spawned = win_sys::command_hidden_detached(&args[0], &args[1..])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let spawned = inner.host.command_hidden_detached(&args[0], &args[1..]);
     let child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            write_ready(&cfg, "error", &[("error", e.to_string().into())]);
+            write_ready(
+                &cfg,
+                "error",
+                &[("error", e.to_string().into())],
+                inner.host.as_ref(),
+            );
             inner.set_state(St::Error);
             inner.log(&format!("拉起本地 AI 失败：{}", e));
             return;
@@ -292,7 +307,12 @@ fn do_start(inner: Arc<Inner>) {
     }
     if ok {
         inner.set_state(St::Ready);
-        write_ready(&cfg, "ready", &[("pid", pid.into()), ("port", cfg.port.into())]);
+        write_ready(
+            &cfg,
+            "ready",
+            &[("pid", pid.into()), ("port", cfg.port.into())],
+            inner.host.as_ref(),
+        );
         inner.log(&format!(
             "本地 AI 已就绪：pid={}，冷启动 {:.1}s（上下文 {}）",
             pid,
@@ -306,6 +326,7 @@ fn do_start(inner: Arc<Inner>) {
             &cfg,
             "error",
             &[("error", "startup timeout or process exited".into())],
+            inner.host.as_ref(),
         );
         inner.log("本地 AI 启动超时/退出，已终止本次拉起的进程");
     }
@@ -324,18 +345,23 @@ fn do_stop(inner: Arc<Inner>, quick: bool) {
     };
     let cfg = inner.cfg();
     if st == St::External {
-        write_ready(&cfg, "stopped", &[("external", true.into())]);
+        write_ready(
+            &cfg,
+            "stopped",
+            &[("external", true.into())],
+            inner.host.as_ref(),
+        );
     } else if st != St::Error {
         let pid = lock_or(&inner.child).as_ref().map(|c| c.id());
         terminate_own(&inner, quick);
-        write_ready(&cfg, "stopped", &[]);
+        write_ready(&cfg, "stopped", &[], inner.host.as_ref());
         inner.log(&format!(
             "本地 AI 已关闭：pid={}（空闲超时或插件退出）",
             pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
         ));
     } else {
         terminate_own(&inner, true);
-        write_ready(&cfg, "stopped", &[]);
+        write_ready(&cfg, "stopped", &[], inner.host.as_ref());
     }
     inner.set_state(St::Idle);
     inner.busy.store(false, Ordering::SeqCst);
@@ -388,6 +414,10 @@ impl Plugin for LocalAiPlugin {
             .unwrap_or(false)
     }
 
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
+    }
+
     fn on_config(&mut self, cfg: &Config) {
         match self.inner.as_ref() {
             Some(i) => {
@@ -428,6 +458,7 @@ impl Plugin for LocalAiPlugin {
                 idle_since: Mutex::new(None),
                 log: env.log.clone(),
                 cfg: Mutex::new(cfg),
+                host: self.host.clone(),
             }));
         }
         let me = self.inner.as_ref().unwrap();
@@ -477,7 +508,12 @@ impl Plugin for LocalAiPlugin {
             me.busy.store(false, Ordering::SeqCst);
             me.probe_fail.store(0, Ordering::SeqCst);
             *lock_or(&me.idle_since) = None;
-            write_ready(&cfg, "stopped", &[("external", true.into())]);
+            write_ready(
+                &cfg,
+                "stopped",
+                &[("external", true.into())],
+                me.host.as_ref(),
+            );
             me.log("本地 AI 外部服务已消失，回到待命（下次请求会自己拉起）");
         }
 
@@ -485,13 +521,18 @@ impl Plugin for LocalAiPlugin {
             let exited_code = lock_or(&me.child)
                 .as_mut()
                 .and_then(|c| c.try_wait().ok().flatten())
-                .map(|s| s.code().unwrap_or(-1));
+                .map(|code| code);
             if let Some(code) = exited_code {
                 terminate_own(me, true);
                 me.set_state(St::Idle);
                 me.busy.store(false, Ordering::SeqCst);
                 *lock_or(&me.idle_since) = None;
-                write_ready(&cfg, "stopped", &[("exit_code", code.into())]);
+                write_ready(
+                    &cfg,
+                    "stopped",
+                    &[("exit_code", code.into())],
+                    me.host.as_ref(),
+                );
                 me.log(&format!("本地 AI 服务已自行退出（exit={}），回到待命", code));
             }
         }
@@ -529,6 +570,18 @@ impl Plugin for LocalAiPlugin {
 mod tests {
     use super::*;
     use wbox_core::config::LocalAiConf;
+    use wbox_core::host_api::HostApi;
+
+    struct MockHost {
+        writes: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl HostApi for MockHost {
+        fn atomic_write_bytes(&self, path: &Path, _data: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }
+    }
 
     #[test]
     fn signal_parse_valid_and_invalid() {
@@ -581,10 +634,12 @@ mod tests {
             idle_since: Mutex::new(None),
             log: wbox_core::events::EventLog::new(&dir),
             cfg: Mutex::new(lcfg.clone()),
+            host: Arc::new(NullHost),
         });
         let mut plugin = LocalAiPlugin {
             inner: Some(inner.clone()),
             pending_cfg: None,
+            host: Arc::new(NullHost),
         };
         let mut cfg = Config::default();
         cfg.local_ai = lcfg;
@@ -598,6 +653,24 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(inner.state(), St::Idle, "热禁用后 External 状态必须切回 Idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_ready_uses_injected_host_callback() {
+        let dir = std::env::temp_dir().join(format!("wbox-localai-host-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = LocalAiConf::default();
+        cfg.signal_path = dir.join("sig.json").to_string_lossy().into_owned();
+        let mock = MockHost {
+            writes: std::sync::Mutex::new(Vec::new()),
+        };
+        write_ready(&cfg, "ready", &[("pid", 1.into())], &mock);
+        assert_eq!(
+            *mock.writes.lock().unwrap(),
+            vec![dir.join(READY_NAME)],
+            "ready 状态落盘必须经 HostApi 回调"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -628,10 +701,12 @@ mod tests {
             idle_since: Mutex::new(None),
             log: wbox_core::events::EventLog::new(&dir),
             cfg: Mutex::new(lcfg),
+            host: Arc::new(NullHost),
         });
         let mut plugin = LocalAiPlugin {
             inner: Some(inner.clone()),
             pending_cfg: None,
+            host: Arc::new(NullHost),
         };
         let log = wbox_core::events::EventLog::new(&dir);
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };

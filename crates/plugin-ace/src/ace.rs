@@ -4,12 +4,11 @@
 // 限速只改优先级不碰反作弊内部；会话彻底结束后还原；更新期一律不动手。
 
 use wbox_core::config::{AceCleanupConf, AceThrottleConf, Config};
-use wbox_core::platform::proc_win::terminate;
+use wbox_core::host_api::{HostApi, HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::platform::throttle;
-use wbox_core::platform::win_sys::atomic_write_bytes;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_f() -> f64 {
@@ -50,9 +49,9 @@ fn load_last_clean(app_dir: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn save_last_clean(app_dir: &Path, ts: f64) {
+fn save_last_clean(app_dir: &Path, ts: f64, host: &dyn HostApi) {
     let doc = serde_json::json!({ "last_clean_ts": ts, "written_at": now_f() });
-    let _ = atomic_write_bytes(&ace_state_path(app_dir), doc.to_string().as_bytes());
+    let _ = host.atomic_write_bytes(&ace_state_path(app_dir), doc.to_string().as_bytes());
 }
 
 /// 限速快照落盘（对齐生产 v2.2.1 崩溃恢复）：记录 pid + name + created 防 PID 复用误还原。
@@ -60,13 +59,17 @@ fn recovery_path(app_dir: &Path) -> std::path::PathBuf {
     app_dir.join("data").join("ace_recovery.json")
 }
 
-fn save_throttled_snapshot(app_dir: &Path, items: &[(u32, String, Option<u64>)]) {
+fn save_throttled_snapshot(
+    app_dir: &Path,
+    items: &[(u32, String, Option<u64>)],
+    host: &dyn HostApi,
+) {
     let items: Vec<serde_json::Value> = items
         .iter()
         .map(|(pid, name, created)| serde_json::json!({"pid": pid, "name": name, "created": created}))
         .collect();
     let doc = serde_json::json!({ "version": 2, "items": items });
-    let _ = atomic_write_bytes(&recovery_path(app_dir), doc.to_string().as_bytes());
+    let _ = host.atomic_write_bytes(&recovery_path(app_dir), doc.to_string().as_bytes());
 }
 
 /// 读恢复快照；兼容旧版无 created 字段的记录。
@@ -249,6 +252,7 @@ pub struct AcePlugin {
     /// 最近一轮 tick 的 app_dir / log（on_config / on_exit 时使用）
     last_app_dir: Option<PathBuf>,
     last_log: Option<wbox_core::events::EventLog>,
+    host: HostHandle,
 }
 
         pub fn build() -> Box<dyn Plugin> {
@@ -281,6 +285,7 @@ pub struct AcePlugin {
             decision_log_at: 0.0,
             last_app_dir: None,
             last_log: None,
+            host: Arc::new(NullHost),
         })
 }
 
@@ -353,6 +358,7 @@ impl AcePlugin {
         action: &str,
         log: &dyn Fn(&str),
     ) {
+        let host = self.host.clone();
         let now = now_f();
         self.decisions.push(serde_json::json!({
             "ts": now, "kind": "cleanup", "code": code,
@@ -380,7 +386,7 @@ impl AcePlugin {
                 }
             ));
             let doc = serde_json::json!({ "version": 1, "items": self.decisions });
-            let _ = atomic_write_bytes(&decisions_path(app_dir), doc.to_string().as_bytes());
+            let _ = host.atomic_write_bytes(&decisions_path(app_dir), doc.to_string().as_bytes());
         }
     }
 
@@ -393,6 +399,7 @@ impl AcePlugin {
         app_dir: &Path,
         log: &dyn Fn(&str),
     ) {
+        let host = self.host.clone();
         if !self.ace_pending {
             return;
         }
@@ -470,7 +477,7 @@ impl AcePlugin {
                     log,
                 );
                 self.last_clean_at = now_f();
-                save_last_clean(app_dir, self.last_clean_at);
+                save_last_clean(app_dir, self.last_clean_at, host.as_ref());
                 self.ace_pending = false;
                 self.ace_verdict.clear();
             }
@@ -487,6 +494,7 @@ impl AcePlugin {
 
     /// 停服务 + 结束进程（实时重扫 PID，最多 2 轮×500ms）+ 复核。返回是否清空。
     fn run_cleanup(&mut self, log: &dyn Fn(&str)) -> bool {
+        let host = self.host.clone();
         if self.ac.dry_run {
             log(&format!(
                 "ACE 演练模式 (dry_run)：将停止服务 {:?} 并清理进程 {:?}",
@@ -496,7 +504,7 @@ impl AcePlugin {
         }
         // 停服务（services_running 由调用方传入的状态为依据）
         for name in &self.ac.ace_services {
-            match wbox_core::platform::ace::stop_service(name) {
+            match host.ace_stop_service(name) {
                 Ok(note) => log(&format!("ACE 停服务 {}：{}", name, note)),
                 Err(e) => log(&format!("ACE 停服务 {} 失败：{}", name, e)),
             }
@@ -510,7 +518,8 @@ impl AcePlugin {
         let mut total = 0;
         for round in 0..2 {
             // 每轮实时重扫存活 PID，避免复用过期快照并在停服后无需长阻塞
-            let left: Vec<(u32, String)> = wbox_core::platform::proc_win::proc_rows_ppid()
+            let left: Vec<(u32, String)> = host
+                .proc_rows_ppid()
                 .into_iter()
                 .filter(|(_, name, _)| want.contains(name))
                 .map(|(pid, name, _)| (pid, name))
@@ -519,7 +528,7 @@ impl AcePlugin {
                 break;
             }
             for (pid, name) in left {
-                if terminate(pid) {
+                if host.proc_terminate(pid) {
                     total += 1;
                     log(&format!("ACE 已结束 {} (pid {})", name, pid));
                 } else {
@@ -531,8 +540,9 @@ impl AcePlugin {
             }
         }
         // 复核：用服务查询 + 轻量 Win32 ToolHelp 进程枚举确认残留（无需拉入 sysinfo/pdh）
-        let svc_left = !wbox_core::platform::ace::services_running_all(&self.ac.ace_services).is_empty();
-        let procs_left = wbox_core::platform::proc_win::proc_rows_ppid()
+        let svc_left = !host.ace_services_running_all(&self.ac.ace_services).is_empty();
+        let procs_left = host
+            .proc_rows_ppid()
             .iter()
             .any(|(_, name, _)| want.contains(name));
         if !svc_left && !procs_left {
@@ -562,6 +572,7 @@ impl AcePlugin {
     }
 
     fn restore_all(&mut self, log: &dyn Fn(&str)) -> usize {
+        let host = self.host.clone();
         let mut done = 0;
         let mut failed = 0;
         for pid in self.throttled.clone() {
@@ -570,7 +581,7 @@ impl AcePlugin {
                 .get(&pid)
                 .map(|(n, _)| n.clone())
                 .unwrap_or_default();
-            if throttle::restore_process(pid) {
+            if host.restore_process(pid) {
                 done += 1;
                 log(&format!("已还原 {} (pid {}) 的优先级", name, pid));
             } else {
@@ -583,7 +594,7 @@ impl AcePlugin {
         // 已还原：同步清空崩溃恢复快照（对齐生产 _persist_throttled 空写）
         let app_dir = self.last_app_dir.clone().unwrap_or_default();
         if !app_dir.as_os_str().is_empty() {
-            save_throttled_snapshot(&app_dir, &[]);
+            save_throttled_snapshot(&app_dir, &[], host.as_ref());
         }
         if failed > 0 {
             log(&format!("还原失败 {} 个", failed));
@@ -592,6 +603,7 @@ impl AcePlugin {
     }
 
     fn tick_throttle(&mut self, env: &TickEnv, names: &HashSet<String>, log: &dyn Fn(&str)) {
+        let host = self.host.clone();
         // 崩溃恢复推进（R10/P-B1：空闲态首拍即校对 pid+name+created 后还原）
         if !self.pending_recovery.is_empty() {
             let procs: HashMap<u32, (&str, Option<u64>)> = env
@@ -610,7 +622,7 @@ impl AcePlugin {
                     _ => false,
                 };
                 if matched {
-                    if throttle::restore_process(pid) {
+                    if host.restore_process(pid) {
                         log(&format!(
                             "ACE 限速崩溃恢复：已还原 {} (pid {}) 的优先级",
                             name, pid
@@ -628,7 +640,7 @@ impl AcePlugin {
             }
             if self.pending_recovery.is_empty() {
                 if let Some(app_dir) = &self.last_app_dir {
-                    save_throttled_snapshot(app_dir, &[]);
+                    save_throttled_snapshot(app_dir, &[], host.as_ref());
                 }
             }
         }
@@ -676,7 +688,7 @@ impl AcePlugin {
         if self.throttled.len() != before {
             let app_dir = self.last_app_dir.clone().unwrap_or_default();
             let items = self.snapshot_items();
-            save_throttled_snapshot(&app_dir, &items);
+            save_throttled_snapshot(&app_dir, &items, host.as_ref());
         }
 
         let now = now_f();
@@ -699,7 +711,7 @@ impl AcePlugin {
             if now - first < self.th.delay_sec as f64 {
                 continue;
             }
-            match throttle::throttle_process(e.pid, self.th.io_priority) {
+            match host.throttle_process(e.pid, self.th.io_priority) {
                 Ok(info) => {
                     self.throttle_tried.insert(e.pid);
                     self.throttle_retry.remove(&e.pid);
@@ -709,7 +721,7 @@ impl AcePlugin {
                     log(&format!("ACE 限速: {} (pid {}) → {}", e.name, e.pid, info));
                     let app_dir = self.last_app_dir.clone().unwrap_or_default();
                     let items = self.snapshot_items();
-                    save_throttled_snapshot(&app_dir, &items);
+                    save_throttled_snapshot(&app_dir, &items, host.as_ref());
                 }
                 Err(err) => {
                     // 分级退避 + 熔断：权限失败长退避、进程时序短退避；连续失败达上限本局不再重试
@@ -759,6 +771,10 @@ impl Plugin for AcePlugin {
     }
     fn enabled(&self) -> bool {
         self.ac.enabled || self.th.enabled
+    }
+
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
     }
 
     fn on_config(&mut self, cfg: &Config) {
@@ -863,7 +879,7 @@ impl Plugin for AcePlugin {
                     (e.pid, (e.name.clone(), age))
                 })
                 .collect();
-            let svc = wbox_core::platform::ace::services_running_all(&self.ac.ace_services);
+            let svc = self.host.ace_services_running_all(&self.ac.ace_services);
             self.tick_ace(now, env.session_active, &procs, !svc.is_empty(), env.app_dir, &log);
         }
     }
@@ -872,6 +888,17 @@ impl Plugin for AcePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MockHost {
+        restored: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl HostApi for MockHost {
+        fn restore_process(&self, pid: u32) -> bool {
+            self.restored.lock().unwrap().push(pid);
+            true
+        }
+    }
 
     #[test]
     fn retry_delay_classifies_failure_kind() {
@@ -1073,6 +1100,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wbox-ace-rec-idle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let mock = Arc::new(MockHost {
+            restored: std::sync::Mutex::new(Vec::new()),
+        });
         let mut p = AcePlugin {
             ac: AceCleanupConf::default(),
             th: AceThrottleConf::default(),
@@ -1102,9 +1132,17 @@ mod tests {
             decision_log_at: 0.0,
             last_app_dir: Some(dir.clone()),
             last_log: None,
+            host: mock.clone(),
         };
         let log = wbox_core::events::EventLog::new(&dir);
-        let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
+        let snap = wbox_core::procs::ProcSnapshot {
+            entries: vec![wbox_core::procs::ProcEntry {
+                pid: 999_999,
+                name: "fake_ace.exe".into(),
+                exe: None,
+                start_time_sec: None,
+            }],
+        };
         let env = TickEnv {
             snapshot: &snap,
             log: &log,
@@ -1114,6 +1152,11 @@ mod tests {
         };
         p.tick_throttle(&env, &HashSet::new(), &|_| {});
         assert!(p.pending_recovery.is_empty(), "空闲态必须排空 pending_recovery");
+        assert_eq!(
+            *mock.restored.lock().unwrap(),
+            vec![999_999],
+            "崩溃恢复必须经注入的 HostApi 回调还原"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1151,6 +1194,7 @@ mod tests {
             decision_log_at: 0.0,
             last_app_dir: Some(dir.clone()),
             last_log: None,
+            host: Arc::new(NullHost),
         };
         let log = wbox_core::events::EventLog::new(&dir);
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
@@ -1211,6 +1255,7 @@ mod tests {
             decision_log_at: 0.0,
             last_app_dir: Some(dir.clone()),
             last_log: None,
+            host: Arc::new(NullHost),
         };
         let log = wbox_core::events::EventLog::new(&dir);
         let snap = wbox_core::procs::ProcSnapshot {
