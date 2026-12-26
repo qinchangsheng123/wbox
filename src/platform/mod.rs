@@ -38,7 +38,7 @@ impl Drop for StaGuard {
 /// 守护未运行时的“启动守护”物理边界：未运行的守护无法经命名管道处理启动请求，
 /// 因此面板只能通过这一个平台入口拉起计划任务（内部复用 guardctl::start_guard）。
 pub fn start_guard_when_offline() -> Result<String, String> {
-    crate::guardctl::start_guard()
+    crate::guardctl::start_guard(crate::platform::state::resolve_guard_task())
 }
 
 /// 系统模态确认框（是/否）。仅用于确认类交互，不执行包内代码。

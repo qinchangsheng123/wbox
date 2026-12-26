@@ -266,7 +266,8 @@ fn dispatch_daemon_json(
             Ok(serde_json::json!({"ok": true, "config": config, "issues": issues}))
         }
         "guard_task_state" => {
-            let (exists, autostart) = guardctl::query_task_state()?;
+            let (exists, autostart) =
+                guardctl::query_task_state(crate::platform::state::resolve_guard_task())?;
             Ok(serde_json::json!({"ok": true, "exists": exists, "autostart": autostart}))
         }
         "guard_autostart_set" => {
@@ -274,7 +275,7 @@ fn dispatch_daemon_json(
                 .get("enabled")
                 .and_then(|x| x.as_bool())
                 .ok_or_else(|| "guard_autostart_set 缺少 enabled 布尔值".to_string())?;
-            guardctl::set_autostart(enabled)?;
+            guardctl::set_autostart(crate::platform::state::resolve_guard_task(), enabled)?;
             Ok(serde_json::json!({"ok": true, "enabled": enabled}))
         }
         "guard_stop" => {
@@ -284,6 +285,7 @@ fn dispatch_daemon_json(
         "diag_export" => {
             let path = guardctl::bundle_diag_with(
                 &ctx.app_dir,
+                crate::platform::state::resolve_guard_task(),
                 crate::platform::state::plugin_state_files(),
             )?;
             Ok(serde_json::json!({"ok": true, "path": path}))
@@ -547,7 +549,11 @@ fn cmd_events() -> Result<(), String> {
 /// C20：生成诊断包并输出 zip 路径（复用 guardctl::bundle_diag）。
 fn cmd_diag() -> Result<(), String> {
     let app_dir = std::env::current_dir().unwrap_or_default();
-    let path = guardctl::bundle_diag_with(&app_dir, crate::platform::state::plugin_state_files())?;
+    let path = guardctl::bundle_diag_with(
+        &app_dir,
+        crate::platform::state::resolve_guard_task(),
+        crate::platform::state::plugin_state_files(),
+    )?;
     println!("{}", path);
     Ok(())
 }

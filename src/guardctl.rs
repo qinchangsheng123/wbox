@@ -1,28 +1,5 @@
-// 守护控制：开机自启 / 启停 / 诊断包（对齐生产 panel_state 语义）
-// 默认使用安装器创建的正式计划任务 WBOX-RS；仅当 WBOX-RS 不存在而旧测试任务 WBOX-RS-TEST 存在时兼容回退。
-
-pub const GUARD_TASK: &str = "WBOX-RS";
-pub const LEGACY_TEST_TASK: &str = "WBOX-RS-TEST";
-
-fn pick_guard_task(has_prod: bool, has_test: bool) -> &'static str {
-    if has_prod {
-        GUARD_TASK
-    } else if has_test {
-        LEGACY_TEST_TASK
-    } else {
-        GUARD_TASK
-    }
-}
-
-/// 运行期解析实际守护计划任务名（优先 WBOX-RS，兼容旧测试环境 WBOX-RS-TEST）。
-pub fn resolve_guard_task() -> &'static str {
-    let has_prod = matches!(query_task_state_com(GUARD_TASK), Ok((true, _)));
-    if has_prod {
-        return GUARD_TASK;
-    }
-    let has_test = matches!(query_task_state_com(LEGACY_TEST_TASK), Ok((true, _)));
-    pick_guard_task(has_prod, has_test)
-}
+// 守护控制平台接口（P2-3）：计划任务名与回退策略由宿主显式传入，
+// 本模块不硬编码业务任务名，只提供参数化的任务查询/启停/诊断打包能力。
 
 /// 用 PowerShell 跑一句脚本，返回 (rc, stdout+stderr)。GUI 侧只关心成功与否。
 fn ps_run(script: &str) -> Result<String, String> {
@@ -49,7 +26,7 @@ fn ps_run(script: &str) -> Result<String, String> {
 
 /// C31：原生 COM 直连 TaskScheduler 查询任务存在性与开机自启状态（<2ms，零 powershell.exe 子进程）。
 /// 返回 Ok((exists, autostart_enabled))；仅 COM 异常时返回 Err 供调用方回退 PowerShell。
-fn query_task_state_com(name: &str) -> Result<(bool, bool), String> {
+pub fn query_task_state_com(name: &str) -> Result<(bool, bool), String> {
     use windows::core::{BSTR, HRESULT};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -103,8 +80,7 @@ fn query_task_state_com(name: &str) -> Result<(bool, bool), String> {
 
 /// 一次查询同时返回 (计划任务是否存在, 开机自启触发器是否启用)。
 /// 优先原生 COM（<2ms、无 PowerShell CLR 冷启动争抢）；仅 COM 异常时回退 PowerShell。
-pub fn query_task_state() -> Result<(bool, bool), String> {
-    let task = resolve_guard_task();
+pub fn query_task_state(task: &str) -> Result<(bool, bool), String> {
     match query_task_state_com(task) {
         Ok(v) => Ok(v),
         Err(_) => {
@@ -135,8 +111,7 @@ fn autostart_state_ps(task: &str) -> Result<bool, String> {
 
 /// 计划任务是否存在（设置页自启失效提示用）。Err = 查询失败（调用方重试）
 #[allow(dead_code)]
-pub fn task_exists() -> Result<bool, String> {
-    let task = resolve_guard_task();
+pub fn task_exists(task: &str) -> Result<bool, String> {
     match query_task_state_com(task) {
         Ok((exists, _)) => Ok(exists),
         Err(_) => task_exists_ps(task),
@@ -145,8 +120,7 @@ pub fn task_exists() -> Result<bool, String> {
 
 /// 开机自启是否生效：计划任务存在且触发器 enabled。Err = 查询失败（调用方重试，不缓存假值）
 #[allow(dead_code)]
-pub fn autostart_state() -> Result<bool, String> {
-    let task = resolve_guard_task();
+pub fn autostart_state(task: &str) -> Result<bool, String> {
     match query_task_state_com(task) {
         Ok((_, enabled)) => Ok(enabled),
         Err(_) => autostart_state_ps(task),
@@ -209,8 +183,7 @@ fn set_autostart_com(name: &str, on: bool) -> Result<(), String> {
 }
 
 /// 开/关开机自启：只切触发器（不删任务，保证手动启动仍可用）。优先 COM，失败回退 PowerShell
-pub fn set_autostart(on: bool) -> Result<(), String> {
-    let task = resolve_guard_task();
+pub fn set_autostart(task: &str, on: bool) -> Result<(), String> {
     if set_autostart_com(task, on).is_ok() {
         return Ok(());
     }
@@ -267,10 +240,8 @@ fn start_task_com(name: &str) -> Result<String, String> {
     }
 }
 
-/// 立刻启动守护（计划任务）；任务被禁用时先启用再启动。
-/// 优先 COM，失败回退 PowerShell；目标任务由 resolve_guard_task() 动态解析（优先 WBOX-RS）。
-pub fn start_guard() -> Result<String, String> {
-    let task = resolve_guard_task();
+/// 立刻启动指定计划任务；任务被禁用时先启用再启动。优先 COM，失败回退 PowerShell。
+pub fn start_guard(task: &str) -> Result<String, String> {
     match start_task_com(task) {
         Ok(note) => Ok(note),
         Err(com_err) => start_guard_ps(task).map_err(|ps_err| {
@@ -311,15 +282,10 @@ pub fn stop_guard(base: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 生成诊断包（仅宿主固定运行态文件；插件私有状态文件清单由调用方传入）。
-#[allow(dead_code)]
-pub fn bundle_diag(base: &std::path::Path) -> Result<String, String> {
-    bundle_diag_with(base, &[])
-}
-
-/// 生成诊断包：meta.json + 宿主运行态/日志 + 调用方传入的插件私有 data 文件清单。
+/// 生成诊断包：meta.json + 宿主运行态/日志 + 调用方传入的任务名与插件私有 data 文件清单。
 pub fn bundle_diag_with(
     base: &std::path::Path,
+    task_name: &str,
     plugin_data_files: &[&str],
 ) -> Result<String, String> {
     let stamp = local_stamp();
@@ -329,7 +295,7 @@ pub fn bundle_diag_with(
         "{{\"app\":\"WBOX-rs\",\"version\":\"{}\",\"created\":\"{}\",\"task\":\"{}\"}}",
         env!("CARGO_PKG_VERSION"),
         stamp,
-        resolve_guard_task()
+        task_name
     );
     let mut files: Vec<(String, Vec<u8>)> = vec![("meta.json".into(), meta.into_bytes())];
     // 主日志 + 轮转代（v0.7.12：日志改成多代轮转后，历史在 .1/.2/.3 里，诊断包要一起收）
@@ -404,26 +370,12 @@ fn local_stamp() -> String {
 mod tests {
     use super::*;
 
-    /// 真机灰度：COM 路径必须能把 WBOX-RS-TEST 拉到 Running。
+    /// 真机灰度：COM 路径必须能把宿主解析出的旧测试任务拉到 Running。
     /// 依赖本机计划任务存在（项目约定），不联网、不改任务定义。
     ///
     /// P21/C1：默认跳过，避免每次 `cargo test --workspace` 真拉起
-    /// WBOX-RS-TEST 撞观察窗/污染证据。显式设 `WBOX_ALLOW_LIVE_TASK_TEST=1`
+    /// 旧测试任务撞观察窗/污染证据。显式设 `WBOX_ALLOW_LIVE_TASK_TEST=1`
     /// 才执行真机 COM 启动；门控开启时本用例仍按原断言通过。
-    #[test]
-    fn guard_task_constant_is_wbox_rs() {
-        assert_eq!(GUARD_TASK, "WBOX-RS");
-        assert_eq!(LEGACY_TEST_TASK, "WBOX-RS-TEST");
-    }
-
-    #[test]
-    fn pick_guard_task_prefers_wbox_rs_over_legacy_test() {
-        assert_eq!(pick_guard_task(true, true), "WBOX-RS");
-        assert_eq!(pick_guard_task(true, false), "WBOX-RS");
-        assert_eq!(pick_guard_task(false, true), "WBOX-RS-TEST");
-        assert_eq!(pick_guard_task(false, false), "WBOX-RS");
-    }
-
     #[test]
     fn com_start_task_live() {
         let allow = std::env::var("WBOX_ALLOW_LIVE_TASK_TEST")
@@ -433,7 +385,7 @@ mod tests {
             eprintln!("SKIP com_start_task_live: set WBOX_ALLOW_LIVE_TASK_TEST=1 to run the live COM start");
             return;
         }
-        let r = start_task_com(resolve_guard_task());
+        let r = start_task_com(crate::platform::state::resolve_guard_task());
         assert!(r.is_ok(), "COM 启动路径失败: {:?}", r);
     }
 
@@ -461,7 +413,8 @@ mod tests {
         for name in ["plugins_state.json", "config_issues.json", "plugin_a.json", "plugin_b.json"] {
             std::fs::write(dir.join("data").join(name), format!("data-{}", name)).unwrap();
         }
-        let path = bundle_diag_with(&dir, &["plugin_a.json", "plugin_b.json"]).unwrap();
+        let path =
+            bundle_diag_with(&dir, "TEST-GUARD-TASK", &["plugin_a.json", "plugin_b.json"]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let mut zip = zip::ZipArchive::new(file).unwrap();
         let names: Vec<String> = (0..zip.len())
