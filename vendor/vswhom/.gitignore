@@ -1,6 +1,7 @@
 *
 !*.enc
 !.git*
+!.cargo-checksum.json
 !*.yml
 !*Makefile
 !*.sublime-project

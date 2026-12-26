@@ -1,0 +1,5 @@
+# 离线 vendor 依赖：禁止行尾转换，保证全新检出后文件字节与 .cargo-checksum.json 完全一致。
+vendor/** -text
+# 脚本统一 LF。
+*.sh text eol=lf
+.gitattributes text eol=lf

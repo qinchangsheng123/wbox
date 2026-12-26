@@ -1,11 +1,15 @@
 /target
-# 主程序是交付二进制的 workspace：只提交根 Cargo.lock；vendor/ 等嵌套锁文件仍忽略
+# 主程序只提交根 Cargo.lock；vendor 内嵌套 Cargo.lock 已被 .cargo-checksum.json 收录，
+# 必须随 vendor 一并入库，否则全新 worktree 离线编译会因缺文件校验失败。
 Cargo.lock
 !/Cargo.lock
+!vendor/**/Cargo.lock
 *.log
 *.log.1
 *.log.2
 *.log.3
+# vendor 内二进制夹具/测试数据可能带 .log 后缀且被 .cargo-checksum.json 收录，需随 vendor 入库。
+!vendor/**/*.log
 
 # 运行时状态（守护生成，非源码）
 /data/
