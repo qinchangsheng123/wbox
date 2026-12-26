@@ -11,17 +11,20 @@ pub mod events;
 pub mod game_lib;
 pub mod gates;
 pub mod host_api;
+#[cfg(feature = "platform")]
 pub mod platform;
 pub mod plugin;
 pub mod procs;
 pub mod win_util;
 
-// Phase 2B / P0-1：平台实现统一位于 platform 模块；保留根路径 re-export 兼容既有宿主/插件。
-#[cfg(feature = "ace-service")]
+// Phase 2B / P0-1：平台实现统一位于 platform 模块；仅在宿主 platform feature 下编译。
+#[cfg(all(feature = "platform", feature = "ace-service"))]
 pub use platform::ace;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "platform", feature = "gpu"))]
 pub use platform::gpu;
+#[cfg(feature = "platform")]
 pub use platform::proc_win;
+#[cfg(feature = "platform")]
 pub use platform::throttle;
-#[cfg(feature = "wmi")]
+#[cfg(all(feature = "platform", feature = "wmi"))]
 pub use platform::wmi_events;

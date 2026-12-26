@@ -25,23 +25,9 @@ pub mod wmi_events;
 
 pub use host_api::RealHostApi;
 
-// ---------------- 进程快照平台抽象 ----------------
+// ---------------- 进程快照平台实现 ----------------
 
-use crate::procs::ProcSnapshot;
-
-pub trait ProcSession: Send {
-    fn snapshot(&mut self) -> ProcSnapshot;
-}
-
-pub trait ProcSnapshotProvider: Send + Sync {
-    fn new_session(&self) -> Option<Box<dyn ProcSession>>;
-    fn take(&self) -> ProcSnapshot {
-        match self.new_session() {
-            Some(mut session) => session.snapshot(),
-            None => ProcSnapshot { entries: Vec::new() },
-        }
-    }
-}
+pub use crate::procs::{ProcSession, ProcSnapshotProvider};
 
 #[cfg(not(feature = "sysinfo-procs"))]
 struct EmptyProcProvider;

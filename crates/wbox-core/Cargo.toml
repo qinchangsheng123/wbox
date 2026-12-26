@@ -6,17 +6,19 @@ description = "WBOX 守护内核共享库：配置/事件/进程/GPU/闸门/插�
 license = "MIT"
 
 [features]
-# P3/C38：主程序默认启用全部模块；各 zip 插件按需开启最小 feature，避免静态链入未用的 wmi/sysinfo/winreg/windows-service。
-# Config / Plugin / TickEnv / ProcSnapshot 结构体布局完全不受 feature 影响（ABI 100% 冻结）。
-default = ["wmi", "ace-service", "sysinfo-procs", "game-lib", "gpu"]
-wmi = ["dep:wmi"]
-ace-service = ["dep:windows-service"]
-sysinfo-procs = ["dep:sysinfo"]
-game-lib = ["dep:winreg"]
-gpu = []
+# ABI v3：platform feature 集中封装 Windows 实现；插件只依赖 default-features = false，
+# 编译器强制其无法链接 windows crate 与 platform 模块（HostApi 回调契约见 host_api.rs）。
+# Config / Plugin / TickEnv / ProcSnapshot 结构体布局完全不受 feature 影响（ABI 布局冻结）。
+default = ["platform", "wmi", "ace-service", "sysinfo-procs", "game-lib", "gpu"]
+platform = ["dep:windows"]
+wmi = ["platform", "dep:wmi"]
+ace-service = ["platform", "dep:windows-service"]
+sysinfo-procs = ["platform", "dep:sysinfo"]
+game-lib = ["platform", "dep:winreg"]
+gpu = ["platform"]
 
 [dependencies]
-windows = { version = "0.101", features = [
+windows = { version = "0.101", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

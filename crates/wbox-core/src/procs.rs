@@ -2,7 +2,44 @@
 // 本模块只依赖平台 trait 与数据模型，不直接引用系统采集库或 Windows API。
 // 注意：ProcEntry / ProcSnapshot 是跨 DLL ABI v2 契约，字段与布局冻结。
 
-use crate::platform::{default_process_provider, ProcSession, ProcSnapshotProvider};
+/// 可复用的进程快照会话契约（纯数据/trait，游离于 platform feature 之外）。
+pub trait ProcSession: Send {
+    fn snapshot(&mut self) -> ProcSnapshot;
+}
+
+/// 进程快照提供者契约；插件与 ABI v3 契约面不依赖任何 Windows 实现。
+pub trait ProcSnapshotProvider: Send + Sync {
+    fn new_session(&self) -> Option<Box<dyn ProcSession>>;
+    fn take(&self) -> ProcSnapshot {
+        match self.new_session() {
+            Some(mut session) => session.snapshot(),
+            None => ProcSnapshot { entries: Vec::new() },
+        }
+    }
+}
+
+#[cfg(not(feature = "platform"))]
+struct EmptyProcProvider;
+
+#[cfg(not(feature = "platform"))]
+impl ProcSnapshotProvider for EmptyProcProvider {
+    fn new_session(&self) -> Option<Box<dyn ProcSession>> {
+        None
+    }
+}
+
+/// 默认进程快照提供者：启用 platform 时走平台实现，否则回退空快照。
+pub fn default_process_provider() -> &'static dyn ProcSnapshotProvider {
+    #[cfg(feature = "platform")]
+    {
+        crate::platform::default_process_provider()
+    }
+    #[cfg(not(feature = "platform"))]
+    {
+        static PROVIDER: EmptyProcProvider = EmptyProcProvider;
+        &PROVIDER
+    }
+}
 
 /// 可复用的进程快照会话句柄（内部持有平台会话，不向插件暴露布局）。
 pub struct ProcSystem {

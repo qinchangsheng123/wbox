@@ -23,10 +23,12 @@ pub struct Rect {
 }
 
 /// 窗口类句柄（由宿主创建并持有真实 WindowClass；插件只透传给 create_window）。
+#[allow(dead_code)]
 pub struct WindowClass {
     pub(crate) inner: Box<dyn std::any::Any>,
 }
 
+#[allow(dead_code)]
 impl WindowClass {
     pub(crate) fn new(inner: Box<dyn std::any::Any>) -> Self {
         WindowClass { inner }
@@ -34,6 +36,7 @@ impl WindowClass {
 }
 
 /// 消息句柄（宿主封装真实 MSG；插件只透传给 dispatch_message）。
+#[allow(dead_code)]
 pub struct WindowMsg {
     pub(crate) inner: Box<dyn std::any::Any>,
     message: u32,
@@ -41,6 +44,7 @@ pub struct WindowMsg {
     lparam: isize,
 }
 
+#[allow(dead_code)]
 impl WindowMsg {
     pub(crate) fn new(
         inner: Box<dyn std::any::Any>,
@@ -67,10 +71,12 @@ impl WindowMsg {
 }
 
 /// BeginPaint/EndPaint 令牌（宿主封装真实 PAINTSTRUCT）。
+#[allow(dead_code)]
 pub struct PaintToken {
     pub(crate) inner: Box<dyn std::any::Any>,
 }
 
+#[allow(dead_code)]
 impl PaintToken {
     pub(crate) fn new(inner: Box<dyn std::any::Any>) -> Self {
         PaintToken { inner }
