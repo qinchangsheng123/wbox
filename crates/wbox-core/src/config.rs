@@ -976,6 +976,162 @@ pub fn log_max_kb_from_file(path: &Path) -> Option<u64> {
     Some(kb.clamp(crate::events::LOG_MAX_KB_MIN, crate::events::LOG_MAX_KB_MAX))
 }
 
+/// 受控配置补丁落盘结果：返回校验修正后的完整 JSON 与问题列表。
+#[derive(Debug, Clone)]
+pub struct ConfigPatchOutcome {
+    pub config: serde_json::Value,
+    pub issues: Vec<crate::config_schema::Issue>,
+}
+
+/// SystemTime 秒 → UTC ISO-8601（config_issues.json 的 checked_at，避免引入日期库）。
+fn iso_utc(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// 读取原始 config.json：顶层必须是对象；文件不存在返回空对象；
+/// 损坏/非对象/读取失败一律 fail-closed 报错，调用方不得覆盖原文件。
+pub fn read_config_raw(path: &Path) -> Result<serde_json::Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let v: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("config.json 解析失败: {}", e))?;
+            if !v.is_object() {
+                return Err("config.json 顶层不是 JSON 对象".into());
+            }
+            Ok(v)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(serde_json::Value::Object(serde_json::Map::new()))
+        }
+        Err(e) => Err(format!("读取 config.json 失败: {}", e)),
+    }
+}
+
+/// 统一按 config_schema 校验并修正配置值（在线守护与离线受控写共用同一规则）。
+pub fn validate_config_value(root: &mut serde_json::Value) -> Vec<crate::config_schema::Issue> {
+    let defaults = Config::production_defaults();
+    crate::config_schema::validate(root, &defaults)
+}
+
+/// 读取原始配置并按同一 schema 口径校验（守护 config_get 使用）。
+pub fn load_config_raw_validated(
+    path: &Path,
+) -> Result<(serde_json::Value, Vec<crate::config_schema::Issue>), String> {
+    let mut root = read_config_raw(path)?;
+    let issues = validate_config_value(&mut root);
+    Ok((root, issues))
+}
+
+/// 按路径写入 JSON（中间节点非对象时重建为对象），保留其它未知键。
+pub fn set_config_path(root: &mut serde_json::Value, path: &[String], value: serde_json::Value) {
+    if !root.is_object() {
+        *root = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let mut cur = root;
+    let last = path.len().saturating_sub(1);
+    for (i, key) in path.iter().enumerate() {
+        if i == last {
+            if let Some(map) = cur.as_object_mut() {
+                map.insert(key.clone(), value);
+            }
+            return;
+        }
+        if !cur.is_object() {
+            *cur = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let map = cur.as_object_mut().unwrap();
+        let entry = map
+            .entry(key.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        cur = entry;
+    }
+}
+
+fn validate_patch_path(path: &[String]) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("config_patch path 不能为空".into());
+    }
+    for seg in path {
+        if seg.is_empty() || seg.contains('\0') {
+            return Err("config_patch path 含非法键".into());
+        }
+    }
+    Ok(())
+}
+
+/// 写入/清理 config_issues.json（与守护诊断同格式；原子写）。
+pub fn write_config_issues_file(
+    path: &Path,
+    issues: &[crate::config_schema::Issue],
+    app_version: &str,
+) -> Result<(), String> {
+    if issues.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "version": app_version,
+        "checked_at": iso_utc(now),
+        "items": issues
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    crate::win_util::atomic_write_bytes(path, text.as_bytes())
+}
+
+/// 受控配置补丁核心服务：保留未知键 → 按 config_schema 校验修正 → 原子落盘
+/// → 把 Issue 写入同目录 config_issues.json。在线守护与面板离线回退统一走这里。
+pub fn apply_config_patch(
+    path: &Path,
+    items: &[(Vec<String>, serde_json::Value)],
+    app_version: &str,
+) -> Result<ConfigPatchOutcome, String> {
+    for (key_path, _) in items {
+        validate_patch_path(key_path)?;
+    }
+    let mut root = read_config_raw(path)?;
+    for (key_path, value) in items {
+        set_config_path(&mut root, key_path, value.clone());
+    }
+    let issues = validate_config_value(&mut root);
+    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    crate::win_util::atomic_write_bytes(path, text.as_bytes())?;
+    // 诊断旁路文件落盘失败不推翻已成功原子写入的配置。
+    let _ = write_config_issues_file(&path.with_file_name("config_issues.json"), &issues, app_version);
+    Ok(ConfigPatchOutcome { config: root, issues })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

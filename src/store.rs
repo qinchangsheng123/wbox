@@ -1,7 +1,8 @@
 // 面板只读配置状态 + 命名管道命令适配层（P0-3）。
-// 硬约束：面板不再直接写 config.json——所有配置变更经命名管道命令发给守护，
-// 由守护统一按 config_schema 校验后原子落盘并触发热刷新；未知键由守护侧保留。
-// 面板本地只读快照仅用于绘制，写入成功后 invalidate() 让下一帧重读守护落盘结果。
+// 面板不直接碰文件 IO 或 config_schema 规则：所有配置变更经本模块 config_patch，
+// 优先走命名管道交给守护校验、原子落盘并触发热刷新；仅当明确判定守护未运行/管道
+// 未打开时，才回退到 wbox_core::config::apply_config_patch 核心受控离线写通道。
+// 面板本地只读快照仅用于绘制，写入成功后 invalidate() 让下一帧重读落盘结果。
 
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -93,6 +94,10 @@ fn map_pipe_error(err: &str, action: &str) -> String {
     }
 }
 
+fn pipe_not_connected(err: &str) -> bool {
+    err.contains(crate::pipe::PIPE_OPEN_FAILED)
+}
+
 /// 通用命名管道命令适配：传输失败转为面板可读中文错误；命令级 `ok:false` 转为 Err。
 pub fn daemon_command(pipe_name: &str, request: Value, action: &str) -> Result<Value, String> {
     let reply = crate::pipe::client_json(pipe_name, &request)
@@ -113,18 +118,70 @@ pub fn config_get(pipe_name: &str) -> Result<Value, String> {
     daemon_command(pipe_name, json!({"cmd": "config_get"}), "读取配置")
 }
 
+/// 配置补丁落盘模式：在线由守护落盘，离线由核心受控服务校验后本地落盘。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigPatchMode {
+    AppliedOnline,
+    AppliedOffline,
+}
+
+/// 配置补丁结果：面板据此刷新只读快照并按模式提示用户。
+#[derive(Clone, Debug)]
+pub struct ConfigPatchOutcome {
+    pub mode: ConfigPatchMode,
+    pub notice: Option<String>,
+}
+
+pub const OFFLINE_PATCH_NOTICE: &str =
+    "守护未运行，配置已校验并离线保存，启动守护后生效";
+
 /// 核心配置补丁命令：items = [(["ui_theme"], "light"), ...]。
-/// 守护统一校验、原子落盘并触发配置热刷新；返回守护响应（含 issues 与 validated config）。
-pub fn config_patch(pipe_name: &str, items: &[(&[&str], Value)]) -> Result<Value, String> {
+/// ① 优先发守护 config_patch（统一校验、原子落盘并触发热刷新）；
+/// ② 仅当管道明确未打开（守护未运行）时回退核心受控离线写；
+/// ③ 守护命令级失败、响应超时/非法、配置损坏/IO 失败一律报错不回退、不覆盖原文件。
+pub fn config_patch(
+    pipe_name: &str,
+    cfg_path: &Path,
+    items: &[(&[&str], Value)],
+) -> Result<ConfigPatchOutcome, String> {
     let payload: Vec<Value> = items
         .iter()
         .map(|(path, value)| json!({"path": *path, "value": value}))
         .collect();
-    daemon_command(
-        pipe_name,
-        json!({"cmd": "config_patch", "items": payload}),
-        "修改配置",
-    )
+    let request = json!({"cmd": "config_patch", "items": payload});
+    match crate::pipe::client_json(pipe_name, &request) {
+        Ok(reply) => {
+            if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+                let msg = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("守护命令执行失败");
+                return Err(msg.to_string());
+            }
+            Ok(ConfigPatchOutcome {
+                mode: ConfigPatchMode::AppliedOnline,
+                notice: None,
+            })
+        }
+        Err(err) => {
+            if !pipe_not_connected(&err) {
+                return Err(map_pipe_error(&err, "修改配置"));
+            }
+            let core_items: Vec<(Vec<String>, Value)> = items
+                .iter()
+                .map(|(path, value)| (path.iter().map(|s| s.to_string()).collect(), value.clone()))
+                .collect();
+            wbox_core::config::apply_config_patch(
+                cfg_path,
+                &core_items,
+                env!("CARGO_PKG_VERSION"),
+            )?;
+            Ok(ConfigPatchOutcome {
+                mode: ConfigPatchMode::AppliedOffline,
+                notice: Some(OFFLINE_PATCH_NOTICE.to_string()),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,12 +224,185 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    fn unique_pipe(tag: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(r"\\.\pipe\wbox-rs-store-{}-{}-{}", tag, std::process::id(), nanos)
+    }
+
+    fn temp_cfg_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-rs-gui-store-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn config_patch_without_daemon_reports_not_running() {
-        let pipe = format!(r"\\.\pipe\wbox-rs-store-missing-{}", std::process::id());
-        let err = config_patch(&pipe, &[(&["icon_style"], json!("black"))]).unwrap_err();
-        assert!(err.contains("守护未运行"), "守护未启动时必须明确返回未运行错误: {}", err);
-        assert!(err.contains("修改配置"), "错误应说明动作: {}", err);
+    fn config_patch_prefers_daemon_pipe_when_online() {
+        let pipe = unique_pipe("online");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        crate::pipe::serve_forever_with(&pipe, |_| {}, move |text| {
+            *seen_srv.lock().unwrap() = Some(text.to_string());
+            r#"{"ok":true,"config":{"ui_theme":"light"},"issues":[]}"#.to_string()
+        });
+        let dir = temp_cfg_dir("online");
+        let cfg_path = dir.join("config.json");
+        let original = r#"{"ui_theme":"dark","keep":1}"#;
+        std::fs::write(&cfg_path, original).unwrap();
+
+        let outcome = config_patch(&pipe, &cfg_path, &[(&["ui_theme"], json!("light"))]).unwrap();
+        assert_eq!(outcome.mode, ConfigPatchMode::AppliedOnline);
+        assert!(outcome.notice.is_none());
+
+        let req = seen.lock().unwrap().clone().expect("守护应收到 config_patch 请求");
+        let req: Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(req["cmd"], "config_patch");
+        assert_eq!(req["items"][0]["path"], json!(["ui_theme"]));
+        assert_eq!(req["items"][0]["value"], json!("light"));
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            original,
+            "在线路径必须由守护落盘，store 不得本地改写 config.json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_patch_daemon_command_error_does_not_fallback_or_overwrite() {
+        let pipe = unique_pipe("reject");
+        crate::pipe::serve_forever_with(&pipe, |_| {}, |_| {
+            r#"{"ok":false,"error":"配置校验拒绝"}"#.to_string()
+        });
+        let dir = temp_cfg_dir("reject");
+        let cfg_path = dir.join("config.json");
+        let original = r#"{"ui_theme":"dark"}"#;
+        std::fs::write(&cfg_path, original).unwrap();
+
+        let err = config_patch(&pipe, &cfg_path, &[(&["ui_theme"], json!("light"))]).unwrap_err();
+        assert!(err.contains("配置校验拒绝"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
+        assert!(!dir.join("config_issues.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_patch_without_daemon_falls_back_to_core_offline_controlled_write() {
+        let dir = temp_cfg_dir("offline-ok");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"ui_skin":"midnight","x_unknown":7,"afterburner":{"enabled":true,"path":"C:/ab"}}"#,
+        )
+        .unwrap();
+        let pipe = unique_pipe("missing");
+
+        let outcome = config_patch(
+            &pipe,
+            &cfg_path,
+            &[
+                (&["afterburner", "enabled"], json!(false)),
+                (&["ui_theme"], json!("light")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(outcome.mode, ConfigPatchMode::AppliedOffline);
+        assert_eq!(outcome.notice.as_deref(), Some(OFFLINE_PATCH_NOTICE));
+        assert!(outcome.notice.unwrap().contains("守护未运行"));
+
+        let disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk["ui_skin"], "midnight", "未知键必须保留");
+        assert_eq!(disk["x_unknown"], 7, "未知键必须保留");
+        assert_eq!(disk["afterburner"]["enabled"], false);
+        assert_eq!(disk["afterburner"]["path"], "C:/ab");
+        assert_eq!(disk["ui_theme"], "light");
+        assert!(
+            !dir.join("config_issues.json").exists(),
+            "无校验问题时不应残留 config_issues.json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_patch_offline_schema_corrects_values_and_writes_issues() {
+        let dir = temp_cfg_dir("offline-issues");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"x_unknown":1}"#).unwrap();
+        let pipe = unique_pipe("missing-issues");
+
+        let outcome = config_patch(
+            &pipe,
+            &cfg_path,
+            &[
+                (&["ace_throttle", "delay_sec"], json!(999)),
+                (&["desktop_hud", "position"], json!("居中")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(outcome.mode, ConfigPatchMode::AppliedOffline);
+
+        let disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk["x_unknown"], 1, "未知键必须保留");
+        assert_eq!(
+            disk["ace_throttle"]["delay_sec"], 600,
+            "越界值必须被 config_schema 压到上限"
+        );
+        assert_eq!(
+            disk["desktop_hud"]["position"], "top-right",
+            "非法枚举必须回落默认"
+        );
+
+        let issues_path = dir.join("config_issues.json");
+        assert!(issues_path.exists(), "非法值必须输出 config_issues.json");
+        let sidecar: Value =
+            serde_json::from_str(&std::fs::read_to_string(&issues_path).unwrap()).unwrap();
+        assert_eq!(sidecar["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            sidecar["checked_at"].as_str().map(|s| s.ends_with('Z')).unwrap_or(false),
+            "checked_at 必须是 UTC ISO-8601: {}",
+            sidecar["checked_at"]
+        );
+        let items = sidecar["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["path"] == "ace_throttle.delay_sec"));
+        assert!(items.iter().any(|i| i["path"] == "desktop_hud.position"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_patch_offline_corrupt_json_fails_closed_without_overwrite() {
+        let dir = temp_cfg_dir("offline-bad");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{broken").unwrap();
+        let pipe = unique_pipe("missing-bad");
+
+        let err = config_patch(&pipe, &cfg_path, &[(&["icon_style"], json!("black"))])
+            .unwrap_err();
+        assert!(err.contains("解析失败"), "{}", err);
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "{broken",
+            "离线配置损坏必须 fail-closed，绝不能覆盖原文件"
+        );
+        assert!(!dir.join("config_issues.json").exists());
+
+        std::fs::write(&cfg_path, "[]").unwrap();
+        let err = config_patch(&pipe, &cfg_path, &[(&["icon_style"], json!("black"))])
+            .unwrap_err();
+        assert!(err.contains("顶层不是 JSON 对象"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "[]");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

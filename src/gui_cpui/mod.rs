@@ -538,12 +538,18 @@ impl CPApp {
         self.cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME)
     }
 
-    /// P0-3：所有配置变更经命名管道命令发给守护，由守护校验后原子落盘；面板不直接写 config.json。
+    /// P0-3：所有配置变更经 store::config_patch：优先管道由守护落盘；仅守护明确未运行时
+    /// 由核心受控离线写通道校验落盘并提示；面板不直接碰文件与 schema 规则。
     fn send_patch(&mut self, items: &[(&[&str], serde_json::Value)]) -> bool {
         let pipe = self.pipe_name();
-        match store::config_patch(&pipe, items) {
-            Ok(_) => {
+        match store::config_patch(&pipe, &self.cfg_path, items) {
+            Ok(outcome) => {
                 self.cfg.invalidate();
+                if outcome.mode == store::ConfigPatchMode::AppliedOffline {
+                    if let Some(notice) = outcome.notice {
+                        self.notify(&notice);
+                    }
+                }
                 true
             }
             Err(e) => {
