@@ -19,16 +19,6 @@ pub const LOG_MAX_KB_MIN: u64 = 64;
 pub const LOG_MAX_KB_MAX: u64 = 8192;
 pub const LOG_MAX_KB_DEFAULT: u64 = 512;
 
-fn log_max_kb_from_file(path: &Path) -> Option<u64> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let kb = v
-        .get("log_max_kb")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(LOG_MAX_KB_DEFAULT);
-    Some(kb.clamp(LOG_MAX_KB_MIN, LOG_MAX_KB_MAX))
-}
-
 struct EventLogInner {
     file: Option<File>,
     written_bytes: u64,
@@ -50,7 +40,8 @@ pub struct EventLog {
 
 impl EventLog {
     pub fn new(app_dir: &Path) -> Self {
-        let kb = log_max_kb_from_file(&app_dir.join("config.json")).unwrap_or(LOG_MAX_KB_DEFAULT);
+        let kb = crate::config::log_max_kb_from_file(&app_dir.join("config.json"))
+            .unwrap_or(LOG_MAX_KB_DEFAULT);
         EventLog {
             path: app_dir.join("guard_rs.log"),
             max_bytes: Arc::new(AtomicU64::new(kb * 1024)),
@@ -64,7 +55,7 @@ impl EventLog {
     /// C18：按 config.json 的 log_max_kb 热更新上限；文件读不到/坏 JSON 时保持原值。
     /// 返回新的上限（字节）。
     pub fn reload_limit(&self, config_path: &Path) -> Option<u64> {
-        let kb = log_max_kb_from_file(config_path)?;
+        let kb = crate::config::log_max_kb_from_file(config_path)?;
         let bytes = kb * 1024;
         self.max_bytes.store(bytes, Ordering::Relaxed);
         Some(bytes)
@@ -269,7 +260,7 @@ mod tests {
             let d = tmpdir(tag);
             let p = d.join("config.json");
             std::fs::write(&p, raw).unwrap();
-            assert_eq!(log_max_kb_from_file(&p), Some(want), "tag={tag}");
+            assert_eq!(crate::config::log_max_kb_from_file(&p), Some(want), "tag={tag}");
         }
     }
 

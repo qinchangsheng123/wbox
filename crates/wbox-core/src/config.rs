@@ -935,6 +935,36 @@ impl Config {
     }
 }
 
+/// P2-4：只读扩展键查询（原始 JSON），不向 Config 结构体加字段，保持 ABI 布局冻结。
+pub fn read_config_extension_str(path: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get(key).and_then(|x| x.as_str()).map(String::from)
+}
+
+/// P2-4：只读扩展键查询（原始 JSON u64）；文件/JSON/key/类型缺失返回 None。
+pub fn read_config_extension_u64(path: &Path, key: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get(key).and_then(|x| x.as_u64())
+}
+
+/// 沙箱/常驻实例互斥键：非空时互斥量名加后缀；缺失/坏 JSON/非字符串 → 空串。
+pub fn instance_key_from_file(path: &Path) -> String {
+    read_config_extension_str(path, "instance_key").unwrap_or_default()
+}
+
+/// 事件日志上限（KB）：文件读不到/坏 JSON → None；合法 JSON 缺键用默认值，再钳制到范围。
+pub fn log_max_kb_from_file(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let kb = v
+        .get("log_max_kb")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(crate::events::LOG_MAX_KB_DEFAULT);
+    Some(kb.clamp(crate::events::LOG_MAX_KB_MIN, crate::events::LOG_MAX_KB_MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,6 +1084,27 @@ mod tests {
         std::fs::write(&p, "{\"grace_sec\": 44}").unwrap();
         assert!(c.reload_if_changed(&p), "恢复有效 JSON 后必须重试成功");
         assert_eq!(c.grace_sec, 44);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_extension_keys_parse_without_config_layout_change() {
+        let dir = std::env::temp_dir().join(format!("wbox-cfg-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, r#"{"instance_key":"sandbox-1","log_max_kb":999999}"#).unwrap();
+        assert_eq!(instance_key_from_file(&p), "sandbox-1");
+        assert_eq!(read_config_extension_str(&p, "instance_key").as_deref(), Some("sandbox-1"));
+        assert_eq!(read_config_extension_u64(&p, "log_max_kb"), Some(999999));
+        assert_eq!(log_max_kb_from_file(&p), Some(8192));
+        std::fs::write(&p, r#"{"instance_key":123}"#).unwrap();
+        assert_eq!(instance_key_from_file(&p), "");
+        assert_eq!(log_max_kb_from_file(&p), Some(512));
+        std::fs::write(&p, "{broken").unwrap();
+        assert_eq!(instance_key_from_file(&p), "");
+        assert_eq!(log_max_kb_from_file(&p), None);
+        assert_eq!(read_config_extension_str(&dir.join("missing.json"), "instance_key"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -691,11 +691,7 @@ fn cmd_run() -> Result<(), String> {
     // 隐式契约，插件 DLL 按编译期偏移读字段；结构体加字段 = 老 DLL 读垃圾，
     // 分配崩）。只从原始 JSON 解析：非空时互斥量名加后缀，沙箱实例与
     // 常驻实例互不排斥。
-    let inst_key: String = std::fs::read_to_string(cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("instance_key").and_then(|x| x.as_str()).map(String::from))
-        .unwrap_or_default();
+    let inst_key = config::instance_key_from_file(cfg_path);
     let mutex = single::acquire_keyed(&inst_key)?;
     let _ = &mutex; // 保活
 
