@@ -53,9 +53,10 @@ pub struct TickEnv<'a> {
 
 pub trait Plugin: Send {
     fn id(&self) -> &'static str;
-    /// 插件自身版本（与 exe 版本解耦，见 crate::plugin_versions）
+    /// 插件自身版本（与 exe 版本解耦；内置插件在各自插件内显式实现，第三方插件默认 0.0.0，
+    /// 加载器会以 manifest plugin.json 的 version 补位）
     fn version(&self) -> &'static str {
-        crate::plugin_versions::of(self.id())
+        "0.0.0"
     }
     fn enabled(&self) -> bool;
     fn on_config(&mut self, cfg: &Config);

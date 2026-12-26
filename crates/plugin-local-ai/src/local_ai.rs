@@ -333,6 +333,9 @@ impl Plugin for LocalAiPlugin {
     fn id(&self) -> &'static str {
         "local_ai"
     }
+    fn version(&self) -> &'static str {
+        "1.0.2"
+    }
     fn enabled(&self) -> bool {
         self.inner
             .as_ref()

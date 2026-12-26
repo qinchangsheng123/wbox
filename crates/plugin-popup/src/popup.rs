@@ -598,6 +598,9 @@ impl Plugin for PopupPlugin {
     fn id(&self) -> &'static str {
         "popup"
     }
+    fn version(&self) -> &'static str {
+        "1.1.2"
+    }
     fn enabled(&self) -> bool {
         self.guard.as_ref().map(|g| g.cfg.enabled).unwrap_or(false)
     }

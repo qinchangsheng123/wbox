@@ -10,10 +10,8 @@ pub mod events;
 #[cfg(feature = "game-lib")]
 pub mod game_lib;
 pub mod gates;
-pub mod linkage;
 pub mod platform;
 pub mod plugin;
-pub mod plugin_versions;
 pub mod procs;
 pub mod win_util;
 

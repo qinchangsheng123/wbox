@@ -8,8 +8,8 @@
 //   - 关闭等待期间回到游戏 -> 取消关闭
 //   - 启动失败 60 秒内不重试，避免每局刷日志
 
-use crate::plugin::{Plugin, SessionEvent, TickEnv};
-use crate::config::{Config, LinkageConf};
+use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+use wbox_core::config::{Config, LinkageConf};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -67,12 +67,12 @@ impl Linkage {
         }
     }
 
-    fn name_hit(&self, snapshot: &crate::procs::ProcSnapshot) -> bool {
+    fn name_hit(&self, snapshot: &wbox_core::procs::ProcSnapshot) -> bool {
         self.spec.names.iter().any(|n| snapshot.count_by_name(n) > 0)
     }
 
     /// pid + 创建时刻双确认；pid 被系统复用（创建时刻变了）即视为丢失
-    fn find_owned(&self, snapshot: &crate::procs::ProcSnapshot) -> Option<Owned> {
+    fn find_owned(&self, snapshot: &wbox_core::procs::ProcSnapshot) -> Option<Owned> {
         let owned = self.owned.as_ref()?;
         for e in &snapshot.entries {
             if e.pid == owned.pid && self.spec.names.iter().any(|n| *n == e.name) {
@@ -134,7 +134,7 @@ impl Linkage {
                 return;
             }
         }
-        match super::proc_win::launch(&self.conf.path, &self.conf.args) {
+        match wbox_core::platform::proc_win::launch(&self.conf.path, &self.conf.args) {
             Ok(pid) => {
                 env.log.write(
                     self.spec.id,
@@ -152,7 +152,7 @@ impl Linkage {
         }
     }
 
-    fn family_pids_new(&self, snapshot: &crate::procs::ProcSnapshot) -> Vec<(u32, Option<u64>)> {
+    fn family_pids_new(&self, snapshot: &wbox_core::procs::ProcSnapshot) -> Vec<(u32, Option<u64>)> {
         if !self.conf.manage_family || !self.spec.manage_family {
             return Vec::new();
         }
@@ -169,7 +169,7 @@ impl Linkage {
         let Some(want) = expected else {
             return false;
         };
-        let Some(have) = super::proc_win::created_sec(pid) else {
+        let Some(have) = wbox_core::platform::proc_win::created_sec(pid) else {
             return false;
         };
         have.abs_diff(want) <= 2
@@ -193,6 +193,10 @@ impl Linkage {
 impl Plugin for Linkage {
     fn id(&self) -> &'static str {
         self.spec.id
+    }
+
+    fn version(&self) -> &'static str {
+        "1.1.2"
     }
 
     fn enabled(&self) -> bool {
@@ -343,7 +347,7 @@ impl Plugin for Linkage {
                 for (pid, _) in &family {
                     pids.push(*pid);
                 }
-                let fc = super::proc_win::close_windows_of_pids(&pids);
+                let fc = wbox_core::platform::proc_win::close_windows_of_pids(&pids);
                 env.log.write(
                     self.spec.id,
                     &format!("WM_CLOSE x{}（family {} 个）", fc, family.len()),
@@ -359,12 +363,12 @@ impl Plugin for Linkage {
                 let mut killed = 0usize;
                 if self.conf.force_close {
                     if let Some(o) = &self.owned {
-                        if Self::pid_matches_created(o.pid, o.created) && super::proc_win::terminate(o.pid) {
+                        if Self::pid_matches_created(o.pid, o.created) && wbox_core::platform::proc_win::terminate(o.pid) {
                             killed += 1;
                         }
                     }
                     for (pid, created) in family {
-                        if Self::pid_matches_created(*pid, *created) && super::proc_win::terminate(*pid) {
+                        if Self::pid_matches_created(*pid, *created) && wbox_core::platform::proc_win::terminate(*pid) {
                             killed += 1;
                         }
                     }
@@ -380,7 +384,7 @@ impl Plugin for Linkage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procs::{ProcEntry, ProcSnapshot};
+    use wbox_core::procs::{ProcEntry, ProcSnapshot};
 
     fn ab(pid: u32, created: u64) -> ProcEntry {
         ProcEntry {
@@ -463,7 +467,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wbox-lk-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let snap = ProcSnapshot { entries: vec![] };
-        let log = crate::events::EventLog::new(&dir);
+        let log = wbox_core::events::EventLog::new(&dir);
         let mut env = TickEnv {
             snapshot: &snap,
             log: &log,

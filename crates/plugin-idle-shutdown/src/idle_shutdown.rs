@@ -359,6 +359,9 @@ impl Plugin for IdleShutdown {
     fn id(&self) -> &'static str {
         "idle_shutdown"
     }
+    fn version(&self) -> &'static str {
+        "1.2.2"
+    }
 
     fn enabled(&self) -> bool {
         self.conf.enabled

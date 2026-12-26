@@ -1303,6 +1303,9 @@ impl Plugin for DesktopHudPlugin {
     fn id(&self) -> &'static str {
         "desktop_hud"
     }
+    fn version(&self) -> &'static str {
+        "1.2.9"
+    }
     fn enabled(&self) -> bool {
         self.cfg.enabled
     }

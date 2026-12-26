@@ -760,6 +760,9 @@ impl Plugin for AcePlugin {
     fn id(&self) -> &'static str {
         "ace"
     }
+    fn version(&self) -> &'static str {
+        "1.1.2"
+    }
     fn enabled(&self) -> bool {
         self.ac.enabled || self.th.enabled
     }
