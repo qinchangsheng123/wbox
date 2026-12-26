@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod daemon;
+pub mod host_api;
 pub mod proc_win;
 pub mod throttle;
 pub mod win_sys;
@@ -21,6 +22,8 @@ pub mod gpu;
 pub mod sysinfo;
 #[cfg(feature = "wmi")]
 pub mod wmi_events;
+
+pub use host_api::RealHostApi;
 
 // ---------------- 进程快照平台抽象 ----------------
 

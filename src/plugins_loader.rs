@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use wbox_core::plugin::{Plugin, PluginHost};
+use wbox_core::host_api::HostHandle;
 
 /// 解压目录名（相对 app_dir/plugins）
 pub const CACHE_DIR: &str = "cache";
@@ -83,6 +84,9 @@ impl Plugin for DllPlugin {
     }
     fn on_exit(&mut self, reason: &str, log: &dyn Fn(&str)) {
         self.inner_mut().on_exit(reason, log);
+    }
+    fn bind_host(&mut self, host: HostHandle) {
+        self.inner_mut().bind_host(host);
     }
 }
 
@@ -260,24 +264,31 @@ fn verify_plugin_dir(dir: &Path) -> Result<(String, String, PathBuf), String> {
 
 /// 加载已验签的插件 DLL → (id, version, Box<dyn Plugin>, Library)
 #[allow(clippy::type_complexity)]
+fn check_abi_version(id: &str, dll_version: u32) -> Result<(), String> {
+    if dll_version != wbox_core::abi::ABI_VERSION {
+        return Err(format!(
+            "{} ABI 版本不兼容（DLL={}，内核要求={}，明确拒绝旧 ABI 插件），请用同批构建并重签的 ABI v{} 插件包",
+            id,
+            dll_version,
+            wbox_core::abi::ABI_VERSION,
+            wbox_core::abi::ABI_VERSION
+        ));
+    }
+    Ok(())
+}
+
 fn load_verified(
     id: String,
     version: String,
     dll: &Path,
+    host: HostHandle,
 ) -> Result<(String, String, Box<dyn Plugin>, libloading::Library), String> {
     unsafe {
         let lib = libloading::Library::new(dll)
             .map_err(|e| format!("{} 加载失败: {}", id, e))?;
         let abi: libloading::Symbol<'_, unsafe extern "C" fn() -> u32> =
             lib.get(b"wbox_abi_version").map_err(|e| format!("{} 缺 wbox_abi_version: {}", id, e))?;
-        if abi() != wbox_core::abi::ABI_VERSION {
-            return Err(format!(
-                "{} ABI 版本不匹配（DLL={}，内核={}），请用同批构建的插件包",
-                id,
-                abi(),
-                wbox_core::abi::ABI_VERSION
-            ));
-        }
+        check_abi_version(&id, abi())?;
         let drop_sym: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_void)> =
             lib.get(b"wbox_plugin_drop").map_err(|e| format!("{} 缺 wbox_plugin_drop: {}", id, e))?;
         let drop_fn = *drop_sym;
@@ -287,7 +298,9 @@ fn load_verified(
         if raw.is_null() {
             return Err(format!("{} wbox_plugin_new 返回空", id));
         }
-        let wrapped: Box<dyn Plugin> = Box::new(DllPlugin { raw, drop_fn });
+        let mut wrapped = DllPlugin { raw, drop_fn };
+        wrapped.bind_host(host);
+        let wrapped: Box<dyn Plugin> = Box::new(wrapped);
         Ok((id, version, wrapped, lib))
     }
 }
@@ -297,7 +310,8 @@ fn load_verified(
 #[allow(clippy::type_complexity)]
 fn load_one(dir: &Path) -> Result<(String, String, Box<dyn Plugin>, libloading::Library), String> {
     let (id, version, dll) = verify_plugin_dir(dir)?;
-    load_verified(id, version, &dll)
+    let host: HostHandle = std::sync::Arc::new(wbox_core::platform::RealHostApi);
+    load_verified(id, version, &dll, host)
 }
 
 /// 插件目录解析（v0.9.12）：优先 app_dir/plugins（独立运行布局，cwd 相对）；
@@ -523,6 +537,7 @@ pub fn load_all(app_dir: &Path, log: &EventLog) -> Loaded {
     let plugins_dir = resolve_plugins_dir(app_dir, &exe_dir);
     let mut host = PluginHost::with_plugins(Vec::new());
     let mut libs = Vec::new();
+    let real_host: HostHandle = std::sync::Arc::new(wbox_core::platform::RealHostApi);
     let (dirs, sync_errors) = match sync_cache(&plugins_dir) {
         Ok(res) => res,
         Err(e) => {
@@ -574,7 +589,7 @@ pub fn load_all(app_dir: &Path, log: &EventLog) -> Loaded {
                 );
                 continue;
             }
-            match load_verified(id.clone(), version.clone(), &dll) {
+            match load_verified(id.clone(), version.clone(), &dll, std::sync::Arc::clone(&real_host)) {
                 Ok((id, version, p, lib)) => match host.push(p) {
                     Ok(()) => {
                         log.write("plugins", &format!("已加载 {} v{}（zip）", id, version));
@@ -919,6 +934,15 @@ mod tests {
         .unwrap();
         let err = load_one(&d).err().expect("缺签名必须拒载");
         assert!(err.contains("缺 signature"), "{}", err);
+    }
+
+    #[test]
+    fn abi_version_gate_rejects_v2_and_accepts_v3() {
+        let err = check_abi_version("legacy", 2).unwrap_err();
+        assert!(err.contains("ABI 版本不兼容"), "{}", err);
+        assert!(err.contains("DLL=2") && err.contains("内核要求=3"), "{}", err);
+        assert!(err.contains("拒绝旧 ABI 插件"), "{}", err);
+        assert!(check_abi_version("current", 3).is_ok());
     }
 
     /// 插件目录解析（v0.9.12）：cwd 有 zip 优先；cwd 无 zip 回退 exe 同级

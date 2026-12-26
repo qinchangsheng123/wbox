@@ -10,6 +10,7 @@ pub mod events;
 #[cfg(feature = "game-lib")]
 pub mod game_lib;
 pub mod gates;
+pub mod host_api;
 pub mod platform;
 pub mod plugin;
 pub mod procs;

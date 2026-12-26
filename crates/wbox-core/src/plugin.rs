@@ -67,6 +67,8 @@ pub trait Plugin: Send {
     /// 守护退出钩子（对齐生产 on_exit；契约：不得阻塞超过 2 秒）
     /// reason = "guard_stop"（stop.flag / 托盘退出）
     fn on_exit(&mut self, _reason: &str, _log: &dyn Fn(&str)) {}
+    /// ABI v3：由宿主加载器在 on_config/on_tick 前注入宿主能力回调句柄。
+    fn bind_host(&mut self, _host: crate::host_api::HostHandle) {}
 }
 
 /// 单插件运行状态（字段对齐生产 plugins_state.json）

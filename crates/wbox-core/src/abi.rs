@@ -1,7 +1,9 @@
 //! 插件 ABI 版本（zip 包 Rust 插件契约）。
-//! Plugin trait / TickEnv 布局变化时必须 +1；加载器拒载不匹配的 DLL。
+//! ABI v3 引入 `HostApi` 宿主能力回调表：`Plugin` 新增 `bind_host`，插件通过
+//! `HostHandle = Arc<dyn HostApi>` 调用所有平台能力，不再链接 `wbox_core::platform::*`。
+//! 与 ABI v2 不兼容；Plugin trait / TickEnv / 回调契约布局变化时必须 +1。
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// 导出标准 WBOX Rust cdylib 插件入口（wbox_abi_version / wbox_plugin_new / wbox_plugin_drop）。
 /// 构造与析构均包裹 catch_unwind，防止 panic 跨 FFI 边界 unwind，并确保在所属 DLL 堆内释放。
