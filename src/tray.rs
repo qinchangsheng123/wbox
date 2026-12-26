@@ -486,7 +486,8 @@ pub fn poll_events() -> TrayAction {
 // 与 NotifyIconOverflowWindow > ToolbarWindow32 均为经典工具栏；TBBUTTON(x64, 32B) 的 dwData
 // 位于偏移 16，指向 explorer 内存中的 TRAYDATA，其中 hwnd 在偏移 0、uID 在偏移 8。
 // 仅对 hwnd != 0 且 !IsWindow(hwnd) 的失效条目调用 Shell_NotifyIconW(NIM_DELETE)，不移动光标；
-// 找不到经典工具栏（如 Win11 XAML 任务栏）或跨进程读取失败时，自动回退旧 nudge（带空闲保护）。
+// 每轮重新读取 TB_BUTTONCOUNT 并逆序遍历，避免删除缩容导致索引越界；某轮稳定无失效图标即完成，
+// 只有 NIM_DELETE 返回失败、找不到经典工具栏或跨进程读取持续失败时才回退旧 nudge（带空闲保护）。
 
 const NUDGE_IDLE_BEFORE: f64 = 1.2;
 const NUDGE_STEP_PX: i32 = 8;
@@ -504,6 +505,8 @@ const TBBUTTON_DWDATA_OFFSET: usize = 16;
 const TRAYDATA_READ_SIZE: usize = 16;
 const TRAYDATA_UID_OFFSET: usize = 8;
 const REMOTE_BUF_SIZE: usize = 0x100;
+/// 经典通知区单栏扫描最多轮次：删除失效图标后需再跑一轮确认稳定，另留余量应对 Explorer 异步变化。
+const SCAN_PASS_MAX: usize = 4;
 
 /// 会话后残影扫描代际计数：新会话开始或再次触发会话结束会递增，旧扫描线程立即放弃。
 static SESSION_NUDGE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -626,11 +629,231 @@ fn find_classic_toolbars() -> Vec<windows::Win32::Foundation::HWND> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayEntry {
+    hwnd: u64,
+    uid: u32,
+    alive: bool,
+}
+
+enum EntryRead {
+    Read(TrayEntry),
+    /// TB_GETBUTTON 返回 0：按钮总数已被 Explorer 异步改变，需要以最新数量重开一轮。
+    OutOfRange,
+}
+
+trait TrayBarOps {
+    fn button_count(&self) -> Result<usize, String>;
+    fn read_entry(&self, index: usize) -> Result<EntryRead, String>;
+    fn delete_dead(&self, hwnd: u64, uid: u32) -> bool;
+}
+
+struct ClassicToolbar<'a> {
+    tb: windows::Win32::Foundation::HWND,
+    handle: &'a OwnedHandle,
+    remote_ptr: *mut core::ffi::c_void,
+}
+
+impl TrayBarOps for ClassicToolbar<'_> {
+    fn button_count(&self) -> Result<usize, String> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let count = unsafe {
+            SendMessageW(self.tb, TB_BUTTONCOUNT_MSG, Some(WPARAM(0)), Some(LPARAM(0)))
+        }
+        .0;
+        if count < 0 {
+            return Err(format!(
+                "TB_BUTTONCOUNT 返回异常值 {}（hwnd=0x{:x}）",
+                count, self.tb.0 as usize
+            ));
+        }
+        Ok(count as usize)
+    }
+
+    fn read_entry(&self, index: usize) -> Result<EntryRead, String> {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+        let ok = unsafe {
+            SendMessageW(
+                self.tb,
+                TB_GETBUTTON_MSG,
+                Some(WPARAM(index)),
+                Some(LPARAM(self.remote_ptr as isize)),
+            )
+        }
+        .0;
+        if ok == 0 {
+            return Ok(EntryRead::OutOfRange);
+        }
+        let mut tbb = [0u8; TBBUTTON_X64_SIZE];
+        let mut read = 0usize;
+        unsafe {
+            ReadProcessMemory(
+                self.handle.0,
+                self.remote_ptr as *const c_void,
+                tbb.as_mut_ptr() as *mut c_void,
+                TBBUTTON_X64_SIZE,
+                Some(&mut read),
+            )
+        }
+        .map_err(|e| format!("读取 TBBUTTON 失败（第 {} 项）：{}", index, e))?;
+        if read != TBBUTTON_X64_SIZE {
+            return Err(format!("读取 TBBUTTON 长度不足：{}/{}", read, TBBUTTON_X64_SIZE));
+        }
+        let dw_data = parse_tbbutton_dwdata(&tbb).ok_or_else(|| "TBBUTTON 解析失败".to_string())?;
+        if dw_data == 0 {
+            return Ok(EntryRead::Read(TrayEntry {
+                hwnd: 0,
+                uid: 0,
+                alive: false,
+            }));
+        }
+        let mut td = [0u8; TRAYDATA_READ_SIZE];
+        let mut nread = 0usize;
+        unsafe {
+            ReadProcessMemory(
+                self.handle.0,
+                dw_data as *const c_void,
+                td.as_mut_ptr() as *mut c_void,
+                TRAYDATA_READ_SIZE,
+                Some(&mut nread),
+            )
+        }
+        .map_err(|e| format!("读取 TRAYDATA 失败（0x{:x}）：{}", dw_data, e))?;
+        if nread != TRAYDATA_READ_SIZE {
+            return Err(format!("读取 TRAYDATA 长度不足：{}/{}", nread, TRAYDATA_READ_SIZE));
+        }
+        let (hwnd_raw, uid) =
+            parse_traydata_identity(&td).ok_or_else(|| "TRAYDATA 解析失败".to_string())?;
+        if hwnd_raw == 0 {
+            return Ok(EntryRead::Read(TrayEntry {
+                hwnd: 0,
+                uid,
+                alive: false,
+            }));
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
+        Ok(EntryRead::Read(TrayEntry {
+            hwnd: hwnd_raw,
+            uid,
+            alive,
+        }))
+    }
+
+    fn delete_dead(&self, hwnd_raw: u64, uid: u32) -> bool {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let nid = NOTIFYICONDATAW {
+            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: uid,
+            ..Default::default()
+        };
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &nid).as_bool() }
+    }
+}
+
+/// 单栏多趟扫描：每轮重读按钮数与逆序遍历，删除缩容不越界；
+/// 某轮 `dead==0 && deleted==0 && failed_deletes==0` 且按钮总数与预期一致才判定稳定完成。
+fn scan_bar_passes(bar: &impl TrayBarOps, delete_enabled: bool) -> Result<PruneStats, String> {
+    let mut total_deleted = 0usize;
+    for pass in 0..SCAN_PASS_MAX {
+        let count = bar.button_count()?;
+        let mut pass_stats = PruneStats::default();
+        let mut restart_reason: Option<String> = None;
+        for i in (0..count).rev() {
+            match bar.read_entry(i)? {
+                EntryRead::OutOfRange => {
+                    restart_reason = Some(format!(
+                        "TB_GETBUTTON 返回失败（第 {} 项，共 {} 项）",
+                        i, count
+                    ));
+                    break;
+                }
+                EntryRead::Read(entry) => {
+                    pass_stats.buttons += 1;
+                    if entry.hwnd == 0 {
+                        pass_stats.zero_hwnd += 1;
+                        continue;
+                    }
+                    if entry.alive {
+                        pass_stats.live += 1;
+                        continue;
+                    }
+                    pass_stats.dead += 1;
+                    if delete_enabled {
+                        if bar.delete_dead(entry.hwnd, entry.uid) {
+                            pass_stats.deleted += 1;
+                        } else {
+                            pass_stats.failed_deletes += 1;
+                        }
+                    }
+                }
+            }
+        }
+        total_deleted += pass_stats.deleted;
+        if let Some(reason) = restart_reason {
+            if pass + 1 == SCAN_PASS_MAX {
+                return Err(format!(
+                    "{}，连续 {} 轮重试仍未读取成功",
+                    reason, SCAN_PASS_MAX
+                ));
+            }
+            continue;
+        }
+        if !delete_enabled {
+            return Ok(PruneStats {
+                toolbars: 0,
+                buttons: pass_stats.buttons,
+                live: pass_stats.live,
+                dead: pass_stats.dead,
+                zero_hwnd: pass_stats.zero_hwnd,
+                deleted: 0,
+                failed_deletes: 0,
+            });
+        }
+        if pass_stats.failed_deletes > 0 {
+            return Err(format!(
+                "Shell_NotifyIconW(NIM_DELETE) 删除失效图标失败 {} 个",
+                pass_stats.failed_deletes
+            ));
+        }
+        let count_after = bar.button_count()?;
+        let expected_after = count.saturating_sub(pass_stats.deleted);
+        let counts_stable = count_after == expected_after;
+        if pass_stats.dead == 0
+            && pass_stats.deleted == 0
+            && pass_stats.failed_deletes == 0
+            && counts_stable
+        {
+            return Ok(PruneStats {
+                toolbars: 0,
+                buttons: pass_stats.buttons,
+                live: pass_stats.live,
+                dead: 0,
+                zero_hwnd: pass_stats.zero_hwnd,
+                deleted: total_deleted,
+                failed_deletes: 0,
+            });
+        }
+        if pass + 1 == SCAN_PASS_MAX {
+            return Err(format!(
+                "通知栏持续变化或仍有失效图标，{} 轮重试后未稳定（已删 {} 个，当前按钮 {} 个，按钮数稳定={}）",
+                SCAN_PASS_MAX, total_deleted, count_after, counts_stable
+            ));
+        }
+    }
+    Err("通知栏扫描未完成".into())
+}
+
 /// 经典通知区精确扫描/清理。`delete_dead=false` 时只读校验（测试用，绝不调用 NIM_DELETE）。
 fn scan_classic_tray_icons(delete_dead: bool) -> Result<PruneStats, String> {
-    use core::ffi::c_void;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Memory::{
         VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
     };
@@ -638,10 +861,7 @@ fn scan_classic_tray_icons(delete_dead: bool) -> Result<PruneStats, String> {
         IsWow64Process, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION,
         PROCESS_VM_READ, PROCESS_VM_WRITE,
     };
-    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, IsWindow, SendMessageW,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     if !cfg!(target_pointer_width = "64") {
         return Err("当前进程非 x64，无法匹配经典任务栏 TBBUTTON 布局".into());
@@ -693,90 +913,18 @@ fn scan_classic_tray_icons(delete_dead: bool) -> Result<PruneStats, String> {
             process: &handle,
             ptr: remote_ptr,
         };
-        let count = unsafe {
-            SendMessageW(tb, TB_BUTTONCOUNT_MSG, Some(WPARAM(0)), Some(LPARAM(0)))
-        }
-        .0;
-        if count < 0 {
-            return Err(format!("TB_BUTTONCOUNT 返回异常值 {}", count));
-        }
-        for i in 0..count as usize {
-            let ok = unsafe {
-                SendMessageW(
-                    tb,
-                    TB_GETBUTTON_MSG,
-                    Some(WPARAM(i)),
-                    Some(LPARAM(remote_ptr as isize)),
-                )
-            }
-            .0;
-            if ok == 0 {
-                return Err(format!("TB_GETBUTTON 失败（hwnd=0x{:x} 第 {} 项）", tb.0 as usize, i));
-            }
-            let mut tbb = [0u8; TBBUTTON_X64_SIZE];
-            let mut read = 0usize;
-            unsafe {
-                ReadProcessMemory(
-                    handle.0,
-                    remote_ptr as *const c_void,
-                    tbb.as_mut_ptr() as *mut c_void,
-                    TBBUTTON_X64_SIZE,
-                    Some(&mut read),
-                )
-            }
-            .map_err(|e| format!("读取 TBBUTTON 失败（第 {} 项）：{}", i, e))?;
-            if read != TBBUTTON_X64_SIZE {
-                return Err(format!("读取 TBBUTTON 长度不足：{}/{}", read, TBBUTTON_X64_SIZE));
-            }
-            let dw_data = parse_tbbutton_dwdata(&tbb).ok_or_else(|| "TBBUTTON 解析失败".to_string())?;
-            if dw_data == 0 {
-                stats.zero_hwnd += 1;
-                continue;
-            }
-            let mut td = [0u8; TRAYDATA_READ_SIZE];
-            let mut nread = 0usize;
-            unsafe {
-                ReadProcessMemory(
-                    handle.0,
-                    dw_data as *const c_void,
-                    td.as_mut_ptr() as *mut c_void,
-                    TRAYDATA_READ_SIZE,
-                    Some(&mut nread),
-                )
-            }
-            .map_err(|e| format!("读取 TRAYDATA 失败（0x{:x}）：{}", dw_data, e))?;
-            if nread != TRAYDATA_READ_SIZE {
-                return Err(format!("读取 TRAYDATA 长度不足：{}/{}", nread, TRAYDATA_READ_SIZE));
-            }
-            let (hwnd_raw, uid) =
-                parse_traydata_identity(&td).ok_or_else(|| "TRAYDATA 解析失败".to_string())?;
-            stats.buttons += 1;
-            if hwnd_raw == 0 {
-                stats.zero_hwnd += 1;
-                continue;
-            }
-            let hwnd = HWND(hwnd_raw as *mut c_void);
-            let alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
-            if alive {
-                stats.live += 1;
-                continue;
-            }
-            stats.dead += 1;
-            if delete_dead {
-                let nid = NOTIFYICONDATAW {
-                    cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: hwnd,
-                    uID: uid,
-                    ..Default::default()
-                };
-                let ok = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid).as_bool() };
-                if ok {
-                    stats.deleted += 1;
-                } else {
-                    stats.failed_deletes += 1;
-                }
-            }
-        }
+        let bar = ClassicToolbar {
+            tb,
+            handle: &handle,
+            remote_ptr,
+        };
+        let one = scan_bar_passes(&bar, delete_dead)?;
+        stats.buttons += one.buttons;
+        stats.live += one.live;
+        stats.dead += one.dead;
+        stats.zero_hwnd += one.zero_hwnd;
+        stats.deleted += one.deleted;
+        stats.failed_deletes += one.failed_deletes;
     }
     Ok(stats)
 }
@@ -1285,6 +1433,159 @@ mod tests {
         );
         assert_eq!(n, 1);
         assert!(nudged.get(), "跨进程读取失败必须回退 nudge");
+    }
+
+    struct MockBar {
+        entries: std::cell::RefCell<Vec<TrayEntry>>,
+        read_calls: std::cell::Cell<usize>,
+        fail_out_of_range_once_at: Option<usize>,
+        fail_getbutton_all: bool,
+        delete_result: bool,
+        delete_calls: std::cell::Cell<usize>,
+    }
+
+    impl MockBar {
+        fn new(entries: Vec<TrayEntry>) -> Self {
+            MockBar {
+                entries: std::cell::RefCell::new(entries),
+                read_calls: std::cell::Cell::new(0),
+                fail_out_of_range_once_at: None,
+                fail_getbutton_all: false,
+                delete_result: true,
+                delete_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl TrayBarOps for MockBar {
+        fn button_count(&self) -> Result<usize, String> {
+            Ok(self.entries.borrow().len())
+        }
+
+        fn read_entry(&self, index: usize) -> Result<EntryRead, String> {
+            let call = self.read_calls.get() + 1;
+            self.read_calls.set(call);
+            if self.fail_getbutton_all || self.fail_out_of_range_once_at == Some(call) {
+                return Ok(EntryRead::OutOfRange);
+            }
+            let entries = self.entries.borrow();
+            match entries.get(index) {
+                Some(e) => Ok(EntryRead::Read(*e)),
+                // 真实工具栏越界时 TB_GETBUTTON 返回 0，由外层以最新 count 重开一轮
+                None => Ok(EntryRead::OutOfRange),
+            }
+        }
+
+        fn delete_dead(&self, hwnd: u64, uid: u32) -> bool {
+            self.delete_calls.set(self.delete_calls.get() + 1);
+            if !self.delete_result {
+                return false;
+            }
+            let mut entries = self.entries.borrow_mut();
+            match entries.iter().position(|e| e.hwnd == hwnd && e.uid == uid) {
+                Some(pos) => {
+                    entries.remove(pos);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    fn live_entry(i: u64) -> TrayEntry {
+        TrayEntry {
+            hwnd: 0x1000 + i,
+            uid: i as u32,
+            alive: true,
+        }
+    }
+
+    fn dead_entry(i: u64) -> TrayEntry {
+        TrayEntry {
+            hwnd: 0x2000 + i,
+            uid: i as u32,
+            alive: false,
+        }
+    }
+
+    #[test]
+    fn scan_bar_passes_survives_count_shrink_after_delete() {
+        // 10 存活 + 2 失效（分别放在头部与尾部），删除导致按钮总数 12→10，逆序遍历不得越界
+        let mut entries: Vec<TrayEntry> = Vec::new();
+        entries.push(dead_entry(1));
+        for i in 0..10 {
+            entries.push(live_entry(i));
+        }
+        entries.push(dead_entry(2));
+        let bar = MockBar::new(entries);
+        let st = scan_bar_passes(&bar, true).expect("删除缩容后必须稳定完成，不得报错");
+        assert_eq!(st.deleted, 2);
+        assert_eq!(st.dead, 0);
+        assert_eq!(st.live, 10);
+        assert_eq!(st.buttons, 10);
+        assert_eq!(st.failed_deletes, 0);
+        assert_eq!(bar.entries.borrow().len(), 10);
+        assert_eq!(bar.delete_calls.get(), 2);
+    }
+
+    #[test]
+    fn scan_bar_passes_retries_once_on_getbutton_out_of_range() {
+        let mut entries: Vec<TrayEntry> = (0..4).map(live_entry).collect();
+        entries.push(dead_entry(9));
+        let mut bar = MockBar::new(entries);
+        // 第一轮第 2 次读取模拟 Explorer 异步移除导致 TB_GETBUTTON 返回 0
+        bar.fail_out_of_range_once_at = Some(2);
+        let st = scan_bar_passes(&bar, true).expect("单次 TB_GETBUTTON 失败应重开一轮并成功");
+        assert_eq!(st.deleted, 1);
+        assert_eq!(st.dead, 0);
+        assert_eq!(st.live, 4);
+        assert_eq!(bar.entries.borrow().len(), 4);
+    }
+
+    #[test]
+    fn scan_bar_passes_errors_after_persistent_getbutton_failures() {
+        let bar = MockBar::new(vec![live_entry(1), live_entry(2)]);
+        let mut bar = bar;
+        bar.fail_getbutton_all = true;
+        let err = scan_bar_passes(&bar, true).expect_err("连续多轮读取失败必须报错回退");
+        assert!(err.contains("TB_GETBUTTON"), "{}", err);
+        assert_eq!(bar.read_calls.get(), SCAN_PASS_MAX);
+    }
+
+    #[test]
+    fn scan_bar_passes_falls_back_when_nim_delete_fails() {
+        let mut bar = MockBar::new(vec![live_entry(1), dead_entry(2)]);
+        bar.delete_result = false;
+        let err = scan_bar_passes(&bar, true).expect_err("NIM_DELETE 返回 FALSE 必须回退 nudge");
+        assert!(err.contains("NIM_DELETE"), "{}", err);
+        assert_eq!(bar.entries.borrow().len(), 2, "删除失败时不得假装移除");
+    }
+
+    #[test]
+    fn scan_bar_passes_readonly_never_deletes() {
+        let bar = MockBar::new(vec![live_entry(1), live_entry(2), dead_entry(3)]);
+        let st = scan_bar_passes(&bar, false).expect("只读校验应成功");
+        assert_eq!(st.buttons, 3);
+        assert_eq!(st.live, 2);
+        assert_eq!(st.dead, 1);
+        assert_eq!(st.deleted, 0);
+        assert_eq!(bar.delete_calls.get(), 0, "只读模式绝不能调用删除");
+    }
+
+    #[test]
+    fn cleanup_once_falls_back_when_delete_failed() {
+        use std::cell::Cell;
+        let nudged = Cell::new(false);
+        let n = cleanup_tray_once(
+            &|_msg: String| {},
+            || Err("Shell_NotifyIconW(NIM_DELETE) 删除失效图标失败 1 个".into()),
+            || {
+                nudged.set(true);
+                40
+            },
+        );
+        assert_eq!(n, 40);
+        assert!(nudged.get(), "NIM_DELETE 失败必须回退 nudge");
     }
 
     /// 本机 Win10 经典任务栏只读校验：delete_dead=false 不调用 NIM_DELETE；
