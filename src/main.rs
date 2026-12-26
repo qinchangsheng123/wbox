@@ -1018,9 +1018,7 @@ fn cmd_run() -> Result<(), String> {
         // ② 托盘事件（短轮询）
         match tray::poll_events() {
             tray::TrayAction::OpenPanel => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("gui").spawn();
-                }
+                let _ = crate::platform::launch_gui_panel();
             }
             tray::TrayAction::Quit => {
                 log_tick.write("stop", "quit from tray");

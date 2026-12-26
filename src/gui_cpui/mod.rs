@@ -114,7 +114,7 @@ struct GuardStatus {
 #[derive(Clone, Copy)]
 struct AutostartCache { value: bool, done: bool, loading: bool }
 
-/// C31：日志可写状态缓存——移出 render_settings() 每帧同步 OpenOptions::open 磁盘 IO
+/// C31：日志可写状态缓存——移出 render_settings() 每帧同步磁盘探测 IO
 #[derive(Clone, Copy)]
 struct LogWritableCache { ok: bool, last_check: Option<Instant>, loading: bool }
 
@@ -368,9 +368,9 @@ impl CPApp {
         {
             // C31：启动即后台探测日志目录可写性，render_settings 主线程零同步磁盘打开
             let slot = Arc::clone(&log_writable);
-            let log_path = base.join("guard_rs.log");
+            let probe_base = base.clone();
             std::thread::spawn(move || {
-                let ok = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).is_ok();
+                let ok = crate::platform::probe_core_log_writable(&probe_base);
                 let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                 c.ok = ok;
                 c.last_check = Some(Instant::now());
@@ -710,16 +710,16 @@ impl CPApp {
         }
     }
 
-    /// C31：异步节流刷新日志可写状态（>=10s 才后台探测一次，UI 线程永不调用 OpenOptions::open）
+    /// C31：异步节流刷新日志可写状态（>=10s 才后台探测一次，UI 线程不直接做日志探测）
     fn log_writable_cached(&self) -> bool {
         let mut c = self.log_writable.lock().unwrap_or_else(|e| e.into_inner());
         let stale = c.last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
         if stale && !c.loading {
             c.loading = true;
             let slot = Arc::clone(&self.log_writable);
-            let log_path = self.base.join("guard_rs.log");
+            let probe_base = self.base.clone();
             std::thread::spawn(move || {
-                let ok = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).is_ok();
+                let ok = crate::platform::probe_core_log_writable(&probe_base);
                 let mut c = slot.lock().unwrap_or_else(|e| e.into_inner());
                 c.ok = ok;
                 c.last_check = Some(Instant::now());
@@ -841,7 +841,7 @@ impl App for CPApp {
             match res {
                 Ok(path) => {
                     self.notify("诊断包已导出");
-                    let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
+                    let _ = crate::platform::reveal_in_explorer(&path);
                 }
                 Err(e) => self.notify(&format!("诊断包生成失败：{}", e)),
             }

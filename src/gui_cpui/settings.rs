@@ -274,7 +274,7 @@ impl CPApp {
                 self.row_text(ui, sc, &mut y, "WBOX",
                     &format!("{}（Rust 实验版）", BUILD_VERSION), None, false, true);
                 self.row_text(ui, sc, &mut y, "运行参数", "检测 2s · 日志留 30 天", None, false, true);
-                self.row_action(ui, sc, &mut y, "打开日志目录", "guard_rs.log", None, SAction::OpenLogs, true, true);
+                self.row_action(ui, sc, &mut y, "打开日志目录", crate::platform::CORE_LOG_FILE, None, SAction::OpenLogs, true, true);
                 self.row_action(ui, sc, &mut y, "编辑配置文件", "config.json", None, SAction::EditConfig, true, true);
                 self.row_action(ui, sc, &mut y, "导出诊断", "打包日志与配置", None, SAction::ExportDiag, false, true);
             }
@@ -352,14 +352,14 @@ impl CPApp {
             }
             SAction::SetBool(key, v) => { let _ = self.set_bool(key, v); }
             SAction::OpenDataDir => {
-                let _ = std::process::Command::new("explorer").arg(&self.base).spawn();
+                let _ = crate::platform::open_folder(&self.base);
             }
             SAction::OpenLogs => {
-                let _ = std::process::Command::new("explorer")
-                    .arg(std::env::current_dir().unwrap_or_default()).spawn();
+                let dir = std::env::current_dir().unwrap_or_default();
+                let _ = crate::platform::open_folder(&dir);
             }
             SAction::EditConfig => {
-                let _ = std::process::Command::new("notepad").arg("config.json").spawn();
+                let _ = crate::platform::edit_text_file(std::path::Path::new("config.json"));
             }
             SAction::ExportDiag => {
                 if !self.diag_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {

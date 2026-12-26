@@ -348,6 +348,54 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// 探测核心日志是否可写（打开 create+append；面板不直接拼日志路径/不直接探测）。
+pub fn probe_core_log_writable(app_dir: &Path) -> bool {
+    let log_path = app_dir.join(CORE_LOG_FILE);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .is_ok()
+}
+
+/// 打开资源管理器并选中指定文件。
+pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg("/select,")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 用资源管理器打开目录。
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 用记事本打开文本文件。
+pub fn edit_text_file(path: &Path) -> Result<(), String> {
+    std::process::Command::new("notepad")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 拉起同程序的面板子进程（托盘“打开设置”等入口用）。
+pub fn launch_gui_panel() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .arg("gui")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +414,22 @@ mod tests {
         assert_eq!(stamp.len(), 19, "stamp={stamp}");
         assert_eq!(human.len(), 23, "human={human}");
         assert!(stamp.contains('-') && human.contains('-'));
+    }
+
+    #[test]
+    fn probe_core_log_writable_creates_and_detects_missing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-platform-logprobe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(probe_core_log_writable(&dir), "可写目录应探测为 true");
+        assert!(dir.join(CORE_LOG_FILE).exists(), "探测应创建日志文件");
+        assert!(
+            !probe_core_log_writable(&dir.join("missing-subdir")),
+            "父目录不存在应探测为 false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
