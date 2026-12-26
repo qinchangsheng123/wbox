@@ -851,7 +851,8 @@ impl Config {
         text: &str,
     ) -> Result<(Config, Vec<crate::config_schema::Issue>), String> {
         let mut v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        let issues = crate::config_schema::validate(&mut v);
+        let defaults = Self::production_defaults();
+        let issues = crate::config_schema::validate(&mut v, &defaults);
         let cfg = serde_json::from_value(Self::normalize(v)).map_err(|e| e.to_string())?;
         Ok((cfg, issues))
     }

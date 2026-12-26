@@ -5,10 +5,10 @@
 //! 每一项记 {path, got, value, why}。未知键原样保留，校验失败不让守护起不来。
 //!
 //! 注意：本模块只处理配置 JSON 值，不向 Config 结构体加字段（插件 DLL 的隐式 ABI 红线）。
+//! 依赖方向：config -> config_schema（单向）；本模块不引用 crate::config，默认值由调用方传入。
 
 use serde::Serialize;
 use serde_json::Value;
-use crate::config::Config;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Issue {
@@ -311,9 +311,10 @@ fn coerce(value: &Value, rule: &Rule) -> (Option<Value>, Option<String>) {
     }
 }
 
-/// 校验并就地修正配置对象。返回问题列表（只包含被修正/回退的项）。
-pub fn validate(root: &mut Value) -> Vec<Issue> {
-    let defaults = Config::production_defaults();
+/// 校验并就地修正配置对象。`defaults` 为生产键名口径的默认值来源
+/// （由 `Config::production_defaults()` 提供，避免本模块反向依赖 config）。
+/// 返回问题列表（只包含被修正/回退的项）。
+pub fn validate(root: &mut Value, defaults: &Value) -> Vec<Issue> {
     let mut issues = Vec::new();
     // 段不是对象：整段按默认对象处理，避免 serde 因一个坏段丢掉整份配置。
     let mut heads: Vec<&str> = Vec::new();
@@ -363,7 +364,7 @@ pub fn validate(root: &mut Value) -> Vec<Issue> {
         let (new, why) = coerce(&got, rule);
         let Some(why) = why else { continue };
         let final_val = new.unwrap_or_else(|| {
-            get_path(&defaults, path).cloned().unwrap_or(Value::Null)
+            get_path(defaults, path).cloned().unwrap_or(Value::Null)
         });
         if set_path(root, path, final_val.clone()) {
             issues.push(Issue { path: (*path).to_string(), got, value: final_val, why });
@@ -420,10 +421,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 测试用默认值子集（与 Config::production_defaults() 对应；本模块保持不依赖 config）。
+    fn test_defaults() -> Value {
+        json!({
+            "desktop_hud": { "position": "top-right" },
+            "afterburner_enabled": true,
+            "tick_sec": 60,
+            "poll_interval_sec": 2.0,
+            "icon_style": "red"
+        })
+    }
+
+    fn validate_t(root: &mut Value) -> Vec<Issue> {
+        validate(root, &test_defaults())
+    }
+
     #[test]
     fn coerces_string_int_and_clamps() {
         let mut v = json!({"ace_throttle": {"delay_sec": "999"}});
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         assert_eq!(v["ace_throttle"]["delay_sec"], 600);
         assert!(issues.iter().any(|i| i.path == "ace_throttle.delay_sec"));
     }
@@ -431,7 +447,7 @@ mod tests {
     #[test]
     fn enum_and_bool_fallback_to_defaults() {
         let mut v = json!({"desktop_hud": {"position": "居中"}, "afterburner_enabled": "maybe"});
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         assert_eq!(v["desktop_hud"]["position"], "top-right");
         assert_eq!(v["afterburner_enabled"], true);
         assert_eq!(issues.len(), 2);
@@ -440,7 +456,7 @@ mod tests {
     #[test]
     fn list_filters_non_strings_and_unknown_keys_kept() {
         let mut v = json!({"rtss_processes": ["rtss.exe", 3, "", "  riva.exe "], "x_unknown": 7});
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         assert_eq!(v["rtss_processes"], json!(["rtss.exe", "riva.exe"]));
         assert_eq!(v["x_unknown"], 7);
         assert_eq!(issues.len(), 1);
@@ -449,7 +465,7 @@ mod tests {
     #[test]
     fn protect_names_gets_explorer_back() {
         let mut v = json!({"popup_guard": {"protect_names": ["qq.exe"]}});
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         let names = v["popup_guard"]["protect_names"].as_array().unwrap();
         assert!(names.iter().any(|x| x == "explorer.exe"));
         assert!(issues.iter().any(|i| i.path == "popup_guard.protect_names"));
@@ -458,7 +474,7 @@ mod tests {
     #[test]
     fn non_object_section_is_flagged_not_crash() {
         let mut v = json!({"desktop_hud": "oops"});
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         assert!(issues.iter().any(|i| i.why.contains("段不是对象")));
         assert!(v["desktop_hud"].is_object());
         assert_eq!(v["desktop_hud"]["position"], "top-right");
@@ -467,14 +483,14 @@ mod tests {
     #[test]
     fn icon_style_invalid_falls_back_to_red_and_is_flagged() {
         let mut v = json!({"icon_style": "blue"});
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         assert_eq!(v["icon_style"], "red");
         assert!(
             issues.iter().any(|i| i.path == "icon_style" && i.got == json!("blue")),
             "invalid icon_style must be recorded: {issues:?}"
         );
         let mut ok = json!({"icon_style": "black"});
-        let no_issues = validate(&mut ok);
+        let no_issues = validate_t(&mut ok);
         assert_eq!(ok["icon_style"], "black");
         assert!(!no_issues.iter().any(|i| i.path == "icon_style"));
     }
@@ -486,7 +502,7 @@ mod tests {
             "poll_interval_sec": "inf",
             "rtss_processes": ["  rtss.exe  ", "afterburner.exe"]
         });
-        let issues = validate(&mut v);
+        let issues = validate_t(&mut v);
         assert_eq!(v["tick_sec"], 60);
         assert_eq!(v["poll_interval_sec"], 2.0);
         assert_eq!(v["rtss_processes"], json!(["rtss.exe", "afterburner.exe"]));
