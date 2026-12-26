@@ -5,10 +5,22 @@
   python tools/package_plugins.py            # cargo build --release + 打包 → dist/plugins/
   python tools/package_plugins.py --deploy   # 打包后拷到 TEST 部署位 plugins/（重启守护生效）
 
+路径可用命令行参数或环境变量覆盖（默认保持仓库相对路径）：
+  --root DIR / WBOX_ROOT                 项目目录
+  --cargo FILE / WBOX_CARGO              cargo.exe 路径
+  --mingw-bin DIR / WBOX_MINGW_BIN       MinGW bin 目录（提供 dlltool/as/gcc/windres）
+  --gcc FILE / WBOX_MINGW_GCC            显式 MinGW gcc 链接器
+  --release-dir DIR / WBOX_RELEASE_DIR   产物 DLL 所在目录（默认 target/release 或 CARGO_TARGET_DIR/release）
+  --dist-dir DIR / WBOX_DIST_DIR         打包输出目录（默认 <root>/dist/plugins）
+  --deploy-dir DIR / WBOX_DEPLOY_DIR     --deploy 目标插件目录（默认 <root>/plugins）
+  --skip-build                           跳过 cargo build，直接打包既有产物
+  --help                                 查看帮助
+
 包结构对齐生产 wbox-plugins: plugin.json {id,version,entry} + 入口 DLL。
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -19,15 +31,57 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CRATES = ROOT / "crates"
 DIST = ROOT / "dist" / "plugins"
+DEPLOY_DIR = ROOT / "plugins"
 CARGO = Path.home() / ".cargo" / "bin" / "cargo.exe"
 # windows-gnu 工具链的 dlltool 需要 as.exe（rustup 不带），w64devkit 提供；
 # 两个目录都要在 PATH，且不能带 w64devkit 的 gcc（干扰 rustc 自带链接器）
 MINGW_BIN = ROOT / "tools" / "mingw-bin"
+GCC_OVERRIDE = None
+RELEASE_DIR_OVERRIDE = None
+
+
+def configure(args: argparse.Namespace) -> None:
+    global ROOT, CRATES, DIST, DEPLOY_DIR, CARGO, MINGW_BIN, GCC_OVERRIDE, RELEASE_DIR_OVERRIDE
+    if args.root:
+        ROOT = Path(args.root).resolve()
+    CRATES = ROOT / "crates"
+    DIST = Path(args.dist_dir).resolve() if args.dist_dir else ROOT / "dist" / "plugins"
+    DEPLOY_DIR = Path(args.deploy_dir).resolve() if args.deploy_dir else ROOT / "plugins"
+    CARGO = Path(args.cargo) if args.cargo else (Path.home() / ".cargo" / "bin" / "cargo.exe")
+    MINGW_BIN = Path(args.mingw_bin) if args.mingw_bin else ROOT / "tools" / "mingw-bin"
+    GCC_OVERRIDE = Path(args.gcc) if args.gcc else (
+        Path(os.environ["WBOX_MINGW_GCC"]) if os.environ.get("WBOX_MINGW_GCC") else None
+    )
+    RELEASE_DIR_OVERRIDE = Path(args.release_dir) if args.release_dir else (
+        Path(os.environ["WBOX_RELEASE_DIR"]) if os.environ.get("WBOX_RELEASE_DIR") else None
+    )
 
 
 def target_release_dir() -> Path:
+    if RELEASE_DIR_OVERRIDE is not None:
+        return RELEASE_DIR_OVERRIDE
     tdir = os.environ.get("CARGO_TARGET_DIR")
     return (Path(tdir) if tdir else (ROOT / "target")) / "release"
+
+
+def resolve_gcc() -> Path:
+    if GCC_OVERRIDE is not None:
+        if not GCC_OVERRIDE.exists():
+            raise SystemExit(f"指定 mingw gcc 不存在: {GCC_OVERRIDE}")
+        return GCC_OVERRIDE
+    candidates = [
+        MINGW_BIN / "x86_64-w64-mingw32-gcc.exe",
+        Path("C:/Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"),
+        Path("D:/01-Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"),
+    ]
+    gcc = next((p for p in candidates if p.exists()), None)
+    if gcc is None:
+        raise SystemExit(
+            "缺 mingw gcc 链接器，候选都不存在: "
+            + ", ".join(str(p) for p in candidates)
+            + "（用 --gcc 或 WBOX_MINGW_GCC 指定）"
+        )
+    return gcc
 
 
 def build() -> None:
@@ -42,15 +96,8 @@ def build() -> None:
     env["PATH"] = os.pathsep.join(tool_bins) + os.pathsep + env.get("PATH", "")
     # v0.9.0 起 workspace cdylib 会走 dlltool；rustup self-contained 的 gcc-shim
     # 找不到 mingw crt，必须显式用真 mingw gcc 当链接驱动。
-    # 2026-12-23：C:\Tools 已不存在（12-16 盘符整理），按候选顺序取第一个存在的 gcc。
-    gcc_candidates = [
-        "C:/Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe",
-        "D:/01-Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe",
-    ]
-    gcc = next((p for p in gcc_candidates if Path(p).exists()), None)
-    if gcc is None:
-        raise SystemExit(f"缺 mingw gcc 链接器，候选都不存在: {gcc_candidates}")
-    env["RUSTFLAGS"] = f"-C linker={gcc}"
+    gcc = resolve_gcc()
+    env["RUSTFLAGS"] = f"-C linker={gcc.as_posix()}"
     for crate_dir in sorted(CRATES.iterdir()):
         if not (crate_dir / "plugin.json").exists():
             continue
@@ -101,8 +148,8 @@ def package() -> list[Path]:
 
 
 def deploy(zips: list[Path]) -> None:
-    dest = ROOT / "plugins"
-    dest.mkdir(exist_ok=True)
+    dest = DEPLOY_DIR
+    dest.mkdir(parents=True, exist_ok=True)
     for z in zips:
         pid = z.name.rsplit("-", 1)[0]
         for old in dest.glob(f"{pid}-*.zip"):
@@ -112,8 +159,25 @@ def deploy(zips: list[Path]) -> None:
     print(f"== 已拷 {len(zips)} 个包到 {dest}（重启守护生效）==")
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="打包 8 个 ABI v3 Rust zip 插件（含 minisign 签名）")
+    p.add_argument("--root", default=os.environ.get("WBOX_ROOT"), help="项目目录（默认脚本上级目录）")
+    p.add_argument("--cargo", default=os.environ.get("WBOX_CARGO"), help="cargo.exe 路径")
+    p.add_argument("--mingw-bin", default=os.environ.get("WBOX_MINGW_BIN"), help="MinGW bin 目录")
+    p.add_argument("--gcc", default=None, help="MinGW gcc 链接器（默认按环境/候选查找）")
+    p.add_argument("--release-dir", default=None, help="release 产物目录（默认 target/release）")
+    p.add_argument("--dist-dir", default=os.environ.get("WBOX_DIST_DIR"), help="zip 输出目录")
+    p.add_argument("--deploy-dir", default=os.environ.get("WBOX_DEPLOY_DIR"), help="--deploy 目标目录")
+    p.add_argument("--deploy", action="store_true", help="打包后拷贝到部署位 plugins/")
+    p.add_argument("--skip-build", action="store_true", help="跳过 cargo build，仅打包")
+    return p.parse_args(argv)
+
+
 if __name__ == "__main__":
-    build()
+    args = parse_args()
+    configure(args)
+    if not args.skip_build:
+        build()
     zips = package()
-    if "--deploy" in sys.argv:
+    if args.deploy:
         deploy(zips)

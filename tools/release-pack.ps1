@@ -1,5 +1,8 @@
 # WBOX-RS release packer (P9). PowerShell 5.1, ASCII-only source.
-# Usage: release-pack.ps1 -Version 0.9.13 [-OutRoot D:\path\to\dist-release] [-Force]
+# Usage: release-pack.ps1 -Version 0.9.13 [-ProjectDir D:\repo] [-OutRoot D:\path\to\dist-release]
+#        [-ExeRoot D:\path\to\release] [-PluginsDir D:\path\to\plugins] [-MingwBin D:\path\to\mingw\bin] [-Force]
+# Paths may also come from WBOX_PROJECT_DIR / WBOX_OUT_ROOT / WBOX_EXE_ROOT /
+# WBOX_PLUGINS_DIR / WBOX_MINGW_BIN environment variables; defaults stay repo-relative.
 # Output: <OutRoot>\v<Version>\  (bundle + signature + metadata)
 # No timestamp literal is hardcoded; all times come from Get-Date / file mtime.
 
@@ -8,24 +11,41 @@ param(
   [string]$Version,
   [string]$OutRoot,
   [string]$ExeRoot = '',
+  [string]$ProjectDir,
+  [string]$PluginsDir,
+  [string]$MingwBin,
   [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = (New-Object System.Text.UTF8Encoding($false))
-$Project = Split-Path -Parent $PSScriptRoot
+if (-not $ProjectDir) { $ProjectDir = $env:WBOX_PROJECT_DIR }
+if (-not $ProjectDir) { $ProjectDir = Split-Path -Parent $PSScriptRoot }
+$Project = [System.IO.Path]::GetFullPath($ProjectDir).TrimEnd('\')
+if (-not $OutRoot) { $OutRoot = $env:WBOX_OUT_ROOT }
 if (-not $OutRoot) { $OutRoot = Join-Path $Project 'target\dist-release' }
 $OutRoot = [System.IO.Path]::GetFullPath($OutRoot).TrimEnd('\')
 $Dest = Join-Path $OutRoot ("v" + $Version)
+if (-not $ExeRoot) { $ExeRoot = $env:WBOX_EXE_ROOT }
 if (-not $ExeRoot) { $ExeRoot = Join-Path $Project 'target\build-rc\release' }
 $ExeRoot = [System.IO.Path]::GetFullPath($ExeRoot).TrimEnd('\')
 $Exe = Join-Path $ExeRoot 'wbox-rs.exe'
 $InstallerExe = Join-Path $ExeRoot 'wbox_installer.exe'
-$Plugins = Join-Path $Project 'plugins'
+if (-not $PluginsDir) { $PluginsDir = $env:WBOX_PLUGINS_DIR }
+if ($PluginsDir) {
+  $Plugins = [System.IO.Path]::GetFullPath($PluginsDir).TrimEnd('\')
+} else {
+  $Plugins = Join-Path $Project 'plugins'
+}
+if (-not $MingwBin) { $MingwBin = $env:WBOX_MINGW_BIN }
+if ($MingwBin) {
+  $MingwBin = [System.IO.Path]::GetFullPath($MingwBin).TrimEnd('\')
+  $env:PATH = $MingwBin + ';' + $env:PATH
+}
 $Key = Join-Path $Project 'tools\minisign.key'
 $Signer = Join-Path $Project 'tools\minisign_sign.py'
 $VerifyRoot = Join-Path $Project 'target\p9-pack-verify'
-$ScriptVer = 'v1.0.0-rc.14'
+$ScriptVer = 'v1.0.0-rc.15'
 
 function Assert([bool]$ok, [string]$msg) { if (-not $ok) { throw "PRECHECK_FAILED: $msg" } }
 function Pre([string]$tag) { "PRECHECK[$tag] time=$((Get-Date).ToString('o')) version=$Version out=$Dest" }

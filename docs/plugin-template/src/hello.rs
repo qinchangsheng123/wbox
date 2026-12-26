@@ -1,13 +1,20 @@
 use wbox_core::config::Config;
+use wbox_core::host_api::{HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+use std::sync::Arc;
 
 pub struct HelloPlugin {
     enabled: bool,
     ticks: u64,
+    host: HostHandle,
 }
 
 pub fn build() -> Box<dyn Plugin> {
-    Box::new(HelloPlugin { enabled: true, ticks: 0 })
+    Box::new(HelloPlugin {
+        enabled: true,
+        ticks: 0,
+        host: Arc::new(NullHost),
+    })
 }
 
 impl Plugin for HelloPlugin {
@@ -21,6 +28,10 @@ impl Plugin for HelloPlugin {
 
     fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
     }
 
     fn on_config(&mut self, _cfg: &Config) {
@@ -40,6 +51,8 @@ impl Plugin for HelloPlugin {
 
     fn on_tick(&mut self, _env: &mut TickEnv) {
         self.ticks = self.ticks.wrapping_add(1);
+        // 所有系统能力必须经 self.host（HostApi 回调）调用；插件不得链接 wbox_core::platform::*。
+        let _ = &self.host;
     }
 
     fn on_start(&mut self, _env: &mut TickEnv) {}
