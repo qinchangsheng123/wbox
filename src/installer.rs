@@ -35,6 +35,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// P2-2：与 guardctl 共用同一套计划任务 COM/PowerShell 实现
+#[path = "platform/task.rs"]
+mod task_sched;
+
 pub const STATE_FILE: &str = "state.json";
 pub const CURRENT_LINK: &str = "current";
 pub const MANIFEST_NAME: &str = "release.json";
@@ -226,80 +230,22 @@ impl TaskState {
 
 /// 只读 COM 查询：返回 (状态, 是否启用)。绝不修改任务（红线）。
 pub fn query_task_state(name: &str) -> Result<(TaskState, bool), String> {
-    use windows::core::BSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
-    use windows::Win32::System::Variant::VARIANT;
-
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let owns_apartment = init.is_ok();
-        let result: windows::core::Result<(TaskState, bool)> = (|| {
-            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-            let empty = VARIANT::default();
-            svc.Connect(&empty, &empty, &empty, &empty)?;
-            let folder = svc.GetFolder(&BSTR::from("\\"))?;
-            let task = folder.GetTask(&BSTR::from(name))?;
-            let st = TaskState::from_i32(task.State()?.0);
-            let enabled = task.Enabled()?.as_bool();
-            Ok((st, enabled))
-        })();
-        if owns_apartment {
-            CoUninitialize();
-        }
-        result.map_err(|e| format!("HRESULT 0x{:08X} ({})", e.code().0 as u32, e))
+    match task_sched::query_task(name)? {
+        Some(st) => Ok((TaskState::from_i32(st.state), st.enabled)),
+        None => Err(format!(
+            "HRESULT 0x{:08X} (任务 {} 不存在)",
+            0x8007_0002u32, name
+        )),
     }
 }
 
 /// COM 启动任务。**禁用任务 fail-closed 拒启**——安装器不得擅自启用任务
 /// （§5 红线：生产 WBOX 任务 Disabled，安装器绝不能替用户启用）。
 pub fn start_task_com(name: &str) -> Result<(), String> {
-    use windows::core::BSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
-    use windows::Win32::System::Variant::VARIANT;
-
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let owns_apartment = init.is_ok();
-        let result: windows::core::Result<()> = (|| {
-            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-            let empty = VARIANT::default();
-            svc.Connect(&empty, &empty, &empty, &empty)?;
-            let folder = svc.GetFolder(&BSTR::from("\\"))?;
-            let task = folder.GetTask(&BSTR::from(name))?;
-            if task.Enabled()?.0 == 0 {
-                // windows crate 的 Result 只带 HRESULT，禁用拒绝用专用码提示；
-                // 外层 map_err 统一格式化后，消息里已有 fail-closed 说明
-                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
-                    0x80041326u32 as i32, // SCHED_E_TASK_DISABLED 语义占位
-                )));
-            }
-            let _running = task.Run(&empty)?;
-            Ok(())
-        })();
-        if owns_apartment {
-            CoUninitialize();
-        }
-        result.map_err(|e| {
-            let hr: windows::core::HRESULT = e.code();
-            if hr.0 as u32 == 0x80041326 {
-                format!("任务 {} 处于 Disabled，安装器禁止擅自启用（§5 fail-closed）", name)
-            } else {
-                format!("HRESULT 0x{:08X} ({})", hr.0 as u32, e)
-            }
-        })
-    }
+    task_sched::start_task(name, false).map(|_| ())
 }
 
-/// Setup 用：创建/更新登录触发的计划任务（Highest，IgnoreNew）。纯 COM。
-/// 任务目标固定指向 `<root>\bin\current\wbox-rs.exe run`，切换完成后即有效。
+/// Setup 用：创建/更新登录触发的计划任务（Highest，IgnoreNew）。纯 COM，实现统一在平台层。
 pub fn register_task_com(
     name: &str,
     exe: &str,
@@ -307,60 +253,7 @@ pub fn register_task_com(
     cwd: &str,
     description: &str,
 ) -> Result<(), String> {
-    use windows::core::{BSTR, Interface};
-    use windows::Win32::Foundation::VARIANT_BOOL;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::System::TaskScheduler::{
-        IExecAction, ITaskService, TaskScheduler, TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE,
-        TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST,
-        TASK_TRIGGER_LOGON,
-    };
-    use windows::Win32::System::Variant::VARIANT;
-
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let owns_apartment = init.is_ok();
-        let result: windows::core::Result<()> = (|| {
-            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-            let empty = VARIANT::default();
-            svc.Connect(&empty, &empty, &empty, &empty)?;
-            let folder = svc.GetFolder(&BSTR::from("\\"))?;
-            let def = svc.NewTask(0)?;
-            def.RegistrationInfo()?.SetDescription(&BSTR::from(description))?;
-            let settings = def.Settings()?;
-            settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
-            settings.SetStartWhenAvailable(VARIANT_BOOL::from(true))?;
-            settings.SetExecutionTimeLimit(&BSTR::from("PT26H"))?;
-            let principal = def.Principal()?;
-            principal.SetRunLevel(TASK_RUNLEVEL_HIGHEST)?;
-            principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
-            let triggers = def.Triggers()?;
-            triggers.Create(TASK_TRIGGER_LOGON)?;
-            let actions = def.Actions()?;
-            let action = actions.Create(TASK_ACTION_EXEC)?;
-            let exec: IExecAction = action.cast()?;
-            exec.SetPath(&BSTR::from(exe))?;
-            exec.SetArguments(&BSTR::from(args))?;
-            exec.SetWorkingDirectory(&BSTR::from(cwd))?;
-            folder.RegisterTaskDefinition(
-                &BSTR::from(name),
-                &def,
-                TASK_CREATE_OR_UPDATE.0,
-                &empty,
-                &empty,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                &empty,
-            )?;
-            Ok(())
-        })();
-        if owns_apartment {
-            CoUninitialize();
-        }
-        result.map_err(|e| format!("HRESULT 0x{:08X} ({})", e.code().0 as u32, e))
-    }
+    task_sched::register_logon_task(name, exe, args, cwd, description)
 }
 
 const UNINSTALL_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WBOX-RS";
@@ -480,36 +373,7 @@ pub fn remove_uninstall_entry() -> Result<(), String> {
 /// P4：注销计划任务（COM DeleteTask）。任务不存在（0x80070002）视为
 /// 已注销，幂等成功；其余 COM 错误如实上抛。仅卸载器收尾使用。
 pub fn unregister_task_com(name: &str) -> Result<(), String> {
-    use windows::core::BSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
-    use windows::Win32::System::Variant::VARIANT;
-
-    unsafe {
-        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let owns_apartment = init.is_ok();
-        let result: windows::core::Result<()> = (|| {
-            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-            let empty = VARIANT::default();
-            svc.Connect(&empty, &empty, &empty, &empty)?;
-            let folder = svc.GetFolder(&BSTR::from("\\"))?;
-            if let Err(e) = folder.GetTask(&BSTR::from(name)) {
-                if e.code().0 as u32 == 0x80070002 {
-                    return Ok(()); // 任务不存在 = 已注销（幂等）
-                }
-                return Err(e);
-            }
-            folder.DeleteTask(&BSTR::from(name), 0)?;
-            Ok(())
-        })();
-        if owns_apartment {
-            CoUninitialize();
-        }
-        result.map_err(|e| format!("HRESULT 0x{:08X} ({})", e.code().0 as u32, e))
-    }
+    task_sched::unregister_task(name)
 }
 
 /// 等守护优雅退出：写 stop.flag 后轮询，守护退出路径会删 flag（main.rs），

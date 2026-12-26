@@ -20,12 +20,12 @@ pub fn pick_guard_task(has_prod: bool, has_test: bool) -> &'static str {
 
 /// 运行期解析实际守护计划任务名（优先 WBOX-RS，兼容旧测试环境 WBOX-RS-TEST）。
 pub fn resolve_guard_task() -> &'static str {
-    let has_prod = matches!(crate::guardctl::query_task_state_com(GUARD_TASK_NAME), Ok((true, _)));
+    let has_prod = matches!(crate::platform::task::query_task(GUARD_TASK_NAME), Ok(Some(_)));
     if has_prod {
         return GUARD_TASK_NAME;
     }
     let has_test =
-        matches!(crate::guardctl::query_task_state_com(GUARD_LEGACY_TEST_TASK_NAME), Ok((true, _)));
+        matches!(crate::platform::task::query_task(GUARD_LEGACY_TEST_TASK_NAME), Ok(Some(_)));
     pick_guard_task(has_prod, has_test)
 }
 

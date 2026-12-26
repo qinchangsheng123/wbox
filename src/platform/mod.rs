@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod state;
+pub mod task;
 
 /// 守护可能写入的核心日志文件名（面板只经 platform 探测，不直接拼路径）。
 pub const CORE_LOG_FILE: &str = "guard_rs.log";
@@ -39,6 +40,17 @@ impl Drop for StaGuard {
 /// 因此面板只能通过这一个平台入口拉起计划任务（内部复用 guardctl::start_guard）。
 pub fn start_guard_when_offline() -> Result<String, String> {
     crate::guardctl::start_guard(crate::platform::state::resolve_guard_task())
+}
+
+/// 本地时间戳（诊断包文件名，平台封装）。
+pub fn local_stamp() -> String {
+    unsafe {
+        let st = windows::Win32::System::SystemInformation::GetLocalTime();
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
 }
 
 /// 系统模态确认框（是/否）。仅用于确认类交互，不执行包内代码。
