@@ -12,20 +12,11 @@
 
 use wbox_core::config::{Config, ShutdownBinConf};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+use wbox_core::platform::{win_sys, win_ui};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
-use windows::Win32::System::Threading::SetProcessShutdownParameters;
-use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
-use windows::Win32::UI::WindowsAndMessaging as uwm;
-
-static CLASS_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn lock_or<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -36,7 +27,6 @@ const QUERY_WAIT_SEC: u64 = 4;
 const BLOCK_W: i32 = 420;
 const BLOCK_H: i32 = 150;
 const SHUTDOWN_LEVEL: u32 = 0x100;
-const SHERB_FLAGS: u32 = 0x1 | 0x2 | 0x4; // NOCONFIRMATION | NOPROGRESSUI | NOSOUND
 /// 空回收站的 HRESULT（不是失败，2026-11-22 生产实测）
 const HR_ALREADY_EMPTY: u32 = 0x8000_FFFF;
 
@@ -80,21 +70,11 @@ pub struct ShutdownBinPlugin {
 }
 
 fn query_recycle_bin() -> Option<(i64, i64)> {
-    unsafe {
-        let mut info = SHQUERYRBINFO::default();
-        info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
-        SHQueryRecycleBinW(PCWSTR::null(), &mut info).ok()?;
-        Some((info.i64NumItems, info.i64Size))
-    }
+    win_sys::query_recycle_bin()
 }
 
 fn empty_recycle_bin() -> u32 {
-    unsafe {
-        match SHEmptyRecycleBinW(None, PCWSTR::null(), SHERB_FLAGS) {
-            Ok(()) => 0,
-            Err(e) => e.code().0 as u32,
-        }
-    }
+    win_sys::empty_recycle_bin()
 }
 
 /// 清理 worker：epoch 作废检查在清空之前（用户取消关机后绝不能真去清）
@@ -103,15 +83,7 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
         shared.log("关机已取消，本轮回收站清理作废（不落盘、不发事件）");
         return;
     }
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize(); }
-            }
-        }
-    }
-    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() });
+    let _com = win_sys::init_com_sta();
     let t0 = std::time::Instant::now();
     let before = query_recycle_bin();
     let hr = empty_recycle_bin();
@@ -153,14 +125,7 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
     finish_clean(&shared);
     // 通知窗口线程放行
     if let Some(h) = *lock_or(&shared.hwnd) {
-        unsafe {
-            let _ = uwm::PostMessageW(
-                Some(HWND(h as *mut core::ffi::c_void)),
-                WM_APP_RELEASE,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        let _ = win_ui::post_message(h, WM_APP_RELEASE, 0, 0);
     }
 }
 
@@ -208,41 +173,31 @@ fn release_watchdog(shared: Arc<Shared>, max_wait: u32) {
         ));
     }
     if let Some(h) = *lock_or(&shared.hwnd) {
-        unsafe {
-            let _ = uwm::PostMessageW(
-                Some(HWND(h as *mut core::ffi::c_void)),
-                WM_APP_RELEASE,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        let _ = win_ui::post_message(h, WM_APP_RELEASE, 0, 0);
     }
 }
 
 fn release_block(hwnd: isize) {
-    unsafe {
-        let h = HWND(hwnd as *mut core::ffi::c_void);
-        let _ = uwm::ShowWindow(h, uwm::SW_HIDE);
-        let _ = ShutdownBlockReasonDestroy(h);
-    }
+    win_ui::show_window(hwnd, false);
+    win_sys::shutdown_block_reason_destroy(hwnd);
 }
 
 unsafe extern "system" fn wndproc(
-    hwnd: HWND,
+    hwnd: win_ui::Hwnd,
     msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+    wparam: usize,
+    lparam: isize,
+) -> isize {
     SHARED.with(|cell| {
         let shared = match cell.borrow().as_ref() {
             Some(s) => s.clone(),
-            None => return uwm::DefWindowProcW(hwnd, msg, wparam, lparam),
+            None => return win_ui::def_window_proc(hwnd, msg, wparam, lparam),
         };
         match msg {
-            uwm::WM_QUERYENDSESSION => {
+            win_ui::WM_QUERYENDSESSION => {
                 // 阶段一：立即起清理，同步等至多 4 秒
                 // v1.2.0 对齐：注销固定不清理（clean_on_logoff 选项已删除），只监听关机 / 重启
-                let logoff = (lparam.0 as u32 & uwm::ENDSESSION_LOGOFF) != 0;
+                let logoff = (lparam as u32 & win_ui::ENDSESSION_LOGOFF) != 0;
                 let cfg = lock_or(&shared.cfg).clone();
                 if cfg.enabled && !logoff {
                     start_clean(&shared, logoff);
@@ -257,35 +212,31 @@ unsafe extern "system" fn wndproc(
                         done = g;
                     }
                 }
-                LRESULT(1) // 同意关机
+                1 // 同意关机
             }
-            uwm::WM_ENDSESSION => {
-                let logoff = (lparam.0 as u32 & uwm::ENDSESSION_LOGOFF) != 0;
-                if wparam.0 != 0 {
+            win_ui::WM_ENDSESSION => {
+                let logoff = (lparam as u32 & win_ui::ENDSESSION_LOGOFF) != 0;
+                if wparam != 0 {
                     let cfg = lock_or(&shared.cfg).clone();
                     if cfg.enabled && !logoff {
                         start_clean(&shared, logoff);
                         let done = *lock_or(&shared.done);
                         if !done {
                             // 阶段二：可见等待窗口 + 阻止理由，系统会一直等
-                            let h = hwnd.0 as isize;
-                            *lock_or(&shared.hwnd) = Some(h);
-                            let reason_w: Vec<u16> =
-                                "WBOX-rs 正在清空回收站，马上就好…\0".encode_utf16().collect();
-                            let _ = ShutdownBlockReasonCreate(
+                            *lock_or(&shared.hwnd) = Some(hwnd);
+                            let _ = win_sys::shutdown_block_reason_create(
                                 hwnd,
-                                PCWSTR::from_raw(reason_w.as_ptr()),
+                                "WBOX-rs 正在清空回收站，马上就好…",
                             );
-                            let cx = uwm::GetSystemMetrics(uwm::SM_CXSCREEN);
-                            let cy = uwm::GetSystemMetrics(uwm::SM_CYSCREEN);
-                            let _ = uwm::SetWindowPos(
+                            let (cx, cy) = win_ui::screen_size();
+                            let _ = win_ui::set_window_pos(
                                 hwnd,
-                                Some(HWND(usize::MAX as *mut core::ffi::c_void)), // HWND_TOPMOST
+                                Some(win_ui::INSERT_TOPMOST),
                                 (cx - BLOCK_W).max(0) / 2,
                                 (cy - BLOCK_H).max(0) / 2,
                                 BLOCK_W,
                                 BLOCK_H,
-                                uwm::SWP_NOACTIVATE | uwm::SWP_SHOWWINDOW,
+                                win_ui::SWP_NOACTIVATE | win_ui::SWP_SHOWWINDOW,
                             );
                             shared.log(&format!(
                                 "清理仍在进行，显示等待窗口并挂起关机（最长 {} 秒）",
@@ -306,101 +257,55 @@ unsafe extern "system" fn wndproc(
                     shared.epoch.fetch_add(1, Ordering::SeqCst);
                     shared.log("系统关机被取消，已放行");
                 }
-                LRESULT(0)
+                0
             }
             WM_APP_RELEASE => {
                 if let Some(h) = *lock_or(&shared.hwnd) {
                     release_block(h);
                 }
-                LRESULT(0)
+                0
             }
-            uwm::WM_CLOSE => {
-                let _ = uwm::DestroyWindow(hwnd);
-                LRESULT(0)
+            win_ui::WM_CLOSE => {
+                let _ = win_ui::destroy_window(hwnd);
+                0
             }
-            uwm::WM_DESTROY => {
+            win_ui::WM_DESTROY => {
                 *lock_or(&shared.hwnd) = None;
-                uwm::PostQuitMessage(0);
-                LRESULT(0)
+                win_ui::post_quit_message(0);
+                0
             }
-            _ => uwm::DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => win_ui::def_window_proc(hwnd, msg, wparam, lparam),
         }
     })
 }
 
 fn watcher_main(shared: Arc<Shared>) {
     SHARED.with(|cell| *cell.borrow_mut() = Some(shared.clone()));
-    unsafe {
-        let _ = SetProcessShutdownParameters(SHUTDOWN_LEVEL, 0);
-        let Ok(hinst) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else {
-            shared.log("GetModuleHandleW 失败（监听线程退出）");
+    win_sys::set_process_shutdown_parameters(SHUTDOWN_LEVEL);
+    let class = match win_ui::register_class_with_retry("WBOX_rs_shutdown_bin", wndproc) {
+        Ok(c) => c,
+        Err(e) => {
+            shared.log(&format!("{}（监听线程退出）", e));
             return;
-        };
-        let mut wc = uwm::WNDCLASSW::default();
-        wc.lpfnWndProc = Some(wndproc);
-        wc.hInstance = hinst.into();
-        let cls_w = {
-            let mut chosen = None;
-            for _ in 0..4096 {
-                let seq = CLASS_SEQ.fetch_add(1, Ordering::SeqCst);
-                let name = format!("WBOX_rs_shutdown_bin_{}_{}", std::process::id(), seq);
-                let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
-                wc.lpszClassName = PCWSTR::from_raw(w.as_ptr());
-                if uwm::RegisterClassW(&wc) != 0 {
-                    chosen = Some(w);
-                    break;
-                }
-            }
-            match chosen {
-                Some(w) => w,
-                None => {
-                    shared.log("RegisterClassW 失败（监听线程退出）");
-                    return;
-                }
-            }
-        };
-        let title_w: Vec<u16> = "WBOX-rs 回收站\0".encode_utf16().collect();
-        let hwnd = uwm::CreateWindowExW(
-            uwm::WINDOW_EX_STYLE(0),
-            PCWSTR::from_raw(cls_w.as_ptr()),
-            PCWSTR::from_raw(title_w.as_ptr()),
-            uwm::WINDOW_STYLE(0), // 隐藏顶层窗口（不能用 HWND_MESSAGE：收不到关机广播）
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        );
-        match hwnd {
-            Ok(h) => {
-                *lock_or(&shared.hwnd) = Some(h.0 as isize);
-                shared.log(&format!("关机监听已就绪（hwnd={:?}，注销不清理）",
-                    *lock_or(&shared.hwnd)));
-            }
-            Err(e) => {
-                shared.log(&format!("CreateWindowExW 失败：{}（监听线程退出）", e));
-                let _ = uwm::UnregisterClassW(PCWSTR::from_raw(cls_w.as_ptr()), Some(hinst.into()));
-                return;
-            }
         }
-        let mut msg = uwm::MSG::default();
-        loop {
-            let r = uwm::GetMessageW(&mut msg, None, 0, 0);
-            if r.0 <= 0 {
-                break; // WM_QUIT 或出错
-            }
-            let _ = uwm::TranslateMessage(&msg);
-            uwm::DispatchMessageW(&msg);
+    };
+    match win_ui::create_window(&class, "WBOX-rs 回收站", 0, 0, None, 0, 0) {
+        Ok(h) => {
+            *lock_or(&shared.hwnd) = Some(h);
+            shared.log(&format!(
+                "关机监听已就绪（hwnd={:?}，注销不清理）",
+                *lock_or(&shared.hwnd)
+            ));
         }
-        *lock_or(&shared.hwnd) = None;
-        let _ = uwm::UnregisterClassW(
-            PCWSTR::from_raw(cls_w.as_ptr()),
-            Some(hinst.into()),
-        );
+        Err(e) => {
+            shared.log(&format!("{}（监听线程退出）", e));
+            return;
+        }
     }
+    while let Some(msg) = win_ui::get_message() {
+        win_ui::dispatch_message(&msg);
+    }
+    *lock_or(&shared.hwnd) = None;
 }
 
 impl Plugin for ShutdownBinPlugin {
@@ -418,14 +323,7 @@ impl Plugin for ShutdownBinPlugin {
             *lock_or(&shared.cfg) = self.cfg.clone();
             if !self.cfg.enabled {
                 if let Some(h) = *lock_or(&shared.hwnd) {
-                    unsafe {
-                        let _ = uwm::PostMessageW(
-                            Some(windows::Win32::Foundation::HWND(h as *mut core::ffi::c_void)),
-                            uwm::WM_CLOSE,
-                            windows::Win32::Foundation::WPARAM(0),
-                            windows::Win32::Foundation::LPARAM(0),
-                        );
-                    }
+                    let _ = win_ui::post_message(h, win_ui::WM_CLOSE, 0, 0);
                 }
                 shared.log("关机清回收站已热禁用，已关闭监听窗口与线程");
                 self.watcher = None;
@@ -461,14 +359,7 @@ impl Plugin for ShutdownBinPlugin {
         if let Some(shared) = &self.shared {
             let hwnd = *lock_or(&shared.hwnd);
             if let Some(h) = hwnd {
-                unsafe {
-                    let _ = uwm::PostMessageW(
-                        Some(windows::Win32::Foundation::HWND(h as *mut core::ffi::c_void)),
-                        uwm::WM_CLOSE,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                }
+                let _ = win_ui::post_message(h, win_ui::WM_CLOSE, 0, 0);
                 log("回收站监听已收摊");
             }
         }
@@ -496,8 +387,8 @@ mod tests {
     #[test]
     fn wm_app_release_is_custom_range() {
         assert_eq!(WM_APP_RELEASE, 0x8001);
-        assert_eq!(uwm::WM_QUERYENDSESSION, 17);
-        assert_eq!(uwm::WM_ENDSESSION, 22);
+        assert_eq!(win_ui::WM_QUERYENDSESSION, 17);
+        assert_eq!(win_ui::WM_ENDSESSION, 22);
     }
 
     /// R10/P-B3 回归测试：热禁用时 on_config 必须同步更新 shared.cfg 并清理 watcher/shared 句柄。

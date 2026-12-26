@@ -11,13 +11,9 @@
 
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use wbox_core::config::IdleShutdownConf;
+use wbox_core::platform::win_sys;
 use std::collections::HashMap;
-use std::os::windows::process::CommandExt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use windows::Win32::System::Shutdown::{AbortSystemShutdownW, InitiateSystemShutdownExW};
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
-use windows::Win32::Foundation::SYSTEMTIME;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 /// 关机失败重试退避（秒）。失败不再永久卡死：每 300s 自动重试一次。
 const SHUTDOWN_RETRY_SEC: u64 = 300;
@@ -28,40 +24,7 @@ const SHUTDOWN_ALERT_FILE: &str = "shutdown_alert.tmp";
 /// 提权令牌里该权限默认 present-disabled，不启用直接调 InitiateSystemShutdownExW
 /// 必报 0x80070005（2026-12-11 会话/Highest 任务双上下文实证，见 §22）。
 fn enable_shutdown_privilege() -> Result<(), String> {
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID};
-    use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY, SE_PRIVILEGE_ENABLED, TOKEN_PRIVILEGES,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &mut token)
-            .map_err(|e| format!("OpenProcessToken: {}", e))?;
-        let mut luid = LUID::default();
-        if let Err(e) = LookupPrivilegeValueW(
-            windows::core::PCWSTR::null(),
-            windows::core::w!("SeShutdownPrivilege"),
-            &mut luid,
-        ) {
-            let _ = CloseHandle(token);
-            return Err(format!("LookupPrivilegeValue: {}", e));
-        }
-        let tp = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
-        };
-        let r = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
-        // 必须在 CloseHandle(token) 之前读取 GetLastError，避免被后续 Win32 调用覆写
-        let last_err = GetLastError();
-        let _ = CloseHandle(token);
-        r.map_err(|e| format!("AdjustTokenPrivileges: {}", e))?;
-        // 该 API 成功返回也可能 ERROR_NOT_ALL_ASSIGNED（令牌根本没持有此权限）
-        if last_err == ERROR_NOT_ALL_ASSIGNED {
-            return Err("ERROR_NOT_ALL_ASSIGNED（令牌未持有该权限）".into());
-        }
-        Ok(())
-    }
+    win_sys::enable_privilege("SeShutdownPrivilege")
 }
 
 /// 时间窗判定（纯函数，可测）。start==end 表示全天。
@@ -113,21 +76,7 @@ pub fn decide(
 
 /// 进程内核+用户时间（100ns 单位），OpenProcess(0x1000) 低权限查询
 fn process_times(pid: u32) -> Option<(u64, u64)> {
-    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut c = windows::Win32::Foundation::FILETIME::default();
-        let mut e = windows::Win32::Foundation::FILETIME::default();
-        let mut k = windows::Win32::Foundation::FILETIME::default();
-        let mut u = windows::Win32::Foundation::FILETIME::default();
-        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
-        let _ = windows::Win32::Foundation::CloseHandle(h);
-        if !ok {
-            return None;
-        }
-        let conv = |ft: windows::Win32::Foundation::FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
-        Some((conv(k), conv(u)))
-    }
+    win_sys::process_times(pid)
 }
 
 fn cpu_count() -> f64 {
@@ -344,28 +293,16 @@ impl IdleShutdown {
     }
 
     fn local_hm() -> (u32, u32) {
-        unsafe {
-            let st: SYSTEMTIME = GetLocalTime();
-            (st.wHour as u32, st.wMinute as u32)
-        }
+        win_sys::local_hm()
     }
 
+    #[allow(dead_code)]
     fn idle_secs_from_ticks(now_ms: u32, last_ms: u32) -> u64 {
         now_ms.wrapping_sub(last_ms) as u64 / 1000
     }
 
     fn idle_secs() -> u64 {
-        unsafe {
-            let mut li = LASTINPUTINFO {
-                cbSize: core::mem::size_of::<LASTINPUTINFO>() as u32,
-                dwTime: 0,
-            };
-            if GetLastInputInfo(&mut li).as_bool() {
-                Self::idle_secs_from_ticks(GetTickCount(), li.dwTime)
-            } else {
-                0 // 读不到 = 无法确认空闲 = 保守判忙
-            }
-        }
+        win_sys::input_idle_secs().unwrap_or(0)
     }
 
     fn cancel_flag_exists(&self, env: &TickEnv) -> bool {
@@ -379,14 +316,10 @@ impl IdleShutdown {
         if !self.conf.dry_run && self.conf.nas_shutdown && !self.conf.nas_helper.is_empty() {
             let helper = std::path::PathBuf::from(&self.conf.nas_helper);
             if helper.exists() {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let app_log = env.log.clone();
                 std::thread::spawn(move || {
-                    match std::process::Command::new("python")
-                        .arg(&helper)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                    {
+                    let args = vec![helper.into_os_string()];
+                    match win_sys::run_hidden_command("python", &args) {
                         Ok(o) if o.status.success() => app_log.write("idle_shutdown", "飞牛 NAS 已关闭"),
                         Ok(o) => app_log.write("idle_shutdown", &format!("NAS 关机异常: {}", String::from_utf8_lossy(&o.stderr))),
                         Err(e) => app_log.write("idle_shutdown", &format!("NAS 关机异常: {}", e)),
@@ -404,27 +337,20 @@ impl IdleShutdown {
             Ok(()) => "已启用".to_string(),
             Err(e) => format!("启用失败({})", e),
         };
-        let msg: Vec<u16> = self.conf.shutdown_reason.encode_utf16().chain([0]).collect();
-        unsafe {
-            match InitiateSystemShutdownExW(
-                windows::core::PCWSTR::null(),
-                windows::core::PCWSTR::from_raw(msg.as_ptr()),
-                self.conf.countdown_sec as u32,
-                false,
-                false,
-                windows::Win32::System::Shutdown::SHUTDOWN_REASON(0),
-            ) {
-                Ok(()) => {
-                    env.log.write(
-                        "idle_shutdown",
-                        &format!("已发起关机：{} 秒后（{}）", self.conf.countdown_sec, self.conf.shutdown_reason),
-                    );
-                    // 成功即清告警，面板红点随下次 status 回合消失
-                    let _ = std::fs::remove_file(env.app_dir.join(SHUTDOWN_ALERT_FILE));
-                    true
-                }
-                Err(e) => self.record_shutdown_failure(env, &e.to_string(), &priv_msg)
+        match win_sys::initiate_shutdown(
+            &self.conf.shutdown_reason,
+            self.conf.countdown_sec as u32,
+        ) {
+            Ok(()) => {
+                env.log.write(
+                    "idle_shutdown",
+                    &format!("已发起关机：{} 秒后（{}）", self.conf.countdown_sec, self.conf.shutdown_reason),
+                );
+                // 成功即清告警，面板红点随下次 status 回合消失
+                let _ = std::fs::remove_file(env.app_dir.join(SHUTDOWN_ALERT_FILE));
+                true
             }
+            Err(e) => self.record_shutdown_failure(env, &e, &priv_msg),
         }
     }
 }
@@ -441,9 +367,7 @@ impl Plugin for IdleShutdown {
     fn on_config(&mut self, cfg: &wbox_core::config::Config) {
         self.conf = cfg.idle_shutdown.clone();
         if !self.conf.enabled && self.shutdown_pending {
-            unsafe {
-                let _ = AbortSystemShutdownW(windows::core::PCWSTR::null());
-            }
+            let _ = win_sys::abort_shutdown();
             self.shutdown_pending = false;
             self.armed = false;
             self.quiet_since = None;
@@ -456,9 +380,7 @@ impl Plugin for IdleShutdown {
     /// 守护退出 ≠ 任务结束，别留一个"没人管"的定时关机。
     fn on_exit(&mut self, _reason: &str, log: &dyn Fn(&str)) {
         if self.shutdown_pending {
-            unsafe {
-                let _ = AbortSystemShutdownW(windows::core::PCWSTR::null());
-            }
+            let _ = win_sys::abort_shutdown();
             self.shutdown_pending = false;
             self.armed = false;
             self.quiet_since = None;
@@ -469,9 +391,7 @@ impl Plugin for IdleShutdown {
     fn on_tick(&mut self, env: &mut TickEnv) {
         // 取消口
         if self.shutdown_pending && self.cancel_flag_exists(env) {
-            unsafe {
-                let _ = AbortSystemShutdownW(windows::core::PCWSTR::null());
-            }
+            let _ = win_sys::abort_shutdown();
             self.shutdown_pending = false;
             self.armed = false; // 取消后要求重新观察忙碌，宁可不关
             self.quiet_since = None;
@@ -723,15 +643,12 @@ mod tests {
         let ok = p.trigger_shutdown(&env);
         assert!(ok, "initiate must succeed after enabling privilege");
         // 立即撤销（同一函数体内，窗口为毫秒级），断言撤销成功
-        unsafe {
-            use windows::core::PCWSTR;
-            let r = AbortSystemShutdownW(PCWSTR::null());
-            assert!(
-                r.is_ok(),
-                "ABORT FAILED ({:?}): pending shutdown left behind, cancel manually now",
-                r
-            );
-        }
+        let r = win_sys::abort_shutdown();
+        assert!(
+            r.is_ok(),
+            "ABORT FAILED ({:?}): pending shutdown left behind, cancel manually now",
+            r
+        );
         assert!(!p.shutdown_pending);
     }
 

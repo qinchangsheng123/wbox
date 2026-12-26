@@ -2428,7 +2428,6 @@ version = "0.8.0"
 dependencies = [
  "serde_json",
  "wbox-core",
- "windows 0.101.0",
 ]
 
 [[package]]
@@ -2443,7 +2442,6 @@ name = "plugin-idle-shutdown"
 version = "0.8.0"
 dependencies = [
  "wbox-core",
- "windows 0.101.0",
 ]
 
 [[package]]
@@ -2467,7 +2465,6 @@ version = "0.8.0"
 dependencies = [
  "serde_json",
  "wbox-core",
- "windows 0.101.0",
 ]
 
 [[package]]

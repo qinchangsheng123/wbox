@@ -11,11 +11,3 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wbox-core = { path = "../wbox-core", default-features = false }
-windows = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Shutdown",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_UI_Input_KeyboardAndMouse",
-] }

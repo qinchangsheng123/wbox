@@ -10,15 +10,13 @@
 
 use wbox_core::config::{Config, LocalAiConf};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use std::os::windows::process::CommandExt;
+use wbox_core::platform::win_sys;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const EXTERNAL_LOST_STREAK: u32 = 3;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 const READY_NAME: &str = "local_ai_ready.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,9 +152,15 @@ fn http_json(port: u16, path: &str, timeout_sec: u64) -> Result<serde_json::Valu
             "curl.exe".into()
         }
     };
-    let out = std::process::Command::new(curl)
-        .args(["-s", "--noproxy", "*", "--max-time", &timeout_sec.to_string(), &url])
-        .creation_flags(CREATE_NO_WINDOW)
+    let args = vec![
+        "-s".to_string(),
+        "--noproxy".to_string(),
+        "*".to_string(),
+        "--max-time".to_string(),
+        timeout_sec.to_string(),
+        url,
+    ];
+    let out = win_sys::command_hidden(&curl, &args)
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -218,9 +222,7 @@ fn do_start(inner: Arc<Inner>) {
     write_ready(&cfg, "starting", &[]);
     let cold_start = Instant::now();
     let args = server_args(&cfg);
-    let spawned = std::process::Command::new(&args[0])
-        .args(&args[1..])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    let spawned = win_sys::command_hidden_detached(&args[0], &args[1..])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();

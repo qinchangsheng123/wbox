@@ -6,9 +6,12 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod daemon;
 pub mod proc_win;
 pub mod state;
 pub mod throttle;
+pub mod win_sys;
+pub mod win_ui;
 #[cfg(feature = "ace-service")]
 pub mod ace;
 #[cfg(feature = "game-lib")]
@@ -42,15 +45,6 @@ pub trait ProcSnapshotProvider: Send + Sync {
 
 #[cfg(not(feature = "sysinfo-procs"))]
 struct EmptyProcProvider;
-#[cfg(not(feature = "sysinfo-procs"))]
-struct EmptyProcSession;
-
-#[cfg(not(feature = "sysinfo-procs"))]
-impl ProcSession for EmptyProcSession {
-    fn snapshot(&mut self) -> ProcSnapshot {
-        ProcSnapshot { entries: Vec::new() }
-    }
-}
 
 #[cfg(not(feature = "sysinfo-procs"))]
 impl ProcSnapshotProvider for EmptyProcProvider {
