@@ -548,4 +548,19 @@ pub type HostHandle = Arc<dyn HostApi>;
 /// 惰性空宿主：插件对象在 `bind_host` 之前使用；宿主加载器始终注入 `RealHostApi`。
 pub struct NullHost;
 
-impl HostApi for NullHost {}
+impl HostApi for NullHost {
+    // 显式覆盖 daemon 相关默认实现，避免未绑定时把 serde_json json! 默认体链接进插件 DLL。
+    fn daemon_request(&self, _pipe_name: &str, _request: &Value) -> Result<Value, String> {
+        Err("守护未连接".into())
+    }
+    fn daemon_config_get(&self, _pipe_name: &str) -> Result<Value, String> {
+        Err("守护未连接".into())
+    }
+    fn daemon_config_patch(
+        &self,
+        _pipe_name: &str,
+        _items: &[(Vec<String>, Value)],
+    ) -> Result<Value, String> {
+        Err("守护未连接".into())
+    }
+}

@@ -945,6 +945,53 @@ mod tests {
         assert!(check_abi_version("current", 3).is_ok());
     }
 
+    #[test]
+    fn real_release_abi_v3_dll_bind_host_lifecycle() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            ("plugin_afterburner.dll", "afterburner"),
+            ("plugin_gamepp.dll", "gamepp"),
+            ("plugin_ace.dll", "ace"),
+        ];
+        let mut tested = 0;
+        for (dll, id) in candidates {
+            let path = root.join("target").join("release").join(dll);
+            if !path.is_file() {
+                continue;
+            }
+            let host: HostHandle = std::sync::Arc::new(wbox_core::platform::RealHostApi);
+            let (lid, _ver, mut plugin, _lib) =
+                load_verified(id.to_string(), "real-dll".to_string(), &path, host)
+                    .unwrap_or_else(|e| panic!("加载真实 release ABI v3 DLL 失败 {}: {}", dll, e));
+            assert_eq!(lid, id);
+            assert_eq!(plugin.id(), id);
+            let mut cfg = wbox_core::config::Config::default();
+            cfg.afterburner.enabled = false;
+            cfg.gamepp.enabled = false;
+            cfg.ace_cleanup.enabled = false;
+            cfg.ace_throttle.enabled = false;
+            plugin.on_config(&cfg);
+            let dir = tdir(&format!("real-dll-{}", id));
+            let log = EventLog::new(&dir);
+            let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
+            let mut env = wbox_core::plugin::TickEnv {
+                snapshot: &snap,
+                log: &log,
+                app_dir: &dir,
+                session_active: false,
+                now: std::time::Instant::now(),
+            };
+            plugin.on_tick(&mut env);
+            plugin.on_exit("test", &|_| {});
+            drop(plugin);
+            let _ = std::fs::remove_dir_all(&dir);
+            tested += 1;
+        }
+        if tested == 0 {
+            eprintln!("跳过真实 DLL 跨边界测试：先执行 cargo build --workspace --release --offline");
+        }
+    }
+
     /// 插件目录解析（v0.9.12）：cwd 有 zip 优先；cwd 无 zip 回退 exe 同级
     /// （安装器 bin/current 布局）；两处都无 → cwd（保持原报错语义）。
     #[test]
