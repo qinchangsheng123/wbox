@@ -150,6 +150,14 @@ struct CPApp {
     confirm_skin_uninstall: Option<(String, Instant)>,
     /// 从 plugins/*.zip 的 plugin.json 动态读取的插件行
     plugins: Vec<PluginMeta>,
+    /// 最近一次经管道读取插件列表失败的原因（仅空列表时用于区分“未安装”与“离线/读取失败”）
+    plugins_error: Option<String>,
+    /// 是否已成功从守护读取过插件列表
+    plugins_loaded: bool,
+    /// 上一次守护在线状态（用于离线→在线时自动刷新插件列表）
+    was_online: bool,
+    /// 上一次插件列表刷新时间（失败重试节流，避免 UI 线程连续阻塞）
+    last_plugins_refresh: Option<Instant>,
     confirm_plugin_uninstall: Option<(String, Instant)>,
     /// 皮肤安装走独立线程（模态文件框不能在渲染线程跑）
     skin_install: Arc<Mutex<Option<Result<skin::Skin, String>>>>,
@@ -263,6 +271,41 @@ fn parse_guard_status(v: &serde_json::Value) -> (bool, bool, usize, usize) {
     (wmi_ok, degraded, plugins_on, plugins_total)
 }
 
+/// 插件列表自动刷新判定：守护未在线不请求；离线→在线（含首次判活）立即刷新；
+/// 在线但启动时读取失败时按 1s 节流重试；已有成功列表且在线状态未变化时不重复请求。
+fn should_refresh_plugins(
+    online: bool,
+    was_online: bool,
+    loaded: bool,
+    since_last: Option<Duration>,
+) -> bool {
+    if !online {
+        return false;
+    }
+    if !was_online {
+        return true;
+    }
+    if loaded {
+        return false;
+    }
+    since_last.map(|d| d >= Duration::from_secs(1)).unwrap_or(true)
+}
+
+/// 空列表文案：区分“确实没装插件”与“守护离线/读取失败”，避免把连接错误误报成未安装。
+fn empty_list_copy(has_error: bool) -> (&'static str, &'static str) {
+    if has_error {
+        (
+            "暂时无法读取插件列表…",
+            "守护未运行或连接失败；恢复后将自动刷新",
+        )
+    } else {
+        (
+            "还没有安装任何插件…",
+            "安装 .zip 插件包，或到插件库浏览可用插件",
+        )
+    }
+}
+
 /// R9/B7：按最大逻辑宽度截断长文本并补省略号，防止中文/长权限串溢出窗口右边界
 impl CPApp {
     fn new() -> Self {
@@ -273,7 +316,14 @@ impl CPApp {
         let (color, panel, skin_id, theme, ui_size, dot_mode, metrics) =
             resolve_appearance(&cfg, &skins);
         let pipe_name0 = cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME);
-        let plugins = registry::load_from_daemon(&pipe_name0).unwrap_or_default();
+        let (plugins, plugins_error, plugins_loaded) =
+            match registry::load_from_daemon(&pipe_name0) {
+                Ok(list) => (list, None, true),
+                Err(e) => {
+                    eprintln!("[gui] 读取插件列表失败: {}", e);
+                    (Vec::new(), Some(e), false)
+                }
+            };
         let env_admin = crate::platform::is_user_admin();
         let guard = Arc::new(Mutex::new(GuardStatus {
             online: false, last_check: None,
@@ -403,6 +453,8 @@ impl CPApp {
             task_exists, env_admin, skins, metrics,
             confirm_skin_uninstall: None,
             plugins, confirm_plugin_uninstall: None,
+            plugins_error, plugins_loaded, was_online: false,
+            last_plugins_refresh: Some(Instant::now()),
             skin_install: Arc::new(Mutex::new(None)),
             skin_install_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             plugin_install: Arc::new(Mutex::new(None)),
@@ -464,9 +516,40 @@ impl CPApp {
     }
 
     fn refresh_plugins(&mut self) {
+        self.last_plugins_refresh = Some(Instant::now());
         let pipe = self.pipe_name();
-        if let Ok(list) = registry::load_from_daemon(&pipe) {
-            self.plugins = list;
+        match registry::load_from_daemon(&pipe) {
+            Ok(list) => {
+                self.plugins = list;
+                self.plugins_loaded = true;
+                self.plugins_error = None;
+            }
+            Err(e) => {
+                eprintln!("[gui] 读取插件列表失败: {}", e);
+                if self.plugins.is_empty() {
+                    self.plugins_error = Some(e);
+                    self.plugins_loaded = false;
+                } else {
+                    // 保留上一次成功列表（只读缓存），恢复连接后由在线转换触发刷新
+                    self.plugins_loaded = true;
+                }
+            }
+        }
+    }
+
+    /// 守护离线→在线或启动时读取失败后的自动重试；已有列表且未掉线时不重复拉取。
+    fn maybe_refresh_plugins(&mut self) {
+        let online = self.guard_online();
+        let elapsed = self.last_plugins_refresh.map(|t| t.elapsed());
+        let should = should_refresh_plugins(
+            online,
+            self.was_online,
+            self.plugins_loaded,
+            elapsed,
+        );
+        self.was_online = online;
+        if should {
+            self.refresh_plugins();
         }
     }
 
@@ -801,6 +884,9 @@ impl App for CPApp {
         }
         if ACTIVATE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.cfg.invalidate();
+            // 托盘/快捷方式重新打开面板时强制下一次 ui 重新向守护拉取插件列表
+            self.plugins_loaded = false;
+            self.last_plugins_refresh = None;
             if let Ok(mut vis) = self.poll_gate.0.lock() {
                 *vis = true;
                 self.poll_gate.1.notify_all();
@@ -817,6 +903,7 @@ impl App for CPApp {
         if self.cfg.refresh() {
             self.sync_appearance_from_cfg();
         }
+        self.maybe_refresh_plugins();
         // R9/B7：回收独立线程的插件安装结果
         let plugin_done = self.plugin_install.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(res) = plugin_done {
@@ -1129,5 +1216,32 @@ mod tests {
         let cut = truncate_with_ellipsis(&clean, 120.0, |t| t.chars().count() as f32 * 10.0);
         assert!(cut.ends_with('…'));
         assert!(cut.chars().count() as f32 * 10.0 <= 120.0);
+    }
+
+    #[test]
+    fn plugin_refresh_decision_handles_offline_retry_and_reconnect() {
+        // 守护离线时绝不发起管道请求
+        assert!(!should_refresh_plugins(false, false, false, None));
+        assert!(!should_refresh_plugins(false, true, false, None));
+        // 首次判活 / 离线→在线立即刷新
+        assert!(should_refresh_plugins(true, false, false, Some(Duration::from_millis(0))));
+        assert!(should_refresh_plugins(true, false, true, Some(Duration::from_millis(0))));
+        // 已在线且已有成功列表：不重复拉取
+        assert!(!should_refresh_plugins(true, true, true, Some(Duration::from_secs(5))));
+        // 在线但此前读取失败：1s 节流重试（供启动时守护未就绪/瞬时失败恢复）
+        assert!(should_refresh_plugins(true, true, false, Some(Duration::from_secs(1))));
+        assert!(!should_refresh_plugins(true, true, false, Some(Duration::from_millis(200))));
+        assert!(should_refresh_plugins(true, true, false, None));
+    }
+
+    #[test]
+    fn empty_list_copy_separates_no_plugins_from_read_failure() {
+        let (msg, sub) = empty_list_copy(false);
+        assert!(msg.contains("还没有安装任何插件"), "msg={msg}");
+        assert!(sub.contains("安装 .zip"), "sub={sub}");
+        let (msg2, sub2) = empty_list_copy(true);
+        assert!(msg2.contains("无法读取插件列表"), "msg={msg2}");
+        assert!(!msg2.contains("还没有安装任何插件"), "连接失败不得误报未安装");
+        assert!(sub2.contains("自动刷新"), "sub={sub2}");
     }
 }

@@ -4,12 +4,16 @@
 use std::time::{Duration, Instant};
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
 };
@@ -17,10 +21,17 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// 命名管道 DACL：仅 SYSTEM、Administrators 与管道属主可完全访问；配合
-/// PIPE_REJECT_REMOTE_CLIENTS 拒绝其它本地用户和远程客户端。
+/// 命名管道基础 DACL：SYSTEM、Administrators 与管道属主可完全访问；同用户标准
+/// 令牌所需的最小读写 ACE 由 build_pipe_sddl 追加，配合 PIPE_REJECT_REMOTE_CLIENTS
+/// 拒绝远程客户端。
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
+/// 当前登录用户（UAC 过滤/受限令牌）仅获读写权限，不含 WRITE_DAC/WRITE_OWNER。
+/// 守护由高权限启动时管道属主是 Administrators，过滤令牌中的 BA 为 deny-only，
+/// 无法命中 BA/OW，因此必须补一条当前用户 SID 的最小权限 ACE。
+const PIPE_USER_RIGHTS: &str = "GRGW";
+const SYSTEM_SID: &str = "S-1-5-18";
 /// 连接后等待首个请求的 deadline；超时主动断开并重建监听，防止连上不发数据的客户端堵死心跳线程。
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const READ_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -33,16 +44,82 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const REQUEST_IDLE_GAP: Duration = Duration::from_millis(20);
 /// 客户端单次响应读取上限（配置读取响应可超过 4KiB）。
 const MAX_CLIENT_RESPONSE_BYTES: usize = 1024 * 1024;
-/// 客户端打开管道失败时的固定错误文案（上层据此区分“守护未运行”）。
+/// 仅当管道确实不存在/未连接时返回的固定错误文案（上层据此区分“守护未运行”）；
+/// 访问被拒绝、管道忙等在线故障不得复用该文案，避免误触发离线写回退。
 pub const PIPE_OPEN_FAILED: &str = "管道打开失败";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+fn current_user_sid_string() -> Result<String, String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken: {}", e))?;
+        let result = (|| -> Result<String, String> {
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
+            }
+            // TOKEN_USER 内含指针，按 usize 对齐分配，避免 Vec<u8> 对齐不足的 UB 风险
+            let word_size = std::mem::size_of::<usize>();
+            let words = (needed as usize + word_size - 1) / word_size;
+            let mut buf = vec![0usize; words];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+            .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut raw = windows::core::PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut raw)
+                .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
+            let text = raw
+                .to_string()
+                .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
+            let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
+            text
+        })();
+        let _ = CloseHandle(token);
+        result
+    }
+}
+
+/// 在当前基础 DACL 上补充同用户受限令牌可用的最小权限 ACE。守护以 SYSTEM
+/// 运行时当前令牌用户是 SYSTEM，无法预知交互用户，退化为 INTERACTIVE 用户
+/// 读写权限（PIPE_REJECT_REMOTE_CLIENTS 仍拒绝远程客户端）。
+fn build_pipe_sddl(user_sid: Option<&str>) -> String {
+    let mut sddl = PIPE_SDDL.to_string();
+    match user_sid {
+        Some(sid) if sid == SYSTEM_SID => {
+            sddl.push_str(&format!("(A;;{};;;IU)", PIPE_USER_RIGHTS));
+        }
+        Some(sid) if !sid.is_empty() => {
+            sddl.push_str(&format!("(A;;{};;;{})", PIPE_USER_RIGHTS, sid));
+        }
+        _ => {}
+    }
+    sddl
+}
+
+fn pipe_sddl() -> String {
+    let sid = current_user_sid_string().ok();
+    build_pipe_sddl(sid.as_deref())
+}
+
 fn create_server_pipe(name: &str) -> Result<HANDLE, String> {
+    let sddl_text = pipe_sddl();
+    create_server_pipe_with_sddl(name, &sddl_text)
+}
+
+fn create_server_pipe_with_sddl(name: &str, sddl_text: &str) -> Result<HANDLE, String> {
     let w = wide(name);
-    let sddl = wide(PIPE_SDDL);
+    let sddl = wide(sddl_text);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -286,17 +363,21 @@ pub fn client_ping(pipe_name: &str, msg: &str) -> Result<String, String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut opened = None;
+        let mut last_open_error = None;
         for _ in 0..10 {
             match std::fs::OpenOptions::new().read(true).write(true).open(&pipe_name) {
                 Ok(f) => {
                     opened = Some(f);
                     break;
                 }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    last_open_error = e.raw_os_error();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
         }
         let result = (|| -> Result<String, String> {
-            let mut f = opened.ok_or_else(|| PIPE_OPEN_FAILED.to_string())?;
+            let mut f = opened.ok_or_else(|| open_failure_message(last_open_error))?;
             let mut payload = msg.as_bytes().to_vec();
             if !payload.ends_with(b"\n") {
                 payload.push(b'\n');
@@ -322,6 +403,20 @@ pub fn client_ping(pipe_name: &str, msg: &str) -> Result<String, String> {
     });
     rx.recv_timeout(CLIENT_IO_TIMEOUT)
         .map_err(|e| format!("管道响应超时: {}", e))?
+}
+
+/// 区分“守护未运行/管道未连接”与“访问被拒绝/管道忙”：后者必须 fail-closed，
+/// 不能被 store::config_patch 当成离线场景回退本地写配置。
+fn open_failure_message(last_os_error: Option<i32>) -> String {
+    match last_os_error {
+        Some(code) if code == ERROR_ACCESS_DENIED.0 as i32 => {
+            "管道访问被拒绝（权限不足）".to_string()
+        }
+        Some(code) if code == ERROR_PIPE_BUSY.0 as i32 => {
+            "命名管道忙（守护正处理其他请求）".to_string()
+        }
+        _ => PIPE_OPEN_FAILED.to_string(),
+    }
 }
 
 /// 客户端：发送一条 JSON 命令（单行），解析守护返回的 JSON 响应。
@@ -470,5 +565,100 @@ mod tests {
         assert_eq!(resp["echo"]["cmd"], "config_patch");
         assert_eq!(resp["echo"]["items"][0]["path"][1], "position");
         assert_eq!(resp["pad"].as_str().unwrap().len(), 9000);
+    }
+
+    #[test]
+    fn pipe_sddl_grants_current_user_minimal_ace_and_keeps_other_users_out() {
+        let base = build_pipe_sddl(None);
+        assert_eq!(base, PIPE_SDDL, "无 SID 时不得静默放宽基础 DACL");
+
+        let sid = current_user_sid_string().expect("应能读取当前令牌用户 SID");
+        assert!(sid.starts_with("S-1-"), "SID 格式异常: {sid}");
+        let sddl = build_pipe_sddl(Some(&sid));
+        assert!(
+            sddl.contains(&format!("(A;;{};;;{})", PIPE_USER_RIGHTS, sid)),
+            "缺少当前用户最小权限 ACE: {sddl}"
+        );
+        assert!(!sddl.contains("(A;;GA;;;WD)"), "不得向 Everyone 放宽: {sddl}");
+        assert!(!sddl.contains("(A;;GA;;;AU)"), "不得向所有已认证用户放宽: {sddl}");
+        assert!(!sddl.contains("(A;;GA;;;IU)"), "同用户场景不得放宽到所有交互用户: {sddl}");
+
+        let sys = build_pipe_sddl(Some(SYSTEM_SID));
+        assert!(sys.contains("(A;;GRGW;;;IU)"), "SYSTEM 守护需允许交互用户最小读写: {sys}");
+
+        // 生成的 DACL 必须能被 Windows SDDL 解析器接受（SID 不能加 `*` 前缀）
+        let w = wide(&sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR::from_raw(w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .expect("生成的管道 SDDL 必须合法");
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+    }
+
+    #[test]
+    fn open_failure_message_keeps_offline_sentinel_only_for_not_connected() {
+        assert_eq!(open_failure_message(Some(2)), PIPE_OPEN_FAILED);
+        assert_eq!(open_failure_message(Some(3)), PIPE_OPEN_FAILED);
+        assert_eq!(open_failure_message(Some(233)), PIPE_OPEN_FAILED);
+        assert_eq!(open_failure_message(None), PIPE_OPEN_FAILED);
+
+        let denied = open_failure_message(Some(ERROR_ACCESS_DENIED.0 as i32));
+        assert!(denied.contains("拒绝"), "访问被拒绝必须保留可诊断文案: {denied}");
+        assert!(store_offline_sentinel_not_matched(&denied));
+
+        let busy = open_failure_message(Some(ERROR_PIPE_BUSY.0 as i32));
+        assert!(busy.contains("忙"), "管道忙必须与离线文案区分: {busy}");
+        assert!(store_offline_sentinel_not_matched(&busy));
+    }
+
+    /// 与 store::pipe_not_connected 的判定保持同口径（该函数私有，这里验证文案契约）。
+    fn store_offline_sentinel_not_matched(err: &str) -> bool {
+        !err.contains(PIPE_OPEN_FAILED)
+    }
+
+    #[test]
+    fn client_ping_reports_access_denied_instead_of_daemon_offline() {
+        let pipe = unique_pipe("access-denied");
+        let sid = current_user_sid_string().expect("应能读取当前令牌用户 SID");
+        // 显式拒绝当前用户，模拟高权限守护 DACL 未授予标准令牌时的 ERROR_ACCESS_DENIED(5)。
+        let sddl = format!("D:P(D;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)");
+        let server = create_server_pipe_with_sddl(&pipe, &sddl).expect("测试管道应创建成功");
+        let err = client_ping(&pipe, "ping").expect_err("拒绝访问必须返回错误");
+        assert!(err.contains("拒绝"), "ERROR_ACCESS_DENIED 不能被误报为守护离线: {err}");
+        assert!(
+            store_offline_sentinel_not_matched(&err),
+            "访问被拒绝不得命中离线回退文案: {err}"
+        );
+
+        // 安全边界：访问被拒绝绝不能被 store::config_patch 当成“守护未运行”而离线写盘
+        let dir = std::env::temp_dir().join(format!("wbox-pipe-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"ui_skin":"midnight"}"#).unwrap();
+        let patch_err = crate::store::config_patch(
+            &pipe,
+            &cfg_path,
+            &[(&["ui_skin"], serde_json::json!("light"))],
+        )
+        .expect_err("访问被拒绝必须 fail-closed");
+        assert!(patch_err.contains("拒绝"), "应提示权限不足: {patch_err}");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            r#"{"ui_skin":"midnight"}"#,
+            "不得在访问被拒绝时回退离线写配置"
+        );
+        unsafe {
+            let _ = CloseHandle(server);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -114,8 +114,7 @@ impl CPApp {
     // ---------- 列表页（含行内展开） ----------
     fn render_empty(&mut self, ui: &mut Ui<'_>, pal: &Pal<'_>, s: f32, title_h: f32, off12: f32, off13: f32) {
         let h = EMPTY_STATE_H * s;
-        let msg = "还没有安装任何插件…";
-        let sub = "安装 .zip 插件包，或到插件库浏览可用插件";
+        let (msg, sub) = empty_list_copy(self.plugins_error.is_some());
         let msg_font = f_bold(15.0 * s);
         let sub_font = f_prop(12.0 * s);
         let btn_font = f_prop(12.0 * s);

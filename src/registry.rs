@@ -397,4 +397,64 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn unique_pipe(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(
+            r"\\.\pipe\wbox-rs-reg-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        )
+    }
+
+    #[test]
+    fn load_from_daemon_sends_plugin_list_and_parses_metadata() {
+        let pipe = unique_pipe("list");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let seen_srv = std::sync::Arc::clone(&seen);
+        crate::pipe::serve_forever_with(&pipe, |_| {}, move |text| {
+            *seen_srv.lock().unwrap() = serde_json::from_str(text).ok();
+            serde_json::json!({
+                "ok": true,
+                "plugins": [{
+                    "id": "demo",
+                    "name": "演示插件",
+                    "version": "1.2.3",
+                    "icon": "dot",
+                    "order": 10,
+                    "tip": "提示",
+                    "toggle": ["demo_enabled"],
+                    "settings": [],
+                    "requires_admin": false,
+                    "publisher": "WBOX",
+                    "homepage": "",
+                    "permissions": [],
+                    "description": "",
+                    "builtin": false,
+                    "enabled": true
+                }]
+            })
+            .to_string()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let list = load_from_daemon(&pipe).expect("plugin_list 响应应解析为 PluginMeta");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "demo");
+        assert_eq!(list[0].name, "演示插件");
+        assert!(list[0].enabled);
+        let req = seen.lock().unwrap().clone().expect("守护应收到 JSON 请求");
+        assert_eq!(req["cmd"], "plugin_list");
+    }
+
+    #[test]
+    fn load_from_daemon_offline_pipe_returns_actionable_err() {
+        let pipe = unique_pipe("missing");
+        let err = load_from_daemon(&pipe).expect_err("守护未运行必须返回 Err 而非空列表");
+        assert!(err.contains("守护未运行"), "离线错误应可提示用户: {err}");
+    }
 }
