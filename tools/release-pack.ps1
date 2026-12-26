@@ -1,6 +1,7 @@
 # WBOX-RS release packer (P9). PowerShell 5.1, ASCII-only source.
 # Usage: release-pack.ps1 -Version 0.9.13 [-ProjectDir D:\repo] [-OutRoot D:\path\to\dist-release]
-#        [-ExeRoot D:\path\to\release] [-PluginsDir D:\path\to\plugins] [-MingwBin D:\path\to\mingw\bin] [-Force]
+#        [-ExeRoot D:\path\to\release] [-PluginsDir D:\path\to\plugins] [-MingwBin D:\path\to\mingw\bin]
+#        [-KeyPath D:\path\to\minisign.key] [-HudJson D:\path\to\hud.json] [-Force]
 # Paths may also come from WBOX_PROJECT_DIR / WBOX_OUT_ROOT / WBOX_EXE_ROOT /
 # WBOX_PLUGINS_DIR / WBOX_MINGW_BIN environment variables; defaults stay repo-relative.
 # Output: <OutRoot>\v<Version>\  (bundle + signature + metadata)
@@ -14,6 +15,8 @@ param(
   [string]$ProjectDir,
   [string]$PluginsDir,
   [string]$MingwBin,
+  [string]$KeyPath,
+  [string]$HudJson,
   [switch]$Force
 )
 
@@ -42,7 +45,16 @@ if ($MingwBin) {
   $MingwBin = [System.IO.Path]::GetFullPath($MingwBin).TrimEnd('\')
   $env:PATH = $MingwBin + ';' + $env:PATH
 }
-$Key = Join-Path $Project 'tools\minisign.key'
+if ($KeyPath) {
+  $Key = [System.IO.Path]::GetFullPath($KeyPath).TrimEnd('\')
+} else {
+  $Key = Join-Path $Project 'tools\minisign.key'
+}
+if ($HudJson) {
+  $Hud = [System.IO.Path]::GetFullPath($HudJson).TrimEnd('\')
+} else {
+  $Hud = Join-Path $Project 'data\hud.json'
+}
 $Signer = Join-Path $Project 'tools\minisign_sign.py'
 $VerifyRoot = Join-Path $Project 'target\p9-pack-verify'
 $ScriptVer = 'v1.0.0-rc.15'
@@ -86,6 +98,7 @@ if ($guardCode -ne 0) { throw "PRECHECK_FAILED: release mtime guard failed: $($g
 Assert (Test-Path -LiteralPath $InstallerExe -PathType Leaf) "candidate wbox_installer.exe missing: $InstallerExe"
 Assert (Test-Path -LiteralPath $Plugins -PathType Container) 'plugins dir missing'
 Assert (Test-Path -LiteralPath $Key -PathType Leaf) 'signing key missing (tools/minisign.key)'
+Assert (Test-Path -LiteralPath $Hud -PathType Leaf) 'hud.json missing (data/hud.json)'
 Assert (Test-Path -LiteralPath $Signer -PathType Leaf) 'signer missing (tools/minisign_sign.py)'
 Assert ([bool](Get-Command python -ErrorAction SilentlyContinue)) 'python missing'
 $GitExe = $null
@@ -129,7 +142,7 @@ foreach ($d in @('assets','skins','docs')) {
   Copy-Item -LiteralPath (Join-Path $Project $d) -Destination (Join-Path $Dest $d) -Recurse -Force
 }
 New-Dir (Join-Path $Dest 'data')
-Copy-Item -LiteralPath (Join-Path $Project 'data\hud.json') -Destination (Join-Path $Dest 'data\hud.json') -Force
+Copy-Item -LiteralPath $Hud -Destination (Join-Path $Dest 'data\hud.json') -Force
 
 # 3) Build metadata (no hardcoded timestamp).
 $commit = (@(& $GitExe -C $Project rev-parse HEAD 2>&1) | ForEach-Object { $_.ToString() }) -join ''

@@ -13,6 +13,7 @@
   --release-dir DIR / WBOX_RELEASE_DIR   产物 DLL 所在目录（默认 target/release 或 CARGO_TARGET_DIR/release）
   --dist-dir DIR / WBOX_DIST_DIR         打包输出目录（默认 <root>/dist/plugins）
   --deploy-dir DIR / WBOX_DEPLOY_DIR     --deploy 目标插件目录（默认 <root>/plugins）
+  --key FILE / WBOX_MINISIGN_KEY         minisign 私钥路径（默认 <root>/tools/minisign.key）
   --skip-build                           跳过 cargo build，直接打包既有产物
   --help                                 查看帮助
 
@@ -38,10 +39,11 @@ CARGO = Path.home() / ".cargo" / "bin" / "cargo.exe"
 MINGW_BIN = ROOT / "tools" / "mingw-bin"
 GCC_OVERRIDE = None
 RELEASE_DIR_OVERRIDE = None
+KEYFILE = ROOT / "tools" / "minisign.key"
 
 
 def configure(args: argparse.Namespace) -> None:
-    global ROOT, CRATES, DIST, DEPLOY_DIR, CARGO, MINGW_BIN, GCC_OVERRIDE, RELEASE_DIR_OVERRIDE
+    global ROOT, CRATES, DIST, DEPLOY_DIR, CARGO, MINGW_BIN, GCC_OVERRIDE, RELEASE_DIR_OVERRIDE, KEYFILE
     if args.root:
         ROOT = Path(args.root).resolve()
     CRATES = ROOT / "crates"
@@ -55,6 +57,7 @@ def configure(args: argparse.Namespace) -> None:
     RELEASE_DIR_OVERRIDE = Path(args.release_dir) if args.release_dir else (
         Path(os.environ["WBOX_RELEASE_DIR"]) if os.environ.get("WBOX_RELEASE_DIR") else None
     )
+    KEYFILE = Path(args.key).resolve() if args.key else ROOT / "tools" / "minisign.key"
 
 
 def target_release_dir() -> Path:
@@ -117,7 +120,7 @@ def package() -> list[Path]:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import minisign_sign
 
-    keyfile = ROOT / "tools" / "minisign.key"
+    keyfile = KEYFILE
     if not keyfile.exists():
         raise SystemExit(f"缺签名私钥: {keyfile}（python tools/minisign_sign.py keygen <path>）")
     DIST.mkdir(parents=True, exist_ok=True)
@@ -168,6 +171,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--release-dir", default=None, help="release 产物目录（默认 target/release）")
     p.add_argument("--dist-dir", default=os.environ.get("WBOX_DIST_DIR"), help="zip 输出目录")
     p.add_argument("--deploy-dir", default=os.environ.get("WBOX_DEPLOY_DIR"), help="--deploy 目标目录")
+    p.add_argument("--key", default=os.environ.get("WBOX_MINISIGN_KEY"), help="minisign 私钥路径（默认 <root>/tools/minisign.key）")
     p.add_argument("--deploy", action="store_true", help="打包后拷贝到部署位 plugins/")
     p.add_argument("--skip-build", action="store_true", help="跳过 cargo build，仅打包")
     return p.parse_args(argv)
