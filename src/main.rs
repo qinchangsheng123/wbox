@@ -1001,6 +1001,8 @@ fn cmd_run() -> Result<(), String> {
                     if game_running {
                         phase = gates::Phase::Active;
                         log_tick.write("session", "START");
+                        // 新会话开始：立即取消可能挂起的会话后托盘残影扫描
+                        tray::cancel_session_nudge();
                         host.dispatch_session(SessionEvent::Start, &mut env);
                     }
                 }
@@ -1022,6 +1024,7 @@ fn cmd_run() -> Result<(), String> {
                         phase = gates::Phase::Active;
                         grace_until = None;
                         log_tick.write("session", "宽限期内重新进游戏，会话恢复");
+                        tray::cancel_session_nudge();
                         // Resume（对齐生产 on_session_resume）：沿用会话，不重置插件状态
                         host.dispatch_session(SessionEvent::Resume, &mut env);
                     } else if grace_until.map(|t| now >= t).unwrap_or(true) {
@@ -1037,6 +1040,9 @@ fn cmd_run() -> Result<(), String> {
                             if cfg.notify_game_end {
                                 tray.balloon("游戏结束", "游戏已全部退出，守护回到空闲待命。");
                             }
+                            // 方案 A：会话结束后延迟 2s 异步扫描托盘残影（小飞机/GamePP 等联动关闭后的通知区假图标）
+                            let lg = log_tick.clone();
+                            tray::nudge_async_after_session(move |msg| lg.write("tray", &msg));
                         }
                     }
                 }

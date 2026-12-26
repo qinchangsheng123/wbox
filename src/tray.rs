@@ -7,6 +7,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -489,6 +490,11 @@ const NUDGE_STEP_SLEEP_MS: u64 = 8;
 const NUDGE_MAX_POINTS: usize = 40;
 const NUDGE_STARTUP_RETRIES: u32 = 3;
 const NUDGE_RETRY_DELAY_MS: u64 = 1500;
+/// 会话后首次扫描延迟 2s（避开小飞机/GamePP 收尾窗口），之后非空闲时再按 2s/5s/10s 重试。
+const AFTER_SESSION_DELAYS_MS: [u64; 4] = [2000, 2000, 5000, 10000];
+
+/// 会话后残影扫描代际计数：新会话开始或再次触发会话结束会递增，旧扫描线程立即放弃。
+static SESSION_NUDGE_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn idle_secs_f() -> f64 {
     use windows::Win32::System::SystemInformation::GetTickCount;
@@ -581,10 +587,27 @@ fn icon_strip() -> Option<(i32, i32, i32)> {
     }
 }
 
+/// 取消挂起中的会话后残影扫描（新游戏会话开始时调用）。
+pub fn cancel_session_nudge() {
+    SESSION_NUDGE_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn session_gen_alive(gen: u64) -> bool {
+    SESSION_NUDGE_GEN.load(Ordering::SeqCst) == gen
+}
+
 /// 在托盘图标行上快扫一遍指针，让 explorer 丢掉死进程留下的图标。返回扫过的点数（0 = 没动手）。
 pub fn nudge<F: Fn(String)>(log: F) -> usize {
+    nudge_with_guard(log, || true)
+}
+
+fn nudge_with_guard<F: Fn(String), G: Fn() -> bool>(log: F, alive: G) -> usize {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    if !alive() {
+        log("清理托盘残影：会话状态已变化，取消扫描".into());
+        return 0;
+    }
     if idle_secs_f() < NUDGE_IDLE_BEFORE {
         log("清理托盘残影：用户正在操作，跳过".into());
         return 0;
@@ -609,6 +632,13 @@ pub fn nudge<F: Fn(String)>(log: F) -> usize {
         return 0;
     }
     for px in &pts {
+        if !alive() {
+            unsafe {
+                let _ = SetCursorPos(cur.x, cur.y);
+            }
+            log("清理托盘残影：扫描中途会话状态变化，提前终止".into());
+            return 0;
+        }
         unsafe {
             let _ = SetCursorPos(*px, y);
         }
@@ -648,6 +678,40 @@ fn run_startup_nudge<G: FnMut() -> usize>(mut attempt: G, mut wait: impl FnMut(u
         }
         if i < NUDGE_STARTUP_RETRIES {
             wait(NUDGE_RETRY_DELAY_MS);
+        }
+    }
+    last
+}
+
+/// 游戏会话结束回到 Idle 后延迟异步扫描托盘残影（方案 A）。
+/// 首次延迟 2s 避开联动插件收尾窗口；遇用户正在操作（空闲 < 1.2s）按 2s/5s/10s 追加重试。
+/// 等待或扫描过程中若代际变化（新会话开始/再次触发会话结束），立即放弃，不在游戏中动鼠标。
+pub fn nudge_async_after_session<F: Fn(String) + Send + 'static>(log: F) {
+    let gen = SESSION_NUDGE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        run_after_session_nudge(
+            || session_gen_alive(gen),
+            || nudge_with_guard(|msg| log(msg), || session_gen_alive(gen)),
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        );
+    });
+}
+
+fn run_after_session_nudge<A, B, W>(alive: A, mut attempt: B, mut wait: W) -> usize
+where
+    A: Fn() -> bool,
+    B: FnMut() -> usize,
+    W: FnMut(u64),
+{
+    let mut last = 0;
+    for delay in AFTER_SESSION_DELAYS_MS {
+        wait(delay);
+        if !alive() {
+            return 0;
+        }
+        last = attempt();
+        if last > 0 {
+            return last;
         }
     }
     last
@@ -762,6 +826,61 @@ mod tests {
         assert_eq!(n, 0);
         assert_eq!(calls, 4, "首扫 + 最多 3 次重试");
         assert_eq!(waits, 3);
+    }
+
+    #[test]
+    fn after_session_nudge_cancelled_during_wait_makes_no_attempt() {
+        let mut waits = Vec::new();
+        let attempts = std::cell::Cell::new(0);
+        let n = run_after_session_nudge(
+            || false,
+            || {
+                attempts.set(attempts.get() + 1);
+                40
+            },
+            |ms| waits.push(ms),
+        );
+        assert_eq!(n, 0);
+        assert_eq!(attempts.get(), 0, "取消后绝不能移动鼠标");
+        assert_eq!(waits, vec![2000]);
+    }
+
+    #[test]
+    fn after_session_nudge_retries_then_succeeds() {
+        let mut waits = Vec::new();
+        let mut results = [0usize, 0, 40].into_iter();
+        let n = run_after_session_nudge(
+            || true,
+            || results.next().unwrap_or(0),
+            |ms| waits.push(ms),
+        );
+        assert_eq!(n, 40);
+        assert_eq!(waits, vec![2000, 2000, 5000]);
+    }
+
+    #[test]
+    fn after_session_nudge_gives_up_after_max_attempts() {
+        let mut waits = Vec::new();
+        let mut tries = 0usize;
+        let n = run_after_session_nudge(
+            || true,
+            || {
+                tries += 1;
+                0
+            },
+            |ms| waits.push(ms),
+        );
+        assert_eq!(n, 0);
+        assert_eq!(tries, 4);
+        assert_eq!(waits, vec![2000, 2000, 5000, 10000]);
+    }
+
+    #[test]
+    fn cancel_session_nudge_invalidates_captured_generation() {
+        let gen = SESSION_NUDGE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(session_gen_alive(gen));
+        cancel_session_nudge();
+        assert!(!session_gen_alive(gen));
     }
 
     static PUMP_GOT: std::sync::atomic::AtomicUsize =
