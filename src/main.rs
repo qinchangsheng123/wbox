@@ -467,7 +467,9 @@ fn cmd_selfcheck() -> Result<(), String> {
     }
 
     // 5. 原生 zip 插件清单检查（P4/C39：已移除废弃的 rhai 脚本演示引擎）
-    let plugins_found = registry::load(&std::env::current_dir().unwrap_or_default());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let plugins_found =
+        build_plugin_metadata(&cwd, &cwd.join("config.json")).unwrap_or_default();
     println!("[plugin] 原生 zip 插件清单发现 {} 个", plugins_found.len());
 
     // 6. WMI 订阅冒烟。C25：单项外框超时 <=3s；WMI 在受限环境会卡在
@@ -1580,6 +1582,73 @@ mod tests {
         let diag = dispatch_daemon_json(&ctx, &json!({"cmd": "diag_export"})).unwrap();
         let path = diag["path"].as_str().unwrap();
         assert!(std::path::Path::new(path).exists(), "诊断包应已生成: {}", path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_enabled_in_config_matches_defaults_and_nested_fallback() {
+        let defaults = wbox_core::config::Config::production_defaults();
+        let empty = json!({});
+        for key in [
+            "afterburner_enabled",
+            "gamepp.enabled",
+            "desktop_hud_enabled",
+            "shutdown_bin_enabled",
+            "local_ai_enabled",
+            "idle_shutdown_enabled",
+            "popup_guard.enabled",
+        ] {
+            assert!(
+                crate::plugin_enabled_in_config(&empty, &[key.to_string()], &defaults),
+                "缺键 config 下 {} 应按生产默认值为 true",
+                key
+            );
+        }
+        assert!(crate::plugin_enabled_in_config(
+            &empty,
+            &["ace_cleanup.enabled".into(), "ace_throttle.enabled".into()],
+            &defaults
+        ));
+        let nested = json!({"desktop_hud":{"enabled":false},"shutdown_bin":{"enabled":false}});
+        assert!(!crate::plugin_enabled_in_config(
+            &nested,
+            &["desktop_hud_enabled".into()],
+            &defaults
+        ));
+        assert!(!crate::plugin_enabled_in_config(
+            &nested,
+            &["shutdown_bin_enabled".into()],
+            &defaults
+        ));
+    }
+
+    #[test]
+    fn plugin_list_enabled_reflects_config_patch_from_daemon() {
+        let dir = temp_cfg_dir("plugin-enabled-sync");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"desktop_hud_enabled":true}"#).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let manifest = br#"{"id":"demo","version":"1.0.0","entry":"x.dll","toggle":["desktop_hud_enabled"]}"#;
+        make_test_zip(&dir.join("plugins").join("demo.zip"), &[("plugin.json", manifest)]);
+        let ctx = DaemonCtx {
+            app_dir: dir.clone(),
+            cfg_path: cfg_path.clone(),
+            config_refresh: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let before = dispatch_daemon_json(&ctx, &json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(before["plugins"][0]["enabled"], true);
+        dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "config_patch", "items": [
+                {"path": ["desktop_hud_enabled"], "value": false}
+            ]}),
+        )
+        .unwrap();
+        let after = dispatch_daemon_json(&ctx, &json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(
+            after["plugins"][0]["enabled"], false,
+            "配置补丁后插件清单的 enabled 必须由守护侧重新判定"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

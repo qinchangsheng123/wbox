@@ -207,6 +207,7 @@ pub fn serve_one_round_with(
 }
 
 /// 兼容旧调用：请求为 "status" 时回 status()，其余回 "pong"。
+#[allow(dead_code)]
 pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<String, String> {
     serve_one_round_with(pipe, &|text| {
         if text == "status" {

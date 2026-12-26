@@ -1,13 +1,11 @@
-//! 插件 manifest 元数据（运行期动态发现，对齐生产 plugin_host.discover/parse_manifest）。
+//! 插件 manifest 元数据（P2-1：面板只消费守护侧经命名管道返回的元数据快照）。
 //!
-//! 行顺序、名称、版本、tip、toggle、设置项文案/顺序/范围/选项都来自
-//! `plugins/*.zip` 里的 plugin.json；不再在 UI 层写死 8 个官方插件。
-//! 安装一个带完整 manifest 的第三方插件，面板会直接多一行；卸载后该行消失。
+//! 行顺序、名称、版本、tip、toggle、设置项文案/顺序/范围/选项与 enabled 状态
+//! 均由守护侧从 `plugins/*.zip` 的 plugin.json + 当前 config + 生产默认值统一生成；
+//! 面板经 `plugin_list` 管道命令获取，不再本地扫 zip，也不复刻启用判定。
 
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use wbox_core::config::Config;
 
 /// 生产 manifest.settings 默认只展开前 3 项（INLINE_MAX = 3）
 pub const INLINE_MAX: usize = 3;
@@ -225,37 +223,7 @@ fn parse_meta(raw: &Value, defaults: &Value) -> Option<PluginMeta> {
     })
 }
 
-fn defaults_value() -> &'static Value {
-    static DEFAULTS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    DEFAULTS.get_or_init(Config::production_defaults)
-}
-
-/// R11/UI-B2：按与守护 `Config::normalize` + `Config::production_defaults` 同一口径判定插件是否启用。
-/// 优先读 manifest.toggle 显式键；缺键时回退对应嵌套键（如 `desktop_hud_enabled` → `desktop_hud.enabled`）；
-/// 仍缺键时回落 `Config::production_defaults()` 的真实默认值，消除空/缺键 config 下 GUI 全灰与守护全开相反的问题。
-pub fn plugin_enabled_from_cfg(cfg: &crate::store::Snapshot, toggle: &[String]) -> bool {
-    let defaults = defaults_value();
-    toggle.iter().any(|k| {
-        if let Some(v) = cfg.get_bool_opt(k) {
-            return v;
-        }
-        if let Some(prefix) = k.strip_suffix("_enabled") {
-            let nested = format!("{prefix}.enabled");
-            if let Some(v) = cfg.get_bool_opt(&nested) {
-                return v;
-            }
-        }
-        lookup(defaults, k).and_then(|v| v.as_bool()).unwrap_or(false)
-    })
-}
-
-/// 读取已安装插件包的 manifest 并按 order 排序（同 order 用 id 稳定排序）。
-pub fn load(app_dir: &Path) -> Vec<PluginMeta> {
-    let defaults = defaults_value();
-    parse_manifests(&crate::plugins_loader::manifests(app_dir), defaults)
-}
-
-/// 由原始 manifest 列表 + 生产默认值构造元数据并按 order/id 排序（守护侧复用）。
+/// 由原始 manifest 列表 + 默认值构造元数据并按 order/id 排序（守护侧元数据服务复用）。
 pub fn parse_manifests(manifests: &[Value], defaults: &Value) -> Vec<PluginMeta> {
     let mut metas: Vec<PluginMeta> = manifests
         .iter()
@@ -301,7 +269,13 @@ mod tests {
 
     #[test]
     fn parses_manifest_metadata_and_settings_defaults() {
-        let defaults = Config::production_defaults();
+        // 默认值由守护侧传入；这里只验证 manifest 解析使用传入 defaults 的语义
+        let defaults = serde_json::json!({
+            "afterburner_path": "",
+            "manage_rtss": true,
+            "ace_throttle": {"delay_sec": 20},
+            "desktop_hud": {"position": "top-right"}
+        });
         let m = parse_meta(&manifest("demo"), &defaults).unwrap();
         assert_eq!(m.id, "demo");
         assert_eq!(m.version, "1.2.3");
@@ -316,7 +290,7 @@ mod tests {
 
     #[test]
     fn missing_name_and_icon_fall_back() {
-        let defaults = Config::production_defaults();
+        let defaults = serde_json::json!({});
         let m = parse_meta(&serde_json::json!({"id": "third_party"}), &defaults).unwrap();
         assert_eq!(m.name, "third_party");
         assert_eq!(m.icon, "dot");
@@ -324,45 +298,29 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_matches_production_defaults_enabled() {
-        let dir = std::env::temp_dir().join(format!("wbox-r11-uib2-empty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("config.json");
-        std::fs::write(&p, "{}").unwrap();
-        let snap = crate::store::Snapshot::new(&p);
-        for key in [
-            "afterburner_enabled",
-            "gamepp.enabled",
-            "desktop_hud_enabled",
-            "shutdown_bin_enabled",
-            "local_ai_enabled",
-            "idle_shutdown_enabled",
-            "popup_guard.enabled",
-        ] {
-            assert!(
-                plugin_enabled_from_cfg(&snap, &[key.to_string()]),
-                "缺键 config 下 {} 应与 Config::production_defaults() 一致为 true",
-                key
-            );
-        }
-        assert!(plugin_enabled_from_cfg(
-            &snap,
-            &["ace_cleanup.enabled".into(), "ace_throttle.enabled".into()]
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn parse_manifests_sorts_by_order_then_id() {
+        let manifests = vec![
+            serde_json::json!({"id": "b", "order": 10}),
+            serde_json::json!({"id": "a", "order": 10}),
+            serde_json::json!({"id": "z", "order": 1}),
+        ];
+        let metas = parse_manifests(&manifests, &serde_json::json!({}));
+        let ids: Vec<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["z", "a", "b"]);
     }
 
     #[test]
-    fn nested_enabled_fallback_matches_daemon_normalize() {
-        let dir = std::env::temp_dir().join(format!("wbox-r11-uib2-nest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("config.json");
-        std::fs::write(&p, r#"{"desktop_hud":{"enabled":false},"shutdown_bin":{"enabled":false}}"#).unwrap();
-        let snap = crate::store::Snapshot::new(&p);
-        assert!(!plugin_enabled_from_cfg(&snap, &["desktop_hud_enabled".into()]));
-        assert!(!plugin_enabled_from_cfg(&snap, &["shutdown_bin_enabled".into()]));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn daemon_metadata_json_roundtrips_into_plugin_meta() {
+        let defaults = serde_json::json!({"ace_throttle": {"delay_sec": 20}});
+        let m = parse_meta(&manifest("demo"), &defaults).unwrap();
+        let mut m = m;
+        m.enabled = true;
+        let v = serde_json::to_value(&m).expect("PluginMeta 必须可序列化给面板");
+        let back: PluginMeta = serde_json::from_value(v).expect("面板必须可反序列化守护元数据");
+        assert_eq!(back.id, "demo");
+        assert_eq!(back.name, "测试");
+        assert!(back.enabled, "enabled 必须随守护元数据往返");
+        assert_eq!(back.settings.len(), 4);
+        assert_eq!(back.settings[2].default, "20");
     }
 }

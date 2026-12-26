@@ -144,6 +144,7 @@ pub fn task_exists() -> Result<bool, String> {
 }
 
 /// 开机自启是否生效：计划任务存在且触发器 enabled。Err = 查询失败（调用方重试，不缓存假值）
+#[allow(dead_code)]
 pub fn autostart_state() -> Result<bool, String> {
     let task = resolve_guard_task();
     match query_task_state_com(task) {

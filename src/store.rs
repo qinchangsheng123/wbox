@@ -108,6 +108,7 @@ pub fn daemon_command(pipe_name: &str, request: Value, action: &str) -> Result<V
 }
 
 /// 核心配置读取命令：由守护读取并按 config_schema 校验后返回配置与问题列表。
+#[allow(dead_code)]
 pub fn config_get(pipe_name: &str) -> Result<Value, String> {
     daemon_command(pipe_name, json!({"cmd": "config_get"}), "读取配置")
 }
