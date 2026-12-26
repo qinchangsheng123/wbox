@@ -92,7 +92,7 @@ fn ram_usage() -> (f64, Option<u64>, Option<u64>) {
     win_sys::ram_usage()
 }
 
-/// GPU 占用/显存（DXGI 显存 + PDH GPU 占用，AMD/N 卡通用，见 wbox_core::gpu）
+/// GPU 占用/显存（DXGI 显存 + PDH GPU 占用，AMD/N 卡通用，见 wbox_core::platform::gpu）
 /// 返回 (占用%, 显存%, 显存已用字节, 显存总量字节)
 fn query_gpu(sampler: &mut GpuSampler) -> (Option<f64>, Option<f64>, Option<u64>, Option<u64>) {
     sampler.sample()

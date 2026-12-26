@@ -4,9 +4,9 @@
 // 限速只改优先级不碰反作弊内部；会话彻底结束后还原；更新期一律不动手。
 
 use wbox_core::config::{AceCleanupConf, AceThrottleConf, Config};
-use wbox_core::proc_win::terminate;
+use wbox_core::platform::proc_win::terminate;
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::throttle;
+use wbox_core::platform::throttle;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -508,7 +508,7 @@ impl AcePlugin {
         }
         // 停服务（services_running 由调用方传入的状态为依据）
         for name in &self.ac.ace_services {
-            match wbox_core::ace::stop_service(name) {
+            match wbox_core::platform::ace::stop_service(name) {
                 Ok(note) => log(&format!("ACE 停服务 {}：{}", name, note)),
                 Err(e) => log(&format!("ACE 停服务 {} 失败：{}", name, e)),
             }
@@ -522,7 +522,7 @@ impl AcePlugin {
         let mut total = 0;
         for round in 0..2 {
             // 每轮实时重扫存活 PID，避免复用过期快照并在停服后无需长阻塞
-            let left: Vec<(u32, String)> = wbox_core::proc_win::proc_rows_ppid()
+            let left: Vec<(u32, String)> = wbox_core::platform::proc_win::proc_rows_ppid()
                 .into_iter()
                 .filter(|(_, name, _)| want.contains(name))
                 .map(|(pid, name, _)| (pid, name))
@@ -543,8 +543,8 @@ impl AcePlugin {
             }
         }
         // 复核：用服务查询 + 轻量 Win32 ToolHelp 进程枚举确认残留（无需拉入 sysinfo/pdh）
-        let svc_left = !wbox_core::ace::services_running_all(&self.ac.ace_services).is_empty();
-        let procs_left = wbox_core::proc_win::proc_rows_ppid()
+        let svc_left = !wbox_core::platform::ace::services_running_all(&self.ac.ace_services).is_empty();
+        let procs_left = wbox_core::platform::proc_win::proc_rows_ppid()
             .iter()
             .any(|(_, name, _)| want.contains(name));
         if !svc_left && !procs_left {
@@ -866,7 +866,7 @@ impl Plugin for AcePlugin {
                     (e.pid, (e.name.clone(), age))
                 })
                 .collect();
-            let svc = wbox_core::ace::services_running_all(&self.ac.ace_services);
+            let svc = wbox_core::platform::ace::services_running_all(&self.ac.ace_services);
             self.tick_ace(now, env.session_active, &procs, !svc.is_empty(), env.app_dir, &log);
         }
     }

@@ -8,7 +8,7 @@
 //   - 观察模式只判定只记录
 
 use wbox_core::config::PopupConf;
-use wbox_core::proc_win::{
+use wbox_core::platform::proc_win::{
     close_hwnd, enum_windows_info, proc_rows_ppid, process_path, terminate, WindowInfo,
 };
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
@@ -333,7 +333,7 @@ impl PopupGuard {
                 order.push(p);
             }
             walk(*pid, &kids, &mut visited, &mut order, 0);
-            let born = wbox_core::proc_win::created_sec(*pid);
+            let born = wbox_core::platform::proc_win::created_sec(*pid);
             let mut sub_ok = 0;
             for p in &order[..order.len().saturating_sub(1)] {
                 let sub_name = exe_of.get(p).cloned().unwrap_or_default().to_lowercase();
@@ -342,7 +342,7 @@ impl PopupGuard {
                 }
                 // ppid 复用保护：比宿主还老的进程不是它拉起来的
                 if let Some(b) = born {
-                    if let Some(cb) = wbox_core::proc_win::created_sec(*p) {
+                    if let Some(cb) = wbox_core::platform::proc_win::created_sec(*p) {
                         if cb + 1 < b {
                             continue;
                         }
