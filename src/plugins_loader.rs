@@ -578,7 +578,7 @@ pub fn load_all(app_dir: &Path, log: &EventLog) -> Loaded {
                 Ok((id, version, p, lib)) => match host.push(p) {
                     Ok(()) => {
                         log.write("plugins", &format!("已加载 {} v{}（zip）", id, version));
-                        // manifest 版本补位（第三方插件不在 plugin_versions 表里）
+                        // manifest 版本补位（第三方插件默认 version=0.0.0，以内置 manifest 为准）
                         host.fix_version(&id, &version);
                         libs.push(lib);
                         loaded = true;
