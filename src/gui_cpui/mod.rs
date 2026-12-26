@@ -317,7 +317,7 @@ impl CPApp {
             resolve_appearance(&cfg, &skins);
         let pipe_name0 = cfg.get_str(&["pipe_name"], crate::config::PIPE_NAME);
         let (plugins, plugins_error, plugins_loaded) =
-            match registry::load_from_daemon(&pipe_name0) {
+            match registry::load_for_panel(&pipe_name0, &base, &cfg_path) {
                 Ok(list) => (list, None, true),
                 Err(e) => {
                     eprintln!("[gui] 读取插件列表失败: {}", e);
@@ -518,7 +518,7 @@ impl CPApp {
     fn refresh_plugins(&mut self) {
         self.last_plugins_refresh = Some(Instant::now());
         let pipe = self.pipe_name();
-        match registry::load_from_daemon(&pipe) {
+        match registry::load_for_panel(&pipe, &self.base, &self.cfg_path) {
             Ok(list) => {
                 self.plugins = list;
                 self.plugins_loaded = true;

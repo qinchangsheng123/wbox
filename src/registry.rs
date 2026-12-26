@@ -263,18 +263,53 @@ pub fn parse_manifests(manifests: &[Value], defaults: &Value, app_dir: &Path) ->
     metas
 }
 
+fn parse_plugin_list_reply(reply: Value) -> Result<Vec<PluginMeta>, String> {
+    let plugins = reply
+        .get("plugins")
+        .cloned()
+        .ok_or_else(|| "守护响应缺少 plugins 字段".to_string())?;
+    serde_json::from_value(plugins).map_err(|e| format!("插件元数据解析失败: {}", e))
+}
+
 /// P0-4/P2-1：面板插件清单经命名管道向守护查询（元数据、默认值与 enabled 均由守护侧计算）。
+/// 面板生产路径统一走 `load_for_panel`（含离线只读回退）；本函数保留供单测校验在线解析与离线报错语义。
+#[cfg(test)]
 pub fn load_from_daemon(pipe_name: &str) -> Result<Vec<PluginMeta>, String> {
     let reply = crate::store::daemon_command(
         pipe_name,
         serde_json::json!({"cmd": "plugin_list"}),
         "读取插件列表",
     )?;
-    let plugins = reply
-        .get("plugins")
-        .cloned()
-        .ok_or_else(|| "守护响应缺少 plugins 字段".to_string())?;
-    serde_json::from_value(plugins).map_err(|e| format!("插件元数据解析失败: {}", e))
+    parse_plugin_list_reply(reply)
+}
+
+/// 面板读取插件清单：在线优先走命名管道 `plugin_list`；仅当管道明确打开失败（守护未运行）
+/// 时只读回退调用组合根 `build_plugin_metadata` 展示本地已安装插件清单与启用状态；
+/// 权限拒绝、管道忙、超时、非法响应、命令级失败一律严格报错且不回退。
+pub fn load_for_panel(
+    pipe_name: &str,
+    app_dir: &Path,
+    cfg_path: &Path,
+) -> Result<Vec<PluginMeta>, String> {
+    match crate::pipe::client_json(pipe_name, &serde_json::json!({"cmd": "plugin_list"})) {
+        Ok(reply) => {
+            if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+                let msg = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("守护命令执行失败");
+                return Err(msg.to_string());
+            }
+            parse_plugin_list_reply(reply)
+        }
+        Err(err) => {
+            if !crate::store::pipe_not_connected(&err) {
+                return Err(crate::store::map_pipe_error(&err, "读取插件列表"));
+            }
+            eprintln!("[gui] 守护未运行，已按本地已安装插件清单只读展示");
+            crate::build_plugin_metadata(app_dir, cfg_path)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -456,5 +491,102 @@ mod tests {
         let pipe = unique_pipe("missing");
         let err = load_from_daemon(&pipe).expect_err("守护未运行必须返回 Err 而非空列表");
         assert!(err.contains("守护未运行"), "离线错误应可提示用户: {err}");
+    }
+
+    fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let f = std::fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opt: zip::write::SimpleFileOptions = Default::default();
+        for (name, data) in entries {
+            z.start_file(*name, opt).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn load_for_panel_offline_falls_back_to_local_metadata() {
+        let dir = std::env::temp_dir().join(format!("wbox-reg-panel-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let manifest = serde_json::json!({
+            "id": "demo", "name": "本地插件", "version": "1.2.3", "icon": "dot",
+            "order": 5, "tip": "提示", "toggle": ["demo_enabled"],
+            "settings": [{"key": "demo_enabled", "type": "bool", "label": "开关"}]
+        });
+        make_zip(
+            &plugins.join("demo-1.2.3.zip"),
+            &[("plugin.json", manifest.to_string().as_bytes())],
+        );
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"demo_enabled":true}"#).unwrap();
+        let pipe = unique_pipe("panel-offline");
+
+        let list = load_for_panel(&pipe, &dir, &cfg_path).expect("守护离线应只读回退本地插件清单");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "demo");
+        assert_eq!(list[0].name, "本地插件");
+        assert_eq!(list[0].version, "1.2.3");
+        assert!(list[0].enabled, "离线回退必须按本地配置正确计算启用状态");
+
+        let direct = crate::build_plugin_metadata(&dir, &cfg_path).unwrap();
+        assert_eq!(direct.len(), list.len());
+        assert_eq!(direct[0].id, list[0].id);
+        assert_eq!(direct[0].name, list[0].name);
+        assert_eq!(direct[0].version, list[0].version);
+        assert_eq!(direct[0].enabled, list[0].enabled);
+        assert_eq!(direct[0].order, list[0].order);
+        assert_eq!(direct[0].settings.len(), list[0].settings.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_for_panel_command_failure_does_not_fallback() {
+        let dir = std::env::temp_dir().join(format!("wbox-reg-panel-cmdfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        make_zip(
+            &plugins.join("local-1.0.0.zip"),
+            &[("plugin.json", br#"{"id":"local","version":"1.0.0"}"#)],
+        );
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+
+        let pipe = unique_pipe("panel-cmdfail");
+        crate::pipe::serve_forever_with(
+            &pipe,
+            |_| {},
+            |_text| r#"{"ok":false,"error":"模拟命令失败"}"#.to_string(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let err = load_for_panel(&pipe, &dir, &cfg_path)
+            .expect_err("命令级失败必须严格报错，不得回退本地清单");
+        assert!(err.contains("模拟命令失败"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_for_panel_bad_json_does_not_fallback() {
+        let dir = std::env::temp_dir().join(format!("wbox-reg-panel-badjson-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        make_zip(
+            &plugins.join("local-1.0.0.zip"),
+            &[("plugin.json", br#"{"id":"local","version":"1.0.0"}"#)],
+        );
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+
+        let pipe = unique_pipe("panel-badjson");
+        crate::pipe::serve_forever_with(&pipe, |_| {}, |_text| "not-json".to_string());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let err = load_for_panel(&pipe, &dir, &cfg_path)
+            .expect_err("非法响应必须严格报错，不得回退本地清单");
+        assert!(err.contains("读取插件列表失败"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

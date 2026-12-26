@@ -131,7 +131,8 @@ fn plugin_enabled_in_config(
 }
 
 /// 守护侧构造面板插件清单元数据（manifest 发现、默认值补全、enabled 判定均在此统一完成）。
-fn build_plugin_metadata(
+/// 面板离线只读回退也复用本函数，保持插件清单构建的单一来源。
+pub(crate) fn build_plugin_metadata(
     app_dir: &std::path::Path,
     cfg_path: &std::path::Path,
 ) -> Result<Vec<registry::PluginMeta>, String> {

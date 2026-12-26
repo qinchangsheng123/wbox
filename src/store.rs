@@ -84,7 +84,7 @@ pub fn split_key(key: &str) -> Vec<&str> {
     key.split('.').collect()
 }
 
-fn map_pipe_error(err: &str, action: &str) -> String {
+pub(crate) fn map_pipe_error(err: &str, action: &str) -> String {
     if err.contains(crate::pipe::PIPE_OPEN_FAILED) {
         format!("守护未运行，无法{}（请先启动守护）", action)
     } else if err.contains("管道响应超时") {
@@ -94,7 +94,7 @@ fn map_pipe_error(err: &str, action: &str) -> String {
     }
 }
 
-fn pipe_not_connected(err: &str) -> bool {
+pub(crate) fn pipe_not_connected(err: &str) -> bool {
     err.contains(crate::pipe::PIPE_OPEN_FAILED)
 }
 

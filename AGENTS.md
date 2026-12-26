@@ -46,10 +46,10 @@
 职责：展示、窗口交互与只读快照展示；所有配置修改与守护管理命令经命名管道或受控平台桥接发出。
 
 - `src/gui_cpui/**`：`mod.rs`、`icons.rs`、`list.rs`、`settings.rs`、`titlebar.rs`、`widgets.rs`（面板 UI 与设置页）。
-- `src/registry.rs`、`src/store.rs`：只读状态快照解析与命名管道命令适配（`store.rs` 优先管道；仅守护明确未运行时经核心 `config::apply_config_patch` 受控离线写，见 §2.3 第 4 条）。
+- `src/registry.rs`、`src/store.rs`：只读状态快照解析与命名管道命令适配（`store.rs` 优先管道；仅守护明确未运行时经核心 `config::apply_config_patch` 受控离线写，见 §2.3 第 4 条；`registry.rs::load_for_panel` 在守护离线时只读回退复用组合根 `build_plugin_metadata`，见 §2.3 第 5 条）。
 - `src/skin.rs`、`src/skinpack.rs`：皮肤资源解析与皮肤包处理。
 
-面板层禁止：直接写 `config.json`、直接引用 `config_schema`/`windows::`；直接调用 `guardctl`、`plugins_loader`；直接修改核心配置或绕过管道写核心规则状态。离线配置写回只能由 `src/store.rs` 调核心 `wbox_core::config::apply_config_patch`，`src/gui_cpui/**` 仍只调 `store::config_patch`。守护未运行时的唯一启动入口见 §2 受控边界 1。
+面板层禁止：直接写 `config.json`、直接引用 `config_schema`/`windows::`；直接调用 `guardctl`、`plugins_loader`；直接修改核心配置或绕过管道写核心规则状态。离线配置写回只能由 `src/store.rs` 调核心 `wbox_core::config::apply_config_patch`，`src/gui_cpui/**` 仍只调 `store::config_patch`；离线插件清单只读展示只允许走 §2.3 第 5 条的 `registry::load_for_panel`。守护未运行时的唯一启动入口见 §2 受控边界 1。
 
 ### 1.4 平台层
 
@@ -114,13 +114,14 @@
 2. ABI v3 `HostApi` 宿主能力回调模型：插件只持有 `HostHandle = Arc<dyn HostApi>`，所有进程/限速/ACE/GPU/管道配置/Win32 UI/系统调用经回调由宿主 `platform::RealHostApi` 执行。插件编译期零链接 `wbox_core::platform::*` 与 `windows`（`wbox-core --no-default-features` 可独立编译即为编译器铁证）；不得恢复平台门面直链或绕过 `HostApi` 新增系统调用。
 3. 宿主诊断/状态适配清单：`src/platform/state.rs`（`PLUGIN_PRIVATE_STATE_FILES` 等）。新增插件私有状态文件必须在此登记后交给诊断打包接口；核心层禁止直接读取插件私有文件。
 4. 守护离线受控配置写通道：`src/store.rs::config_patch` 优先经命名管道发守护 `config_patch`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才回退调用核心 `wbox_core::config::apply_config_patch` 校验修正并原子落盘，同时按固定提示告知面板。在线超时/非法响应/命令级失败/配置损坏/IO 失败一律 fail-closed 报错且不覆盖；`src/gui_cpui/**` 仍只调用 `store::config_patch`，不得直接碰文件 IO 或 `config_schema`。
+5. 守护离线只读插件清单回退：`src/registry.rs::load_for_panel` 优先经命名管道向守护查询 `plugin_list`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才只读调用组合根 `crate::build_plugin_metadata(app_dir, cfg_path)`（与守护 `plugin_list` 同一实现，单源构造 manifest 清单、生产默认值与启用状态）；权限拒绝、管道忙、超时、非法响应、`ok:false` 等非离线错误一律 fail-closed 报错不回退。该回退只读不写任何文件，不替代安装/卸载/确认等在线命令；`src/gui_cpui/**` 只调用 `registry::load_for_panel`，不得自行扫 zip 或拼装元数据。
 
 ## 3. 接口约定
 
 ### 3.1 面板/插件 <-> 守护：命名管道协议
 
 - 协议位置：`src/pipe.rs`；命令分发在 `src/main.rs::dispatch_daemon_json`。
-- 当前命令：`config_get`、`config_patch`、`guard_task_state`、`guard_autostart_set`、`guard_stop`、`diag_export`、`plugin_list`、`plugin_confirm`、`plugin_install`、`plugin_uninstall`；保留兼容 `ping`（回 `pong`）与 `status`（回运行时快照 JSON）。
+- 当前命令：`config_get`、`config_patch`、`guard_task_state`、`guard_autostart_set`、`guard_stop`、`diag_export`、`plugin_list`、`plugin_confirm`、`plugin_install`、`plugin_uninstall`；保留兼容 `ping`（回 `pong`）与 `status`（回运行时快照 JSON）。`plugin_list` 在线经守护返回；守护离线时面板经 `registry::load_for_panel` 走 §2.3 第 5 条只读回退。
 - 帧格式：单行 JSON 请求，请求以 `\n` 或 NUL 结束（兼容旧客户端收到数据后静默判定结束）；服务端响应以 NUL 结束。单请求上限 `MAX_REQUEST_BYTES = 256 * 1024`（256KiB），客户端单响应读取上限 `MAX_CLIENT_RESPONSE_BYTES = 1024 * 1024`（1MiB）。
 - 配置写回：在线修改经守护 `config_patch`，离线回退经 `wbox_core::config::apply_config_patch`（同一 `config_schema::validate` 校验修正 → `win_util::atomic_write_bytes` 原子落盘 → `config_issues.json`）；`gui_cpui` 与插件均不得自行写 `config.json`。
 - 插件侧配置访问：只能通过 `HostApi::daemon_config_get` / `daemon_config_patch`（内部经宿主 `platform::daemon` 命名管道）；守护未连接时返回包含「守护未连接」的错误，禁止回退直写文件。
