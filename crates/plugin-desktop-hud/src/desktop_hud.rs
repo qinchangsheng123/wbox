@@ -12,12 +12,12 @@
 // 子窗建窗失败时回退顶层 + HWND_BOTTOM（顶层分层保留半透明）。
 
 use wbox_core::config::{Config, DesktopHudConf};
+use wbox_core::host_api as wui;
+use wbox_core::host_api::{
+    Color, GdiObj, Hdc, HostAdlClock, HostApi, HostGpuSampler, HostHandle, HostSingleCounter,
+    Hwnd, NullHost,
+};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::platform::daemon::{self, DaemonTransport, NamedPipeTransport};
-use wbox_core::platform::gpu::{GpuSampler, SingleCounter};
-use wbox_core::platform::win_sys;
-use wbox_core::platform::win_ui as wui;
-use wbox_core::platform::win_ui::{Color, GdiObj, Hdc, Hwnd};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,18 +42,18 @@ const HIGH: Color = 0x0050_50E6; // 红 RGB(230,80,80)
 /// HUD 面板几何（对齐生产 hud_overlay._relayout）：
 /// 内边距 = 8*scale、行高 = 字号*1.45、字号 = config.font_size*scale，
 /// 宽度按实际文本量出来，不再是固定 240。
-fn hud_dpi(hwnd: Hwnd) -> u32 {
-    wui::dpi_for_window(hwnd)
+fn hud_dpi(host: &dyn HostApi, hwnd: Hwnd) -> u32 {
+    host.dpi_for_window(hwnd)
 }
 
 /// 找壁纸层 WorkerW（生产 hud_overlay._find_desktop_workerw 同法）：
 /// Progman 收到 0x052C 后会在图标层后生成空 WorkerW；找不到回退 Progman。
-fn find_desktop_workerw() -> Option<Hwnd> {
-    wui::find_desktop_workerw()
+fn find_desktop_workerw(host: &dyn HostApi) -> Option<Hwnd> {
+    host.find_desktop_workerw()
 }
 
-fn hud_metrics(cfg: &DesktopHudConf, hwnd: Hwnd) -> (i32, i32, i32, f32) {
-    let scale = (hud_dpi(hwnd) as f32 / 96.0).max(1.0);
+fn hud_metrics(host: &dyn HostApi, cfg: &DesktopHudConf, hwnd: Hwnd) -> (i32, i32, i32, f32) {
+    let scale = (hud_dpi(host, hwnd) as f32 / 96.0).max(1.0);
     let font_px = ((cfg.font_size.max(9) as f32) * scale).round() as i32;
     let pad = (8.0 * scale).round().max(6.0) as i32;
     let line_h = (font_px as f32 * 1.45).round() as i32;
@@ -61,8 +61,8 @@ fn hud_metrics(cfg: &DesktopHudConf, hwnd: Hwnd) -> (i32, i32, i32, f32) {
 }
 
 /// 用已选好字体的现有 HDC 量一段文本像素宽（零 GetDC/ReleaseDC 开销）
-fn measure_text_dc(hdc: Hdc, text: &str) -> i32 {
-    wui::measure_text_dc(hdc, text)
+fn measure_text_dc(host: &dyn HostApi, hdc: Hdc, text: &str) -> i32 {
+    host.measure_text_dc(hdc, text)
 }
 
 #[derive(Clone, Default)]
@@ -83,17 +83,19 @@ struct Metrics {
     ram_total: Option<u64>,
 }
 
-fn screen_cpu(prev_idle: &mut (u64, u64, u64)) -> f64 {
-    win_sys::screen_cpu(prev_idle)
+fn screen_cpu(host: &dyn HostApi, prev_idle: &mut (u64, u64, u64)) -> f64 {
+    host.screen_cpu(prev_idle)
 }
 
-fn ram_usage() -> (f64, Option<u64>, Option<u64>) {
-    win_sys::ram_usage()
+fn ram_usage(host: &dyn HostApi) -> (f64, Option<u64>, Option<u64>) {
+    host.ram_usage()
 }
 
-/// GPU 占用/显存（DXGI 显存 + PDH GPU 占用，AMD/N 卡通用，见 wbox_core::platform::gpu）
+/// GPU 占用/显存（DXGI 显存 + PDH GPU 占用，AMD/N 卡通用，宿主经 HostApi GPU 回调实现）
 /// 返回 (占用%, 显存%, 显存已用字节, 显存总量字节)
-fn query_gpu(sampler: &mut GpuSampler) -> (Option<f64>, Option<f64>, Option<u64>, Option<u64>) {
+fn query_gpu(
+    sampler: &mut dyn HostGpuSampler,
+) -> (Option<f64>, Option<f64>, Option<u64>, Option<u64>) {
     sampler.sample()
 }
 
@@ -124,7 +126,7 @@ struct HudState {
     data_dir: std::path::PathBuf,
     /// 命名管道名（配置写入/读取均经守护 config_patch / config_get）
     pipe_name: String,
-    transport: Arc<dyn DaemonTransport>,
+    host: HostHandle,
     in_game: AtomicBool,
     hidden: AtomicBool,
     starting: AtomicBool,
@@ -138,12 +140,12 @@ struct HudState {
     /// 当前 HFONT 的像素高度（DPI/字号变化时重建，对齐生产 _make_font 的 (px,dpi) 缓存）
     font_px: Mutex<i32>,
     bg_brush: Mutex<Option<isize>>, // HBRUSH 缓存（对齐生产 _bg_brush，避免每帧 CreateSolidBrush 泄漏）
-    gpu: Mutex<GpuSampler>,
+    gpu: Mutex<Box<dyn HostGpuSampler>>,
     cpu_base: Mutex<Option<f64>>,
-    perf: Mutex<Option<SingleCounter>>,
+    perf: Mutex<Option<Box<dyn HostSingleCounter>>>,
     gpu_freq_cache: Mutex<(Option<f64>, Option<Instant>)>,
     /// AMD ADL 句柄（懒打开；失败留 None，右列就显示 “-”，与生产降级一致）
-    adl: Mutex<Option<win_sys::AdlClock>>,
+    adl: Mutex<Option<Box<dyn HostAdlClock>>>,
     /// 上次尝试打开 ADL 的时刻（生产 RETRY_SEC=60 退避）
     adl_try: Mutex<Option<Instant>>,
     sample_count: AtomicU32,
@@ -171,10 +173,10 @@ fn load_hud_prefs(data_dir: &std::path::Path) -> (serde_json::Map<String, serde_
 
 /// P0-5：经守护 config_get 读取 panel_keys（不再直接读 config.json）。
 fn panel_keys_from_config_with(
-    transport: &dyn DaemonTransport,
+    host: &dyn HostApi,
     pipe_name: &str,
 ) -> Result<std::collections::HashSet<String>, String> {
-    let reply = daemon::config_get_with(transport, pipe_name)?;
+    let reply = host.daemon_config_get(pipe_name)?;
     let mut out = std::collections::HashSet::new();
     if let Some(seg) = reply
         .get("config")
@@ -215,15 +217,18 @@ fn merge_prefs(
 /// P0-5：经守护 config_patch 写入 desktop_hud 子段（以及可选顶层 desktop_hud_enabled）。
 /// 守护按 config_schema 校验后原子落盘；守护未连接返回 Err，绝不回退直写 config.json。
 fn patch_config_desktop_hud_with(
-    transport: &dyn DaemonTransport,
+    host: &dyn HostApi,
     pipe_name: &str,
     hud_updates: &[(&str, serde_json::Value)],
     top_enabled: Option<bool>,
 ) -> Result<(), String> {
-    let current = daemon::config_get_with(transport, pipe_name).ok();
-    let mut items: Vec<(Vec<&str>, serde_json::Value)> = Vec::new();
+    let current = host.daemon_config_get(pipe_name).ok();
+    let mut items: Vec<(Vec<String>, serde_json::Value)> = Vec::new();
     if let Some(en) = top_enabled {
-        items.push((vec!["desktop_hud_enabled"], serde_json::Value::Bool(en)));
+        items.push((
+            vec!["desktop_hud_enabled".to_string()],
+            serde_json::Value::Bool(en),
+        ));
         let nested_enabled = current
             .as_ref()
             .and_then(|r| r.get("config"))
@@ -232,25 +237,22 @@ fn patch_config_desktop_hud_with(
             .map(|s| s.contains_key("enabled"))
             .unwrap_or(false);
         if nested_enabled {
-            items.push((vec!["desktop_hud", "enabled"], serde_json::Value::Bool(en)));
+            items.push((
+                vec!["desktop_hud".to_string(), "enabled".to_string()],
+                serde_json::Value::Bool(en),
+            ));
         }
     }
     for (k, v) in hud_updates {
-        items.push((vec!["desktop_hud", *k], v.clone()));
+        items.push((
+            vec!["desktop_hud".to_string(), (*k).to_string()],
+            v.clone(),
+        ));
     }
     if items.is_empty() {
         return Ok(());
     }
-    daemon::config_patch_with(transport, pipe_name, &items).map(|_| ())
-}
-
-#[allow(dead_code)]
-fn patch_config_desktop_hud(
-    pipe_name: &str,
-    hud_updates: &[(&str, serde_json::Value)],
-    top_enabled: Option<bool>,
-) -> Result<(), String> {
-    patch_config_desktop_hud_with(&NamedPipeTransport, pipe_name, hud_updates, top_enabled)
+    host.daemon_config_patch(pipe_name, &items).map(|_| ())
 }
 
 /// 将单条菜单/拖拽修改直接同步到内存 DesktopHudConf，确保立即可见、不被 panel_keys 屏蔽
@@ -310,7 +312,7 @@ impl HudState {
 
     fn patch_cfg(&self, hud_updates: &[(&str, serde_json::Value)], top_enabled: Option<bool>) {
         if let Err(e) = patch_config_desktop_hud_with(
-            self.transport.as_ref(),
+            self.host.as_ref(),
             &self.pipe_name,
             hud_updates,
             top_enabled,
@@ -429,25 +431,26 @@ impl HudState {
     /// 任何线程安全触发窗口刷新：投递 WM_APP_REFRESH 到窗口线程统一执行样式/定位/显隐
     fn refresh_window(&self) {
         let Some(h) = *lock_or(&self.hwnd) else { return };
-        let _ = wui::post_message(h, WM_APP_REFRESH, 0, 0);
+        let _ = self.host.post_message(h, WM_APP_REFRESH, 0, 0);
     }
 
     /// 窗口线程内执行 prefs 变化后的样式、显隐、定位与重绘
     fn apply_window_refresh(&self, hwnd: Hwnd) {
+        let host = self.host.as_ref();
         let cfg = self.effective();
-        let mut ex = wui::window_ex_style(hwnd);
+        let mut ex = host.window_ex_style(hwnd);
         if cfg.click_through {
             ex |= wui::WS_EX_TRANSPARENT;
         } else {
             ex &= !wui::WS_EX_TRANSPARENT;
         }
-        wui::set_window_ex_style(hwnd, ex);
+        host.set_window_ex_style(hwnd, ex);
         let show = cfg.enabled
             && !self.user_hidden.load(Ordering::SeqCst)
             && !self.hidden.load(Ordering::SeqCst);
-        wui::show_window(hwnd, show);
+        host.show_window(hwnd, show);
         self.place(hwnd);
-        wui::invalidate_rect(hwnd);
+        host.invalidate_rect(hwnd);
         lock_or(&self.gpu).set_select("auto");
     }
 
@@ -462,13 +465,15 @@ impl HudState {
             "hidden": self.user_hidden.load(Ordering::SeqCst),
         });
         let _ = std::fs::create_dir_all(&self.data_dir);
-        let _ = win_sys::atomic_write_bytes(&self.data_dir.join("hud.json"), doc.to_string().as_bytes());
+        let _ = self
+            .host
+            .atomic_write_bytes(&self.data_dir.join("hud.json"), doc.to_string().as_bytes());
     }
 
     /// GPU 频率（生产 hud_metrics 顺序：有 N 卡先问 nvidia-smi，AMD 走 ADL PMLog）。
     /// 两条都不可用返回 None → 右列 “-”，与正式版降级表现一致。
     fn gpu_clock_mhz(&self) -> Option<f64> {
-        if let Some(v) = win_sys::nvidia_clock_mhz() {
+        if let Some(v) = self.host.nvidia_clock_mhz() {
             return Some(v);
         }
         let mut adl = lock_or(&self.adl);
@@ -481,7 +486,7 @@ impl HudState {
                 }
             }
             *tried = Some(Instant::now());
-            *adl = win_sys::AdlClock::open();
+            *adl = self.host.adl_clock_open();
             if adl.is_none() {
                 self.log("ADL 打不开（atiadlxx.dll 或 PMLog 不可用）：GPU 频率列显示 “-”");
                 return None;
@@ -491,16 +496,17 @@ impl HudState {
     }
 
     fn sample(&self) {
+        let host = self.host.as_ref();
         // 全程在局部变量完成 PDH/DXGI/ADL/nvidia-smi 采样，避免持 metrics 锁阻塞 UI WM_PAINT
         let cfg = self.effective();
         let cpu = {
             let mut prev = lock_or(&self.cpu_prev);
-            screen_cpu(&mut prev)
+            screen_cpu(host, &mut prev)
         };
-        let (ram, ram_used, ram_total) = ram_usage();
+        let (ram, ram_used, ram_total) = ram_usage(host);
         let (gpu, vram, vram_used, vram_total) = {
             let mut sampler = lock_or(&self.gpu);
-            query_gpu(&mut sampler)
+            query_gpu(&mut **sampler)
         };
         let mut cpu_freq = None;
         if cfg.show_cpu_freq {
@@ -508,14 +514,15 @@ impl HudState {
             let base_opt = {
                 let mut base = lock_or(&self.cpu_base);
                 if base.is_none() {
-                    *base = win_sys::nominal_cpu_mhz();
+                    *base = host.nominal_cpu_mhz();
                 }
                 *base
             };
             if let Some(b) = base_opt {
                 let mut perf = lock_or(&self.perf);
                 if perf.is_none() {
-                    *perf = SingleCounter::new(r"\Processor Information(_Total)\% Processor Performance");
+                    *perf = host
+                        .single_counter(r"\Processor Information(_Total)\% Processor Performance");
                 }
                 if let Some(sc) = perf.as_mut() {
                     if let Some(v) = sc.value() {
@@ -565,19 +572,20 @@ impl HudState {
         let mut cur = lock_or(&self.font_px);
         if *cur != fpx {
             if let Some(old) = lock_or(&self.font).take() {
-                wui::delete_object(old);
+                self.host.delete_object(old);
             }
-            *lock_or(&self.font) = wui::make_font(fpx);
+            *lock_or(&self.font) = self.host.make_font(fpx);
             *cur = fpx;
         }
     }
 
     fn desired_size(&self, hwnd: Hwnd, cfg: &DesktopHudConf) -> (i32, i32) {
-        let (pad, line_h, fpx, _scale) = hud_metrics(cfg, hwnd);
+        let host = self.host.as_ref();
+        let (pad, line_h, fpx, _scale) = hud_metrics(host, cfg, hwnd);
         self.ensure_font(fpx);
         let font = *lock_or(&self.font);
         let lines = self.build_lines(cfg);
-        let cells = hud_cells(hwnd, font, &lines, pad);
+        let cells = hud_cells(host, hwnd, font, &lines, pad);
         let w = (cells.total + pad * 2).max(80);
         let h = line_h * cells.rows as i32 + pad * 2;
         (w, h)
@@ -588,23 +596,24 @@ impl HudState {
     /// GDI 文字直接按 144dpi 光栅，不再被 DWM 按 1.5 倍位图拉伸（这是"糊"的根因）；
     /// 坐标系随之统一成物理像素，GetMonitorInfoW / SetWindowPos 不再需要折算。
     fn place(&self, hwnd: Hwnd) {
+        let host = self.host.as_ref();
         let cfg = self.effective();
         // v0.7.6：先自证线程 DPI 上下文（per-monitor aware），再计算工作区与尺寸。
-        let prev_ctx = wui::set_thread_dpi_awareness();
-        let (sm_w, sm_h) = wui::screen_size();
-        let (pad, line_h, fpx, scale) = hud_metrics(&cfg, hwnd);
+        let prev_ctx = host.set_thread_dpi_awareness();
+        let (sm_w, sm_h) = host.screen_size();
+        let (pad, line_h, fpx, scale) = hud_metrics(host, &cfg, hwnd);
         self.ensure_font(fpx);
         let font = *lock_or(&self.font);
-        let cells = hud_cells(hwnd, font, &self.build_lines(&cfg), pad);
+        let cells = hud_cells(host, hwnd, font, &self.build_lines(&cfg), pad);
         let w = (cells.total + pad * 2).max(80);
         let h = line_h * cells.rows as i32 + pad * 2;
-        let work = monitor_work_area(hwnd);
+        let work = monitor_work_area(host, hwnd);
         let margin = ((cfg.margin.max(0) as f32) * scale).round() as i32;
         let ax = work.left;
         let ay = work.top;
         let vw = work.right - work.left;
         let vh = work.bottom - work.top;
-        let dpi = hud_dpi(hwnd);
+        let dpi = hud_dpi(host, hwnd);
         let (mut x, mut y) = if cfg.position == "custom" {
             let p = lock_or(&self.prefs);
             let px = p.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -627,19 +636,19 @@ impl HudState {
                 _ => (ax + vw - w - margin, ay + margin),
             }
         };
-        let style_bits = wui::window_style(hwnd);
+        let style_bits = host.window_style(hwnd);
         let is_child = (style_bits & wui::WS_CHILD) != 0;
         if cfg.desktop_only {
             if is_child {
-                if let Some(parent) = find_desktop_workerw() {
-                    if wui::get_parent(hwnd) != Some(parent) {
-                        wui::set_parent(hwnd, Some(parent));
+                if let Some(parent) = find_desktop_workerw(host) {
+                    if host.get_parent(hwnd) != Some(parent) {
+                        host.set_parent(hwnd, Some(parent));
                     }
-                    if let Some(pr) = wui::window_rect(parent) {
+                    if let Some(pr) = host.window_rect(parent) {
                         x -= pr.left;
                         y -= pr.top;
                     }
-                    let _ = wui::set_window_pos(
+                    let _ = host.set_window_pos(
                         hwnd,
                         None,
                         x,
@@ -649,7 +658,7 @@ impl HudState {
                         wui::SWP_NOACTIVATE,
                     );
                 } else {
-                    let _ = wui::set_window_pos(
+                    let _ = host.set_window_pos(
                         hwnd,
                         Some(wui::INSERT_BOTTOM),
                         x,
@@ -660,15 +669,15 @@ impl HudState {
                     );
                 }
             } else {
-                if let Some(cur) = wui::get_parent(hwnd) {
+                if let Some(cur) = host.get_parent(hwnd) {
                     let _ = cur;
-                    wui::set_parent(hwnd, None);
+                    host.set_parent(hwnd, None);
                 }
-                let ex_bits = wui::window_ex_style(hwnd);
+                let ex_bits = host.window_ex_style(hwnd);
                 if (ex_bits & wui::WS_EX_TOPMOST) != 0 {
-                    wui::set_window_ex_style(hwnd, ex_bits & !wui::WS_EX_TOPMOST);
+                    host.set_window_ex_style(hwnd, ex_bits & !wui::WS_EX_TOPMOST);
                 }
-                let _ = wui::set_window_pos(
+                let _ = host.set_window_pos(
                     hwnd,
                     Some(wui::INSERT_BOTTOM),
                     x,
@@ -681,13 +690,13 @@ impl HudState {
         } else {
             if is_child {
                 let new_style = (style_bits & !wui::WS_CHILD) | wui::WS_POPUP;
-                wui::set_window_style(hwnd, new_style);
+                host.set_window_style(hwnd, new_style);
             }
-            if let Some(cur) = wui::get_parent(hwnd) {
+            if let Some(cur) = host.get_parent(hwnd) {
                 let _ = cur;
-                wui::set_parent(hwnd, None);
+                host.set_parent(hwnd, None);
             }
-            let _ = wui::set_window_pos(
+            let _ = host.set_window_pos(
                 hwnd,
                 Some(wui::INSERT_TOPMOST),
                 x,
@@ -698,8 +707,8 @@ impl HudState {
             );
         }
         let alpha = cfg.opacity.clamp(40, 255) as u8;
-        let _ = wui::set_layered_window_alpha(hwnd, alpha);
-        if let Some(got) = wui::window_rect(hwnd) {
+        let _ = host.set_layered_window_alpha(hwnd, alpha);
+        if let Some(got) = host.window_rect(hwnd) {
             let got_w = got.right - got.left;
             let got_h = got.bottom - got.top;
             let sig = format!(
@@ -794,18 +803,19 @@ fn should_relayout(cur_w: i32, cur_h: i32, need_w: i32, need_h: i32) -> bool {
 }
 
 fn hud_cells_dc(
+    host: &dyn HostApi,
     hdc: Hdc,
     lines: &[(&'static str, String, Option<String>, Option<f64>)],
     pad: i32,
 ) -> HudCells {
-    let label_w = measure_text_dc(hdc, "VRAM ").max(pad);
-    let gap = measure_text_dc(hdc, "  ");
+    let label_w = measure_text_dc(host, hdc, "VRAM ").max(pad);
+    let gap = measure_text_dc(host, hdc, "  ");
     let mut pct_w = 0;
     let mut extra_w = 0;
     for (_, pct, extra, _) in lines {
-        pct_w = pct_w.max(measure_text_dc(hdc, pct));
+        pct_w = pct_w.max(measure_text_dc(host, hdc, pct));
         if let Some(e) = extra {
-            extra_w = extra_w.max(measure_text_dc(hdc, e));
+            extra_w = extra_w.max(measure_text_dc(host, hdc, e));
         }
     }
     let total = label_w + pct_w + gap + extra_w;
@@ -813,37 +823,39 @@ fn hud_cells_dc(
 }
 
 fn hud_cells(
+    host: &dyn HostApi,
     hwnd: Hwnd,
     font: Option<GdiObj>,
     lines: &[(&'static str, String, Option<String>, Option<f64>)],
     pad: i32,
 ) -> HudCells {
-    let Some(hdc) = wui::get_dc(hwnd) else {
+    let Some(hdc) = host.get_dc(hwnd) else {
         return HudCells { label_w: pad, pct_w: 0, gap: 0, extra_w: 0, total: pad, rows: lines.len() };
     };
     let mut old = None;
     if let Some(f) = font {
-        old = Some(wui::select_object(hdc, f));
+        old = Some(host.select_object(hdc, f));
     }
-    let cells = hud_cells_dc(hdc, lines, pad);
+    let cells = hud_cells_dc(host, hdc, lines, pad);
     if let Some(o) = old {
-        wui::select_object(hdc, o);
+        host.select_object(hdc, o);
     }
-    wui::release_dc(hwnd, hdc);
+    host.release_dc(hwnd, hdc);
     cells
 }
 
-fn monitor_work_area(hwnd: Hwnd) -> wui::Rect {
-    wui::monitor_work_area(hwnd)
+fn monitor_work_area(host: &dyn HostApi, hwnd: Hwnd) -> wui::Rect {
+    host.monitor_work_area(hwnd)
 }
 
 fn draw(hwnd: Hwnd, state: &Arc<HudState>) {
-    let Some((hdc, token)) = wui::begin_paint(hwnd) else {
+    let host = state.host.as_ref();
+    let Some((hdc, token)) = host.begin_paint(hwnd) else {
         return;
     };
     let cfg = state.effective();
-    let (pad, line_h, _fpx, _scale) = hud_metrics(&cfg, hwnd);
-    let rect = wui::client_rect(hwnd).unwrap_or(wui::Rect {
+    let (pad, line_h, _fpx, _scale) = hud_metrics(host, &cfg, hwnd);
+    let rect = host.client_rect(hwnd).unwrap_or(wui::Rect {
         left: 0,
         top: 0,
         right: 0,
@@ -852,44 +864,44 @@ fn draw(hwnd: Hwnd, state: &Arc<HudState>) {
     let brush = {
         let mut guard = lock_or(&state.bg_brush);
         if guard.is_none() {
-            *guard = Some(wui::create_solid_brush(BG));
+            *guard = Some(host.create_solid_brush(BG));
         }
         guard.unwrap()
     };
-    wui::fill_rect(hdc, &rect, brush);
-    wui::set_bk_transparent(hdc);
+    host.fill_rect(hdc, &rect, brush);
+    host.set_bk_transparent(hdc);
     let font = *lock_or(&state.font);
     let mut old_font = None;
     if let Some(f) = font {
-        old_font = Some(wui::select_object(hdc, f));
+        old_font = Some(host.select_object(hdc, f));
     }
     let mut y = pad;
     let lines = state.build_lines(&cfg);
-    let cells = hud_cells_dc(hdc, &lines, pad);
+    let cells = hud_cells_dc(host, hdc, &lines, pad);
     let x_pct_right = pad + cells.label_w + cells.pct_w;
     let x_extra = x_pct_right + cells.gap;
     let x_extra_right = (rect.right - pad).max(x_extra + cells.extra_w);
     for (label, pct, extra, pv) in lines {
-        wui::set_text_color(hdc, DIM);
-        let _ = wui::text_out(hdc, pad, y, label);
+        host.set_text_color(hdc, DIM);
+        let _ = host.text_out(hdc, pad, y, label);
         let col = match pv {
             Some(v) => color_for(v, 70, 90),
             None => FG,
         };
-        wui::set_text_color(hdc, col);
-        let pw = measure_text_dc(hdc, &pct);
-        let _ = wui::text_out(hdc, x_pct_right - pw, y, &pct);
+        host.set_text_color(hdc, col);
+        let pw = measure_text_dc(host, hdc, &pct);
+        let _ = host.text_out(hdc, x_pct_right - pw, y, &pct);
         if let Some(e) = extra {
-            let ew_px = measure_text_dc(hdc, &e);
+            let ew_px = measure_text_dc(host, hdc, &e);
             let x = x_extra_right - ew_px;
-            let _ = wui::text_out(hdc, x, y, &e);
+            let _ = host.text_out(hdc, x, y, &e);
         }
         y += line_h;
     }
     if let Some(o) = old_font {
-        wui::select_object(hdc, o);
+        host.select_object(hdc, o);
     }
-    wui::end_paint(hwnd, token);
+    host.end_paint(hwnd, token);
 }
 
 thread_local! {
@@ -916,8 +928,9 @@ const POS_LABELS: [&str; 8] = ["右上", "左上", "右下", "左下", "顶部",
 
 /// 右键菜单：显示勾选 + 行为开关 + 位置子菜单 + 诊断/配置/恢复/关闭
 fn show_menu(hwnd: Hwnd, state: &Arc<HudState>, x: i32, y: i32) {
+    let host = state.host.as_ref();
     let cfg = state.effective();
-    let Some(menu) = wui::Menu::popup() else { return };
+    let Some(menu) = host.menu_popup() else { return };
     let show_vals = [cfg.show_cpu, cfg.show_gpu, cfg.show_vram, cfg.show_ram, cfg.show_cpu_freq, cfg.show_gpu_freq];
     for i in 0..6 {
         menu.append_item(M_SHOW_LABELS[i], M_SHOW[i], show_vals[i]);
@@ -927,7 +940,7 @@ fn show_menu(hwnd: Hwnd, state: &Arc<HudState>, x: i32, y: i32) {
     menu.append_item("桌面常驻模式", M_DESKTOP_ONLY, cfg.desktop_only);
     menu.append_item("鼠标可穿透", M_CLICK_THROUGH, cfg.click_through);
     menu.append_separator();
-    let Some(pos_menu) = wui::Menu::popup() else { return };
+    let Some(pos_menu) = host.menu_popup() else { return };
     for i in 0..8 {
         pos_menu.append_item(POS_LABELS[i], M_POS + i, cfg.position == POS_KEYS[i]);
     }
@@ -958,7 +971,7 @@ fn handle_command(state: &Arc<HudState>, id: usize) {
             state.log(&format!("HUD 诊断: cpu={:.1} ram={:.1} gpu={:?} vram={:?} {}", m.cpu, m.ram, m.gpu, m.vram, diag));
         }
         M_OPEN_CFG => {
-            if let Err(e) = win_sys::open_in_notepad(&state.app_dir.join("config.json")) {
+            if let Err(e) = state.host.open_in_notepad(&state.app_dir.join("config.json")) {
                 state.log(&format!("打开 config.json 失败: {}", e));
             }
         }
@@ -972,7 +985,7 @@ fn handle_command(state: &Arc<HudState>, id: usize) {
     }
 }
 
-unsafe extern "system" fn hud_wndproc(
+extern "system" fn hud_wndproc(
     hwnd: Hwnd,
     msg: u32,
     wparam: usize,
@@ -981,8 +994,9 @@ unsafe extern "system" fn hud_wndproc(
     HUD.with(|cell| {
         let state = match cell.borrow().as_ref() {
             Some(s) => s.clone(),
-            None => return wui::def_window_proc(hwnd, msg, wparam, lparam),
+            None => return 0,
         };
+        let host = state.host.clone();
         match msg {
             wui::WM_ERASEBKGND => 1,
             wui::WM_PAINT => {
@@ -991,18 +1005,18 @@ unsafe extern "system" fn hud_wndproc(
             }
             wui::WM_TIMER => {
                 state.sample();
-                wui::invalidate_rect(hwnd);
+                host.invalidate_rect(hwnd);
                 0
             }
             wui::WM_NCHITTEST => {
                 if state.effective().click_through {
-                    wui::def_window_proc(hwnd, msg, wparam, lparam)
+                    host.def_window_proc(hwnd, msg, wparam, lparam)
                 } else {
                     wui::HTCAPTION
                 }
             }
             wui::WM_EXITSIZEMOVE => {
-                if let Some(r) = wui::window_rect(hwnd) {
+                if let Some(r) = host.window_rect(hwnd) {
                     state.set_custom_pos(r.left, r.top);
                 }
                 0
@@ -1017,7 +1031,7 @@ unsafe extern "system" fn hud_wndproc(
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let (x, y) = if x == -1 && y == -1 {
-                    wui::window_rect(hwnd)
+                    host.window_rect(hwnd)
                         .map(|r| (r.left + 20, r.top + 20))
                         .unwrap_or((0, 0))
                 } else {
@@ -1031,16 +1045,16 @@ unsafe extern "system" fn hud_wndproc(
                 0
             }
             wui::WM_CLOSE => {
-                let _ = wui::destroy_window(hwnd);
+                let _ = host.destroy_window(hwnd);
                 0
             }
             wui::WM_DESTROY => {
                 *lock_or(&state.hwnd) = None;
                 state.signal_stop();
-                wui::post_quit_message(0);
+                host.post_quit_message(0);
                 0
             }
-            _ => wui::def_window_proc(hwnd, msg, wparam, lparam),
+            _ => host.def_window_proc(hwnd, msg, wparam, lparam),
         }
     })
 }
@@ -1059,24 +1073,27 @@ impl Drop for StartingReset {
 
 fn watcher_main(state: Arc<HudState>) {
     let _reset = StartingReset(Arc::clone(&state));
+    let host = state.host.clone();
     HUD.with(|cell| *cell.borrow_mut() = Some(state.clone()));
-    wui::set_thread_dpi_awareness();
-    let class = match wui::register_class_with_retry("WBOX_rs_desktop_hud", hud_wndproc) {
+    host.set_thread_dpi_awareness();
+    let class = match host.register_class_with_retry("WBOX_rs_desktop_hud", hud_wndproc) {
         Ok(c) => c,
         Err(e) => {
             state.log(&format!("{}，HUD 线程退出", e));
             return;
         }
     };
-    let cls_name = class.name().to_string();
     let cfg = state.effective();
-    let layer_parent = if cfg.desktop_only { find_desktop_workerw() } else { None };
+    let layer_parent = if cfg.desktop_only {
+        find_desktop_workerw(host.as_ref())
+    } else {
+        None
+    };
     state.log(&format!(
-        "HUD 创建模式: desktop_only={} workerw_found={} parent={:?} cls={}",
+        "HUD 创建模式: desktop_only={} workerw_found={} parent={:?}",
         cfg.desktop_only,
         layer_parent.is_some(),
         layer_parent,
-        cls_name
     ));
     let mut ex = wui::WS_EX_LAYERED | wui::WS_EX_TOOLWINDOW;
     if layer_parent.is_none() {
@@ -1085,11 +1102,11 @@ fn watcher_main(state: Arc<HudState>) {
     if cfg.click_through {
         ex |= wui::WS_EX_TRANSPARENT;
     }
-    let (pad, line_h, fpx, _scale) = hud_metrics(&cfg, 0);
+    let (pad, line_h, fpx, _scale) = hud_metrics(host.as_ref(), &cfg, 0);
     let _ = (pad, line_h);
     let child_mode = layer_parent.is_some();
     let create = |ex: u32, style: u32, parent: Option<Hwnd>| {
-        wui::create_window(&class, "WBOX-rs HUD", ex, style, parent, 160, line_h + 24)
+        host.create_window(&class, "WBOX-rs HUD", ex, style, parent, 160, line_h + 24)
     };
     let (hwnd, ex_used) = match create(
         ex,
@@ -1119,26 +1136,26 @@ fn watcher_main(state: Arc<HudState>) {
         }
     };
     if !state.effective().enabled || state.stopping.load(Ordering::SeqCst) {
-        let _ = wui::destroy_window(hwnd);
+        let _ = host.destroy_window(hwnd);
         return;
     }
     *lock_or(&state.hwnd) = Some(hwnd);
-    *lock_or(&state.font) = wui::make_font(fpx);
+    *lock_or(&state.font) = host.make_font(fpx);
     *lock_or(&state.font_px) = fpx;
     let alpha = cfg.opacity.clamp(40, 255) as u8;
-    let la_res = wui::set_layered_window_alpha(hwnd, alpha);
+    let la_res = host.set_layered_window_alpha(hwnd, alpha);
     state.log(&format!(
         "HUD layered: alpha={} res={:?} ex={:#x} dpi={} font={}px",
         alpha,
         la_res,
         ex_used,
-        hud_dpi(hwnd),
+        hud_dpi(host.as_ref(), hwnd),
         fpx
     ));
     state.sample();
     state.place(hwnd);
     let show = !(state.user_hidden.load(Ordering::SeqCst) || state.hidden.load(Ordering::SeqCst));
-    wui::show_window(hwnd, show);
+    host.show_window(hwnd, show);
     lock_or(&state.gpu).set_select("auto");
     state.starting.store(false, Ordering::SeqCst);
     let ms = cfg.refresh_ms.clamp(200, 5000) as u32;
@@ -1151,7 +1168,7 @@ fn watcher_main(state: Arc<HudState>) {
         ms, cfg.click_through, cfg.position
     ));
 
-    while let Some(msg) = wui::get_message() {
+    while let Some(msg) = host.get_message() {
         if msg.message() == WM_APP_REFRESH {
             state.apply_window_refresh(hwnd);
             continue;
@@ -1159,16 +1176,17 @@ fn watcher_main(state: Arc<HudState>) {
         if msg.message() == WM_APP_SAMPLE {
             let cfg = state.effective();
             let (need_w, need_h) = state.desired_size(hwnd, &cfg);
-            let (cur_w, cur_h) = wui::client_rect(hwnd)
+            let (cur_w, cur_h) = host
+                .client_rect(hwnd)
                 .map(|r| (r.right - r.left, r.bottom - r.top))
                 .unwrap_or((0, 0));
             if should_relayout(cur_w, cur_h, need_w, need_h) {
                 state.place(hwnd);
             }
-            wui::invalidate_rect(hwnd);
+            host.invalidate_rect(hwnd);
             continue;
         }
-        wui::dispatch_message(&msg);
+        host.dispatch_message(&msg);
     }
     state.signal_stop();
     let _ = sampler_jh.join();
@@ -1176,10 +1194,10 @@ fn watcher_main(state: Arc<HudState>) {
     *lock_or(&state.adl) = None;
     *lock_or(&state.perf) = None;
     if let Some(f) = lock_or(&state.font).take() {
-        wui::delete_object(f);
+        host.delete_object(f);
     }
     if let Some(b) = lock_or(&state.bg_brush).take() {
-        wui::delete_object(b);
+        host.delete_object(b);
     }
 }
 
@@ -1191,6 +1209,7 @@ pub fn build() -> Box<dyn Plugin> {
         exit_grace_sec: 180,
         app_dir: None,
         pipe_name: wbox_core::config::PIPE_NAME.to_string(),
+        host: Arc::new(NullHost),
     })
 }
 
@@ -1219,7 +1238,7 @@ fn sampler_thread(state: Arc<HudState>, hwnd: Hwnd) {
             continue;
         }
         state.sample();
-        let _ = wui::post_message(hwnd, WM_APP_SAMPLE, 0, 0);
+        let _ = state.host.post_message(hwnd, WM_APP_SAMPLE, 0, 0);
     }
 }
 
@@ -1275,15 +1294,17 @@ pub struct DesktopHudPlugin {
     /// 安装目录（config.json 所在）；ensure_state 时记录，on_config 时刷新 panel_keys
     app_dir: Option<std::path::PathBuf>,
     pipe_name: String,
+    host: HostHandle,
 }
 
 impl DesktopHudPlugin {
     fn ensure_state(&mut self, env: &TickEnv) -> &Arc<HudState> {
         if self.state.is_none() {
+            let host = self.host.clone();
             let data_dir = env.app_dir.join("data");
             let (prefs, user_hidden) = load_hud_prefs(&data_dir);
             self.app_dir = Some(env.app_dir.to_path_buf());
-            let panel_keys = match panel_keys_from_config_with(&NamedPipeTransport, &self.pipe_name) {
+            let panel_keys = match panel_keys_from_config_with(host.as_ref(), &self.pipe_name) {
                 Ok(keys) => keys,
                 Err(e) => {
                     env.log.write(
@@ -1303,7 +1324,7 @@ impl DesktopHudPlugin {
                 app_dir: env.app_dir.to_path_buf(),
                 data_dir,
                 pipe_name: self.pipe_name.clone(),
-                transport: Arc::new(NamedPipeTransport),
+                host: host.clone(),
                 in_game: AtomicBool::new(false),
                 hidden: AtomicBool::new(false),
                 starting: AtomicBool::new(false),
@@ -1316,7 +1337,7 @@ impl DesktopHudPlugin {
                 font: Mutex::new(None),
                 font_px: Mutex::new(0),
                 bg_brush: Mutex::new(None),
-                gpu: Mutex::new(GpuSampler::new()),
+                gpu: Mutex::new(host.gpu_sampler()),
                 cpu_base: Mutex::new(None),
                 perf: Mutex::new(None),
                 gpu_freq_cache: Mutex::new((None, None)),
@@ -1363,6 +1384,10 @@ impl Plugin for DesktopHudPlugin {
         self.cfg.enabled
     }
 
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
+    }
+
     fn on_config(&mut self, cfg: &Config) {
         let was_enabled = self.cfg.enabled;
         self.cfg = cfg.desktop_hud.clone();
@@ -1370,7 +1395,7 @@ impl Plugin for DesktopHudPlugin {
         self.pipe_name = cfg.pipe_name.clone();
         // v1.7.4 对齐：config 变了就重读面板写过的键集合（生产 _cfg_mtime/_panel_keys）
         if let Some(s) = self.state.as_ref() {
-            match panel_keys_from_config_with(s.transport.as_ref(), &s.pipe_name) {
+            match panel_keys_from_config_with(s.host.as_ref(), &s.pipe_name) {
                 Ok(keys) => {
                     *lock_or(&s.panel_keys) = keys;
                     s.invalidate_effective();
@@ -1389,7 +1414,7 @@ impl Plugin for DesktopHudPlugin {
                 s.persist();
                 let hwnd = lock_or(&s.hwnd).take();
                 if let Some(h) = hwnd {
-                    let _ = wui::post_message(h, wui::WM_CLOSE, 0, 0);
+                    let _ = s.host.post_message(h, wui::WM_CLOSE, 0, 0);
                     s.log("桌面监控已热禁用，已关闭悬浮窗与采样线程");
                 }
                 return;
@@ -1442,7 +1467,7 @@ impl Plugin for DesktopHudPlugin {
             s.signal_stop();
             s.persist();
             if let Some(h) = lock_or(&s.hwnd).take() {
-                let _ = wui::post_message(h, wui::WM_CLOSE, 0, 0);
+                let _ = s.host.post_message(h, wui::WM_CLOSE, 0, 0);
             }
             let _ = s.wait_watcher_exit(Duration::from_millis(1500));
         }
@@ -1586,8 +1611,12 @@ mod tests {
         }
     }
 
-    impl DaemonTransport for MockDaemon {
-        fn request(&self, _pipe_name: &str, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    impl HostApi for MockDaemon {
+        fn daemon_request(
+            &self,
+            _pipe_name: &str,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
             match request.get("cmd").and_then(|v| v.as_str()) {
                 Some("config_get") => Ok(serde_json::json!({
                     "ok": true,
@@ -1646,7 +1675,7 @@ mod tests {
             app_dir: dir.to_path_buf(),
             data_dir: dir.join("data"),
             pipe_name: wbox_core::config::PIPE_NAME.to_string(),
-            transport: daemon.clone(),
+            host: daemon.clone(),
             in_game: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
             starting: AtomicBool::new(false),
@@ -1659,7 +1688,7 @@ mod tests {
             font: Mutex::new(None),
             font_px: Mutex::new(0),
             bg_brush: Mutex::new(None),
-            gpu: Mutex::new(GpuSampler::new()),
+            gpu: Mutex::new(daemon.gpu_sampler()),
             cpu_base: Mutex::new(None),
             perf: Mutex::new(None),
             gpu_freq_cache: Mutex::new((None, None)),
@@ -1695,6 +1724,7 @@ mod tests {
             exit_grace_sec: 180,
             app_dir: Some(dir.clone()),
             pipe_name: wbox_core::config::PIPE_NAME.to_string(),
+            host: Arc::new(NullHost),
         };
         let mut cfg = Config::default();
         cfg.desktop_hud.enabled = true;
@@ -1756,8 +1786,12 @@ mod tests {
     #[test]
     fn patch_config_requires_daemon_and_never_writes_file() {
         struct FailTransport;
-        impl DaemonTransport for FailTransport {
-            fn request(&self, _pipe: &str, _req: &serde_json::Value) -> Result<serde_json::Value, String> {
+        impl HostApi for FailTransport {
+            fn daemon_request(
+                &self,
+                _pipe: &str,
+                _req: &serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
                 Err("守护未连接".into())
             }
         }

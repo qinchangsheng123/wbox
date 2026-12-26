@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use wbox_core::config::{Config, ShutdownBinConf};
+use wbox_core::host_api as wui;
+use wbox_core::host_api::{HostApi, HostComGuard, HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::platform::{win_sys, win_ui};
-use wbox_core::platform::win_sys::atomic_write_bytes;
 
 fn lock_or<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -54,6 +54,7 @@ struct Shared {
     done_cv: Condvar,
     log: wbox_core::events::EventLog,
     app_dir: PathBuf,
+    host: HostHandle,
 }
 
 impl Shared {
@@ -91,6 +92,7 @@ pub fn build() -> Box<dyn Plugin> {
         cfg: ShutdownBinConf::default(),
         watcher: None,
         shared: None,
+        host: Arc::new(NullHost),
     })
 }
 
@@ -98,26 +100,27 @@ pub struct ShutdownBinPlugin {
     cfg: ShutdownBinConf,
     watcher: Option<std::thread::JoinHandle<()>>,
     shared: Option<Arc<Shared>>,
+    host: HostHandle,
 }
 
 fn classify_clean_ok(before_items: Option<i64>, hr: u32) -> bool {
     hr == 0 || (before_items == Some(0) && (hr == HR_ALREADY_EMPTY || hr == 1))
 }
 
-fn query_recycle_bin() -> Option<(i64, i64)> {
-    win_sys::query_recycle_bin()
+fn query_recycle_bin(host: &dyn HostApi) -> Option<(i64, i64)> {
+    host.query_recycle_bin()
 }
 
-fn empty_recycle_bin() -> u32 {
-    win_sys::empty_recycle_bin()
+fn empty_recycle_bin(host: &dyn HostApi) -> u32 {
+    host.empty_recycle_bin()
 }
 
-fn current_user_sid_string() -> Option<String> {
-    win_sys::current_user_sid_string()
+fn current_user_sid_string(host: &dyn HostApi) -> Option<String> {
+    host.current_user_sid_string()
 }
 
-fn list_fixed_recycle_dirs(sid: &str) -> Vec<PathBuf> {
-    win_sys::fixed_recycle_dirs_for_sid(sid)
+fn list_fixed_recycle_dirs(host: &dyn HostApi, sid: &str) -> Vec<PathBuf> {
+    host.fixed_recycle_dirs_for_sid(sid)
 }
 
 fn to_extended_path(p: &Path) -> PathBuf {
@@ -135,8 +138,8 @@ fn to_extended_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn remove_path_retry(path: &Path, is_dir: bool) -> std::io::Result<()> {
-    win_sys::remove_path_retry(path, is_dir)
+fn remove_path_retry(host: &dyn HostApi, path: &Path, is_dir: bool) -> std::io::Result<()> {
+    host.remove_path_retry(path, is_dir)
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -195,6 +198,7 @@ fn budget_stop(deadline: Instant, cancel: &AtomicBool, timed_out: &mut bool, can
 /// 删除单个 `$R` 文件或目录树（绝不穿透重解析点/符号链接）。
 /// 返回 `Ok(true)` 表示目标已删净，`Ok(false)` 表示因时间预算/取消提前停止，`Err(())` 表示删除报错。
 fn delete_tree_budgeted(
+    host: &dyn HostApi,
     root: &Path,
     deadline: Instant,
     cancel: &AtomicBool,
@@ -208,13 +212,13 @@ fn delete_tree_budgeted(
     }
     let ext_root = to_extended_path(root);
     let attrs = match std::fs::symlink_metadata(&ext_root) {
-        Ok(_) => win_sys::symlink_file_attributes(&ext_root).unwrap_or(0),
+        Ok(_) => host.symlink_file_attributes(&ext_root).unwrap_or(0),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(_) => return Err(()),
     };
     let is_attr_dir = (attrs & FILE_ATTR_DIR) != 0;
     if is_attr_dir && (attrs & FILE_ATTR_REPARSE) != 0 {
-        return match remove_path_retry(root, true) {
+        return match remove_path_retry(host, root, true) {
             Ok(()) => {
                 *dirs += 1;
                 Ok(true)
@@ -224,7 +228,7 @@ fn delete_tree_budgeted(
         };
     }
     if !is_attr_dir {
-        return match remove_path_retry(root, false) {
+        return match remove_path_retry(host, root, false) {
             Ok(()) => {
                 *files += 1;
                 Ok(true)
@@ -243,7 +247,7 @@ fn delete_tree_budgeted(
             return Ok(false);
         }
         if visited {
-            match remove_path_retry(&dir, true) {
+            match remove_path_retry(host, &dir, true) {
                 Ok(()) => *dirs += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(_) => had_err = true,
@@ -271,20 +275,20 @@ fn delete_tree_budgeted(
             };
             let child = entry.path();
             let child_ext = to_extended_path(&child);
-            let Some(cattrs) = win_sys::symlink_file_attributes(&child_ext) else {
+            let Some(cattrs) = host.symlink_file_attributes(&child_ext) else {
                 continue;
             };
             let child_is_attr_dir = (cattrs & FILE_ATTR_DIR) != 0;
             if child_is_attr_dir && (cattrs & FILE_ATTR_REPARSE) == 0 {
                 stack.push((child, false));
             } else if child_is_attr_dir {
-                match remove_path_retry(&child, true) {
+                match remove_path_retry(host, &child, true) {
                     Ok(()) => *dirs += 1,
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(_) => had_err = true,
                 }
             } else {
-                match remove_path_retry(&child, false) {
+                match remove_path_retry(host, &child, false) {
                     Ok(()) => *files += 1,
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(_) => had_err = true,
@@ -300,6 +304,7 @@ fn delete_tree_budgeted(
 }
 
 fn clean_bin_dirs_budgeted(
+    host: &dyn HostApi,
     dirs: &[PathBuf],
     deadline: Instant,
     cancel: &AtomicBool,
@@ -340,6 +345,7 @@ fn clean_bin_dirs_budgeted(
                     let mut unit_ok = true;
                     if let Some(r_path) = r_opt {
                         match delete_tree_budgeted(
+                            host,
                             &r_path,
                             deadline,
                             cancel,
@@ -358,7 +364,7 @@ fn clean_bin_dirs_budgeted(
                     }
                     if unit_ok {
                         if let Some(i_path) = i_opt {
-                            match remove_path_retry(&i_path, false) {
+                            match remove_path_retry(host, &i_path, false) {
                                 Ok(()) => local_files += 1,
                                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                                 Err(_) => unit_ok = false,
@@ -391,14 +397,15 @@ fn clean_bin_dirs_budgeted(
 }
 
 fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
+    let host = shared.host.clone();
     if shared.epoch.load(Ordering::SeqCst) != epoch {
         shared.log("关机已取消，本轮回收站清理作废（不落盘、不发事件）");
         finish_clean(&shared);
         return;
     }
-    let _com = win_sys::init_com_sta();
+    let _com: Box<dyn HostComGuard> = host.init_com_sta();
     let t0 = Instant::now();
-    let before = query_recycle_bin();
+    let before = query_recycle_bin(host.as_ref());
 
     let overall_dl = *lock_or(&shared.shutdown_deadline);
     let wait_sec = effective_wait_sec(lock_or(&shared.cfg).max_wait_sec);
@@ -411,27 +418,32 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
     let mut report = DirectCleanReport::default();
     let mut used_direct = false;
 
-    if let Some(sid) = current_user_sid_string() {
-        let dirs = list_fixed_recycle_dirs(&sid);
+    if let Some(sid) = current_user_sid_string(host.as_ref()) {
+        let dirs = list_fixed_recycle_dirs(host.as_ref(), &sid);
         if !dirs.is_empty() {
             used_direct = true;
-            report = clean_bin_dirs_budgeted(&dirs, clean_deadline, &shared.cancel_clean);
+            report = clean_bin_dirs_budgeted(
+                host.as_ref(),
+                &dirs,
+                clean_deadline,
+                &shared.cancel_clean,
+            );
             if report.remaining_units == 0
                 && report.failed_units == 0
                 && !report.timed_out
                 && !report.cancelled
                 && Instant::now() < clean_deadline
             {
-                let refresh_hr = empty_recycle_bin();
+                let refresh_hr = empty_recycle_bin(host.as_ref());
                 if refresh_hr != 0 && refresh_hr != HR_ALREADY_EMPTY && refresh_hr != 1 {
                     hr = refresh_hr;
                 }
             }
         } else if before.map(|(n, _)| n).unwrap_or(0) > 0 {
-            hr = empty_recycle_bin();
+            hr = empty_recycle_bin(host.as_ref());
         }
     } else {
-        hr = empty_recycle_bin();
+        hr = empty_recycle_bin(host.as_ref());
     }
 
     if shared.epoch.load(Ordering::SeqCst) != epoch {
@@ -503,7 +515,7 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
         "remaining_units": report.remaining_units,
         "trigger": if logoff { "logoff" } else { "shutdown" },
     });
-    let _ = atomic_write_bytes(
+    let _ = host.atomic_write_bytes(
         &shared.app_dir.join("data").join("last_clean.json"),
         rec.to_string().as_bytes(),
     );
@@ -541,10 +553,6 @@ fn start_clean(shared: &Arc<Shared>, logoff: bool) {
     std::thread::spawn(move || clean_worker(worker_shared, epoch, logoff));
 }
 
-fn pump_thread_messages() {
-    win_ui::pump_pending_messages_except_session();
-}
-
 fn wait_with_pump(shared: &Arc<Shared>, epoch_now: u64, deadline: Instant) -> bool {
     let mut done = lock_or(&shared.done);
     while !*done
@@ -556,7 +564,7 @@ fn wait_with_pump(shared: &Arc<Shared>, epoch_now: u64, deadline: Instant) -> bo
             return false;
         }
         drop(done);
-        pump_thread_messages();
+        shared.host.pump_pending_messages_except_session();
         done = lock_or(&shared.done);
         if *done
             || shared.stopping.load(Ordering::SeqCst)
@@ -577,27 +585,27 @@ fn wait_with_pump(shared: &Arc<Shared>, epoch_now: u64, deadline: Instant) -> bo
     *done
 }
 
-fn release_block(hwnd: win_ui::Hwnd) {
-    win_ui::show_window(hwnd, false);
-    win_sys::shutdown_block_reason_destroy(hwnd);
+fn release_block(host: &dyn HostApi, hwnd: wui::Hwnd) {
+    host.show_window(hwnd, false);
+    host.shutdown_block_reason_destroy(hwnd);
 }
 
-fn paint_wait_window(hwnd: win_ui::Hwnd) {
-    if let Some((hdc, token)) = win_ui::begin_paint(hwnd) {
-        if let Some(rc) = win_ui::client_rect(hwnd) {
-            let bg = win_ui::create_solid_brush(0x0024_201E);
-            win_ui::fill_rect(hdc, &rc, bg);
-            win_ui::delete_object(bg);
-            win_ui::set_bk_transparent(hdc);
-            win_ui::set_text_color(hdc, 0x00F2_F2F2);
-            win_ui::text_out(hdc, 28, (BLOCK_H / 2 - 12).max(16), "WBOX 正在清空回收站，请稍候…");
+fn paint_wait_window(host: &dyn HostApi, hwnd: wui::Hwnd) {
+    if let Some((hdc, token)) = host.begin_paint(hwnd) {
+        if let Some(rc) = host.client_rect(hwnd) {
+            let bg = host.create_solid_brush(0x0024_201E);
+            host.fill_rect(hdc, &rc, bg);
+            host.delete_object(bg);
+            host.set_bk_transparent(hdc);
+            host.set_text_color(hdc, 0x00F2_F2F2);
+            host.text_out(hdc, 28, (BLOCK_H / 2 - 12).max(16), "WBOX 正在清空回收站，请稍候…");
         }
-        win_ui::end_paint(hwnd, token);
+        host.end_paint(hwnd, token);
     }
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: win_ui::Hwnd,
+extern "system" fn wndproc(
+    hwnd: wui::Hwnd,
     msg: u32,
     wparam: usize,
     lparam: isize,
@@ -605,24 +613,28 @@ unsafe extern "system" fn wndproc(
     SHARED.with(|cell| {
         let shared = match cell.borrow().as_ref() {
             Some(s) => s.clone(),
-            None => return win_ui::def_window_proc(hwnd, msg, wparam, lparam),
+            None => return 0,
         };
+        let host = shared.host.clone();
         match msg {
-            win_ui::WM_PAINT => {
-                paint_wait_window(hwnd);
+            wui::WM_PAINT => {
+                paint_wait_window(host.as_ref(), hwnd);
                 0
             }
-            win_ui::WM_QUERYENDSESSION => {
-                let logoff = (lparam as u32 & win_ui::ENDSESSION_LOGOFF) != 0;
+            wui::WM_QUERYENDSESSION => {
+                let logoff = (lparam as u32 & wui::ENDSESSION_LOGOFF) != 0;
                 let cfg = lock_or(&shared.cfg).clone();
                 if cfg.enabled && !logoff {
-                    if let Some((0, _)) = query_recycle_bin() {
+                    if let Some((0, _)) = query_recycle_bin(host.as_ref()) {
                         *lock_or(&shared.clean_started) = true;
                         finish_clean(&shared);
                         shared.log("回收站已空，直接放行关机");
                         return 1;
                     }
-                    let _ = win_sys::shutdown_block_reason_create(hwnd, "WBOX-rs 正在清空回收站，马上就好…");
+                    let _ = host.shutdown_block_reason_create(
+                        hwnd,
+                        "WBOX-rs 正在清空回收站，马上就好…",
+                    );
                     start_clean(&shared, logoff);
                     let q_deadline = Instant::now() + Duration::from_secs(QUERY_WAIT_SEC);
                     let mut done = lock_or(&shared.done);
@@ -635,13 +647,13 @@ unsafe extern "system" fn wndproc(
                         done = g;
                     }
                     if *done {
-                        win_sys::shutdown_block_reason_destroy(hwnd);
+                        host.shutdown_block_reason_destroy(hwnd);
                     }
                 }
                 1
             }
-            win_ui::WM_ENDSESSION => {
-                let logoff = (lparam as u32 & win_ui::ENDSESSION_LOGOFF) != 0;
+            wui::WM_ENDSESSION => {
+                let logoff = (lparam as u32 & wui::ENDSESSION_LOGOFF) != 0;
                 if wparam != 0 {
                     let cfg = lock_or(&shared.cfg).clone();
                     if cfg.enabled && !logoff {
@@ -649,22 +661,22 @@ unsafe extern "system" fn wndproc(
                             start_clean(&shared, logoff);
                         }
                         if !*lock_or(&shared.done) {
-                            let _ = win_sys::shutdown_block_reason_create(
+                            let _ = host.shutdown_block_reason_create(
                                 hwnd,
                                 "WBOX-rs 正在清空回收站，马上就好…",
                             );
-                            let (cx, cy) = win_ui::screen_size();
-                            let _ = win_ui::set_window_pos(
+                            let (cx, cy) = host.screen_size();
+                            let _ = host.set_window_pos(
                                 hwnd,
-                                Some(win_ui::INSERT_TOPMOST),
+                                Some(wui::INSERT_TOPMOST),
                                 (cx - BLOCK_W).max(0) / 2,
                                 (cy - BLOCK_H).max(0) / 2,
                                 BLOCK_W,
                                 BLOCK_H,
-                                win_ui::SWP_NOACTIVATE | win_ui::SWP_SHOWWINDOW,
+                                wui::SWP_NOACTIVATE | wui::SWP_SHOWWINDOW,
                             );
-                            win_ui::invalidate_rect(hwnd);
-                            win_ui::update_window(hwnd);
+                            host.invalidate_rect(hwnd);
+                            host.update_window(hwnd);
                             let wait_sec = effective_wait_sec(cfg.max_wait_sec);
                             let deadline = (*lock_or(&shared.shutdown_deadline))
                                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(wait_sec));
@@ -689,14 +701,14 @@ unsafe extern "system" fn wndproc(
                                 );
                             }
                         }
-                        release_block(hwnd);
+                        release_block(host.as_ref(), hwnd);
                     } else {
                         shared.log("收到结束会话通知，按设置跳过清理");
                     }
                 } else {
                     shared.cancel_clean.store(true, Ordering::SeqCst);
                     shared.epoch.fetch_add(1, Ordering::SeqCst);
-                    release_block(hwnd);
+                    release_block(host.as_ref(), hwnd);
                     *lock_or(&shared.clean_started) = false;
                     *lock_or(&shared.done) = false;
                     *lock_or(&shared.shutdown_deadline) = None;
@@ -704,17 +716,17 @@ unsafe extern "system" fn wndproc(
                 }
                 0
             }
-            win_ui::WM_CLOSE => {
-                release_block(hwnd);
-                let _ = win_ui::destroy_window(hwnd);
+            wui::WM_CLOSE => {
+                release_block(host.as_ref(), hwnd);
+                let _ = host.destroy_window(hwnd);
                 0
             }
-            win_ui::WM_DESTROY => {
+            wui::WM_DESTROY => {
                 *lock_or(&shared.hwnd) = None;
-                win_ui::post_quit_message(0);
+                host.post_quit_message(0);
                 0
             }
-            _ => win_ui::def_window_proc(hwnd, msg, wparam, lparam),
+            _ => host.def_window_proc(hwnd, msg, wparam, lparam),
         }
     })
 }
@@ -740,8 +752,9 @@ fn watcher_main(shared: Arc<Shared>) {
         return;
     }
     SHARED.with(|cell| *cell.borrow_mut() = Some(shared.clone()));
-    win_sys::set_process_shutdown_parameters(SHUTDOWN_LEVEL);
-    let class = match win_ui::register_class_with_retry("WBOX_rs_shutdown_bin", wndproc) {
+    let host = shared.host.clone();
+    host.set_process_shutdown_parameters(SHUTDOWN_LEVEL);
+    let class = match host.register_class_with_retry("WBOX_rs_shutdown_bin", wndproc) {
         Ok(c) => c,
         Err(e) => {
             shared.log(&format!("{}（监听线程退出）", e));
@@ -749,7 +762,7 @@ fn watcher_main(shared: Arc<Shared>) {
         }
     };
     // 隐藏顶层窗口（不能用 HWND_MESSAGE：收不到关机广播）
-    let hwnd = match win_ui::create_window(&class, "WBOX-rs 回收站", 0, 0, None, 0, 0) {
+    let hwnd = match host.create_window(&class, "WBOX-rs 回收站", 0, 0, None, 0, 0) {
         Ok(h) => h,
         Err(e) => {
             shared.log(&format!("CreateWindowExW 失败：{}（监听线程退出）", e));
@@ -757,7 +770,7 @@ fn watcher_main(shared: Arc<Shared>) {
         }
     };
     if should_abort_startup(&shared) {
-        let _ = win_ui::destroy_window(hwnd);
+        let _ = host.destroy_window(hwnd);
         return;
     }
     *lock_or(&shared.hwnd) = Some(hwnd);
@@ -767,8 +780,8 @@ fn watcher_main(shared: Arc<Shared>) {
         SHUTDOWN_LEVEL,
         effective_wait_sec(lock_or(&shared.cfg).max_wait_sec)
     ));
-    while let Some(msg) = win_ui::get_message() {
-        win_ui::dispatch_message(&msg);
+    while let Some(msg) = host.get_message() {
+        host.dispatch_message(&msg);
     }
     *lock_or(&shared.hwnd) = None;
 }
@@ -784,6 +797,10 @@ impl Plugin for ShutdownBinPlugin {
         self.cfg.enabled
     }
 
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
+    }
+
     fn on_config(&mut self, cfg: &Config) {
         self.cfg = cfg.shutdown_bin.clone();
         if let Some(shared) = &self.shared {
@@ -792,7 +809,7 @@ impl Plugin for ShutdownBinPlugin {
                 shared.stopping.store(true, Ordering::SeqCst);
                 shared.cancel_clean.store(true, Ordering::SeqCst);
                 if let Some(h) = lock_or(&shared.hwnd).take() {
-                    let _ = win_ui::post_message(h, win_ui::WM_CLOSE, 0, 0);
+                    let _ = self.host.post_message(h, wui::WM_CLOSE, 0, 0);
                 }
                 shared.wait_exit(Duration::from_millis(500));
                 shared.log("关机清回收站已热禁用，已关闭监听窗口与线程");
@@ -820,6 +837,7 @@ impl Plugin for ShutdownBinPlugin {
                 done_cv: Condvar::new(),
                 log: env.log.clone(),
                 app_dir: env.app_dir.to_path_buf(),
+                host: self.host.clone(),
             });
             self.shared = Some(shared.clone());
             self.watcher = Some(std::thread::spawn(move || watcher_main(shared)));
@@ -832,7 +850,7 @@ impl Plugin for ShutdownBinPlugin {
             shared.cancel_clean.store(true, Ordering::SeqCst);
             let hwnd = lock_or(&shared.hwnd).take();
             if let Some(h) = hwnd {
-                let _ = win_ui::post_message(h, win_ui::WM_CLOSE, 0, 0);
+                let _ = self.host.post_message(h, wui::WM_CLOSE, 0, 0);
                 shared.wait_exit(Duration::from_millis(500));
                 log("回收站监听已收摊");
             }
@@ -846,11 +864,79 @@ impl Plugin for ShutdownBinPlugin {
 mod tests {
     use super::*;
 
+    struct MockHost;
+    struct MockComGuard;
+    impl HostComGuard for MockComGuard {}
+
+    impl HostApi for MockHost {
+        fn set_file_readonly(&self, path: &Path, readonly: bool) {
+            if let Ok(md) = std::fs::metadata(path) {
+                let mut p = md.permissions();
+                p.set_readonly(readonly);
+                let _ = std::fs::set_permissions(path, p);
+            }
+        }
+        fn set_file_attributes_normal(&self, path: &Path) {
+            self.set_file_readonly(path, false);
+        }
+        fn symlink_file_attributes(&self, path: &Path) -> Option<u32> {
+            let md = std::fs::symlink_metadata(path).ok()?;
+            // symlink_metadata 对目录联接点可能报告 is_symlink；跟随一次 metadata 判断目标类型。
+            let is_dir = md.is_dir()
+                || std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+            let mut attrs = if is_dir { FILE_ATTR_DIR } else { 0 };
+            // 测试宿主机无 windows 依赖：canonicalize 解析重解析点后与“父目录规范路径+文件名”比较即可识破 junction。
+            let resolves_elsewhere = std::fs::canonicalize(path)
+                .ok()
+                .and_then(|canon| {
+                    let parent = path.parent()?;
+                    let name = path.file_name()?;
+                    let direct = std::fs::canonicalize(parent).ok()?.join(name);
+                    Some(canon != direct)
+                })
+                .unwrap_or(false);
+            if md.file_type().is_symlink() || std::fs::read_link(path).is_ok() || resolves_elsewhere {
+                attrs |= FILE_ATTR_REPARSE;
+            }
+            Some(attrs)
+        }
+        fn remove_path_retry(&self, path: &Path, is_dir: bool) -> std::io::Result<()> {
+            let ext = to_extended_path(path);
+            let run = |p: &Path| {
+                if is_dir {
+                    std::fs::remove_dir(p)
+                } else {
+                    std::fs::remove_file(p)
+                }
+            };
+            match run(&ext) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    self.set_file_readonly(&ext, false);
+                    run(&ext)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        fn init_com_sta(&self) -> Box<dyn HostComGuard> {
+            Box::new(MockComGuard)
+        }
+        fn current_user_sid_string(&self) -> Option<String> {
+            Some("S-1-5-21-111111111-222222222-333333333-1001".into())
+        }
+        fn query_recycle_bin(&self) -> Option<(i64, i64)> {
+            Some((0, 0))
+        }
+        fn empty_recycle_bin(&self) -> u32 {
+            0
+        }
+    }
+
     fn cleanup_temp_dir(dir: &Path) {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for ent in entries.flatten() {
                 let p = ent.path();
-                win_sys::set_file_attributes_normal(&p);
+                MockHost.set_file_attributes_normal(&p);
                 if p.is_dir() {
                     cleanup_temp_dir(&p);
                     let _ = std::fs::remove_dir(&p);
@@ -880,7 +966,7 @@ mod tests {
 
     #[test]
     fn current_user_sid_formats_valid_windows_sid() {
-        let sid = current_user_sid_string().expect("Windows 进程必须能取到用户 SID");
+        let sid = current_user_sid_string(&MockHost).expect("MockHost 必须返回用户 SID");
         assert!(sid.starts_with("S-1-"), "unexpected sid: {}", sid);
         assert!(sid[4..].split('-').all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit())));
     }
@@ -892,14 +978,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("$RDIR1").join("sub")).unwrap();
         std::fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
         std::fs::write(dir.join("$RFILE1.txt"), b"data").unwrap();
-        win_sys::set_file_readonly(&dir.join("$RFILE1.txt"), true);
+        MockHost.set_file_readonly(&dir.join("$RFILE1.txt"), true);
         std::fs::write(dir.join("$IFILE1.txt"), b"meta").unwrap();
         std::fs::write(dir.join("$RDIR1").join("sub").join("a.bin"), b"123").unwrap();
         std::fs::write(dir.join("$IDIR1"), b"meta").unwrap();
         std::fs::write(dir.join("$IORPHAN"), b"orphan").unwrap();
 
         let cancel = AtomicBool::new(false);
-        let r = clean_bin_dirs_budgeted(&[dir.clone()], Instant::now() + Duration::from_secs(10), &cancel);
+        let r = clean_bin_dirs_budgeted(
+            &MockHost,
+            &[dir.clone()],
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+        );
         assert_eq!(r.total_units, 3);
         assert_eq!(r.deleted_units, 3);
         assert_eq!(r.remaining_units, 0);
@@ -923,7 +1014,12 @@ mod tests {
         std::fs::write(dir.join("$I100.txt"), b"meta").unwrap();
 
         let cancel = AtomicBool::new(true);
-        let r = clean_bin_dirs_budgeted(&[dir.clone()], Instant::now() + Duration::from_secs(10), &cancel);
+        let r = clean_bin_dirs_budgeted(
+            &MockHost,
+            &[dir.clone()],
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+        );
         assert!(r.cancelled);
         assert_eq!(r.deleted_units, 0);
         assert_eq!(r.remaining_units, 1);
@@ -949,6 +1045,7 @@ mod tests {
             done_cv: Condvar::new(),
             log: wbox_core::events::EventLog::new(&dir),
             app_dir: dir.clone(),
+            host: Arc::new(MockHost),
         });
         assert!(should_abort_startup(&shared));
         watcher_main(shared.clone());
@@ -976,12 +1073,14 @@ mod tests {
             done_cv: Condvar::new(),
             log: wbox_core::events::EventLog::new(&dir),
             app_dir: dir.clone(),
+            host: Arc::new(MockHost),
         });
         let shared_ref = shared.clone();
         let mut p = ShutdownBinPlugin {
             cfg: ShutdownBinConf { enabled: true, max_wait_sec: 15 },
             watcher: None,
             shared: Some(shared),
+            host: Arc::new(MockHost),
         };
         let mut cfg = Config::default();
         cfg.shutdown_bin.enabled = false;
@@ -1021,7 +1120,12 @@ mod tests {
         std::fs::write(bin_dir.join("$IJUNC1"), b"meta").unwrap();
 
         let cancel = AtomicBool::new(false);
-        let r = clean_bin_dirs_budgeted(&[bin_dir.clone()], Instant::now() + Duration::from_secs(10), &cancel);
+        let r = clean_bin_dirs_budgeted(
+            &MockHost,
+            &[bin_dir.clone()],
+            Instant::now() + Duration::from_secs(10),
+            &cancel,
+        );
         assert_eq!(r.failed_units, 0);
         assert_eq!(r.deleted_units, 1);
         assert_eq!(r.remaining_units, 0);

@@ -11,10 +11,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wbox_core::config::IdleShutdownConf;
+use wbox_core::host_api::{HostApi, HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-use wbox_core::platform::daemon::{self, DaemonTransport, NamedPipeTransport};
-use wbox_core::platform::proc_win::proc_rows_ppid;
-use wbox_core::platform::win_sys::{self, atomic_write_bytes};
+use std::sync::Arc;
 
 /// 关机失败重试退避（秒）。失败不再永久卡死：每 300s 自动重试一次。
 const SHUTDOWN_RETRY_SEC: u64 = 300;
@@ -183,8 +182,12 @@ fn resolve_env_path(spec: &str) -> Option<PathBuf> {
 }
 
 /// 扫描本机已安装的 AI Agent（命中安装目录、Uninstall 注册表 DisplayName 或运行中进程任一即列入）。
-fn scan_installed_agents(snap_names: &HashSet<String>) -> Vec<&'static AgentSpec> {
-    let reg_names: Vec<String> = win_sys::uninstall_display_names()
+fn scan_installed_agents(
+    snap_names: &HashSet<String>,
+    host: &dyn HostApi,
+) -> Vec<&'static AgentSpec> {
+    let reg_names: Vec<String> = host
+        .uninstall_display_names()
         .into_iter()
         .map(|s| s.to_lowercase())
         .collect();
@@ -238,6 +241,7 @@ fn write_agents_catalog_if_changed(
     app_dir: &Path,
     detected: &[&AgentSpec],
     cache: &mut String,
+    host: &dyn HostApi,
 ) {
     let body = build_agents_catalog_json(detected);
     if body == *cache {
@@ -250,7 +254,7 @@ fn write_agents_catalog_if_changed(
             return;
         }
     }
-    if atomic_write_bytes(&path, body.as_bytes()).is_ok() {
+    if host.atomic_write_bytes(&path, body.as_bytes()).is_ok() {
         *cache = body;
     }
 }
@@ -284,7 +288,7 @@ fn parse_agent_watches(
 }
 
 fn load_agent_watches_with(
-    transport: &dyn DaemonTransport,
+    host: &dyn HostApi,
     pipe_name: &str,
     detected: &[&AgentSpec],
     conf: &IdleShutdownConf,
@@ -292,7 +296,7 @@ fn load_agent_watches_with(
     let raw_section = if pipe_name.trim().is_empty() {
         None
     } else {
-        daemon::config_get_with(transport, pipe_name)
+        host.daemon_config_get(pipe_name)
             .ok()
             .and_then(|r| r.get("config").cloned())
             .and_then(|c| c.get("idle_shutdown").cloned())
@@ -331,8 +335,8 @@ fn activity_window_secs(poll_sec: u64, threshold_secs: u64) -> u64 {
 }
 
 /// 启用 SeShutdownPrivilege（v0.9.14，P10 根因修复）。
-fn enable_shutdown_privilege() -> Result<(), String> {
-    win_sys::enable_privilege("SeShutdownPrivilege")
+fn enable_shutdown_privilege(host: &dyn HostApi) -> Result<(), String> {
+    host.enable_privilege("SeShutdownPrivilege")
 }
 
 /// 时间窗判定（纯函数，可测）。start==end 表示全天。
@@ -383,8 +387,8 @@ pub fn decide(
 }
 
 /// 进程内核+用户时间（100ns 单位），OpenProcess(0x1000) 低权限查询
-fn process_times(pid: u32) -> Option<(u64, u64)> {
-    win_sys::process_times(pid)
+fn process_times(pid: u32, host: &dyn HostApi) -> Option<(u64, u64)> {
+    host.process_times(pid)
 }
 
 fn cpu_count() -> f64 {
@@ -488,6 +492,7 @@ pub struct IdleShutdown {
     zero_selected_logged: bool,
     /// 守护命名管道名（配置读取经平台命名管道 config_get，不直读 config.json）
     pipe_name: String,
+    host: HostHandle,
 }
 
 impl IdleShutdown {
@@ -512,6 +517,7 @@ impl IdleShutdown {
             watches_dirty: true,
             zero_selected_logged: false,
             pipe_name: String::new(),
+            host: Arc::new(NullHost),
         }
     }
 
@@ -521,7 +527,9 @@ impl IdleShutdown {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let body = format!("{{\"ts\":{},\"count\":{}}}", ts, count);
-        let _ = atomic_write_bytes(&env.app_dir.join(SHUTDOWN_ALERT_FILE), body.as_bytes());
+        let _ = self
+            .host
+            .atomic_write_bytes(&env.app_dir.join(SHUTDOWN_ALERT_FILE), body.as_bytes());
     }
 
     fn shutdown_fail_log_line(n: u32, err: &str, priv_msg: &str) -> String {
@@ -552,6 +560,7 @@ impl IdleShutdown {
     }
 
     fn refresh_agents(&mut self, env: &TickEnv, force_scan: bool) {
+        let host = self.host.clone();
         let need_scan = force_scan
             || self.last_scan.is_none()
             || self
@@ -565,7 +574,7 @@ impl IdleShutdown {
                 .iter()
                 .map(|e| e.name.to_lowercase())
                 .collect();
-            let scanned = scan_installed_agents(&snap_names);
+            let scanned = scan_installed_agents(&snap_names, host.as_ref());
             let old_ids: Vec<&str> = self.detected.iter().map(|s| s.id).collect();
             let new_ids: Vec<&str> = scanned.iter().map(|s| s.id).collect();
             if old_ids != new_ids || force_scan {
@@ -578,11 +587,16 @@ impl IdleShutdown {
             }
             self.detected = scanned;
             self.last_scan = Some(Instant::now());
-            write_agents_catalog_if_changed(env.app_dir, &self.detected, &mut self.catalog_cache);
+            write_agents_catalog_if_changed(
+                env.app_dir,
+                &self.detected,
+                &mut self.catalog_cache,
+                host.as_ref(),
+            );
         }
         if self.watches_dirty {
             self.watches = load_agent_watches_with(
-                &NamedPipeTransport,
+                host.as_ref(),
                 &self.pipe_name,
                 &self.detected,
                 &self.conf,
@@ -602,11 +616,12 @@ impl IdleShutdown {
     /// 核心判忙逻辑（接受 PPID 进程表行，便于单测注入）：
     /// 返回 None 表示「0 个 Agent 被勾选（永不自动关机兜底）」，Some(busy) 表示判忙结果。
     fn probe_with_rows(&mut self, env: &TickEnv, rows: &[(u32, String, u32)]) -> Option<bool> {
+        let host = self.host.clone();
         if self.detected.is_empty() {
             self.refresh_agents(env, true);
         } else if self.watches_dirty {
             self.watches = load_agent_watches_with(
-                &NamedPipeTransport,
+                host.as_ref(),
                 &self.pipe_name,
                 &self.detected,
                 &self.conf,
@@ -650,7 +665,7 @@ impl IdleShutdown {
 
         let mut cur_times: HashMap<u32, (u64, u64)> = HashMap::with_capacity(all_pids.len());
         for pid in &all_pids {
-            if let Some(t) = process_times(*pid) {
+            if let Some(t) = process_times(*pid, host.as_ref()) {
                 cur_times.insert(*pid, t);
             }
         }
@@ -745,7 +760,7 @@ impl IdleShutdown {
         }
 
         // 3) 键鼠短活动窗
-        let input_busy = self.conf.require_idle_input && Self::idle_secs() < act_win;
+        let input_busy = self.conf.require_idle_input && self.idle_secs() < act_win;
         let busy = any_cpu_busy || any_sess_busy || input_busy;
         self.last_flags = (any_cpu_busy, any_sess_busy, input_busy);
         self.last_agent_summary = summary_parts.join(" / ");
@@ -753,7 +768,7 @@ impl IdleShutdown {
     }
 
     fn probe_busy(&mut self, env: &TickEnv) -> Option<bool> {
-        let rows = proc_rows_ppid();
+        let rows = self.host.proc_rows_ppid();
         if rows.is_empty() && !env.snapshot.entries.is_empty() {
             let fallback: Vec<(u32, String, u32)> = env
                 .snapshot
@@ -766,8 +781,8 @@ impl IdleShutdown {
         self.probe_with_rows(env, &rows)
     }
 
-    fn local_hm() -> (u32, u32) {
-        win_sys::local_hm()
+    fn local_hm(&self) -> (u32, u32) {
+        self.host.local_hm()
     }
 
     #[allow(dead_code)]
@@ -775,8 +790,8 @@ impl IdleShutdown {
         now_ms.wrapping_sub(last_ms) as u64 / 1000
     }
 
-    fn idle_secs() -> u64 {
-        win_sys::input_idle_secs().unwrap_or(0)
+    fn idle_secs(&self) -> u64 {
+        self.host.input_idle_secs().unwrap_or(0)
     }
 
     fn cancel_flag_exists(&self, env: &TickEnv) -> bool {
@@ -784,15 +799,16 @@ impl IdleShutdown {
     }
 
     fn trigger_shutdown(&mut self, env: &TickEnv) -> bool {
+        let host = self.host.clone();
         if self.conf.dry_run {
             env.log.write("idle_shutdown", "观察模式：只记录，不发起关机");
             return true;
         }
-        let priv_msg = match enable_shutdown_privilege() {
+        let priv_msg = match enable_shutdown_privilege(host.as_ref()) {
             Ok(()) => "已启用".to_string(),
             Err(e) => format!("启用失败({})", e),
         };
-        match win_sys::initiate_shutdown(&self.conf.shutdown_reason, self.conf.countdown_sec as u32) {
+        match host.initiate_shutdown(&self.conf.shutdown_reason, self.conf.countdown_sec as u32) {
             Ok(()) => {
                 env.log.write(
                     "idle_shutdown",
@@ -821,6 +837,10 @@ impl Plugin for IdleShutdown {
         self.conf.enabled
     }
 
+    fn bind_host(&mut self, host: HostHandle) {
+        self.host = host;
+    }
+
     fn on_start(&mut self, env: &mut TickEnv) {
         self.refresh_agents(env, true);
     }
@@ -830,7 +850,7 @@ impl Plugin for IdleShutdown {
         self.pipe_name = cfg.pipe_name.clone();
         self.watches_dirty = true;
         if !self.conf.enabled && self.shutdown_pending {
-            let _ = win_sys::abort_shutdown();
+            let _ = self.host.abort_shutdown();
             self.shutdown_pending = false;
             self.armed = false;
             self.quiet_since = None;
@@ -841,7 +861,7 @@ impl Plugin for IdleShutdown {
 
     fn on_exit(&mut self, _reason: &str, log: &dyn Fn(&str)) {
         if self.shutdown_pending {
-            let _ = win_sys::abort_shutdown();
+            let _ = self.host.abort_shutdown();
             self.shutdown_pending = false;
             self.armed = false;
             self.quiet_since = None;
@@ -851,7 +871,7 @@ impl Plugin for IdleShutdown {
 
     fn on_tick(&mut self, env: &mut TickEnv) {
         if self.shutdown_pending && self.cancel_flag_exists(env) {
-            let _ = win_sys::abort_shutdown();
+            let _ = self.host.abort_shutdown();
             self.shutdown_pending = false;
             self.armed = false;
             self.quiet_since = None;
@@ -921,7 +941,7 @@ impl Plugin for IdleShutdown {
         }
         let threshold = self.threshold_secs();
         let qs = *self.quiet_since.get_or_insert(Instant::now());
-        let (h, m) = Self::local_hm();
+        let (h, m) = self.local_hm();
         match decide(
             &self.conf.window,
             h,
@@ -956,6 +976,30 @@ pub fn build() -> Box<dyn Plugin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct MockHost {
+        initiated: std::sync::Mutex<Vec<(String, u32)>>,
+        aborts: std::sync::atomic::AtomicU32,
+    }
+
+    impl HostApi for MockHost {
+        fn enable_privilege(&self, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn initiate_shutdown(&self, message: &str, timeout_secs: u32) -> Result<(), String> {
+            self.initiated
+                .lock()
+                .unwrap()
+                .push((message.to_string(), timeout_secs));
+            Ok(())
+        }
+        fn abort_shutdown(&self) -> Result<(), String> {
+            self.aborts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     #[test]
     fn night_window() {
@@ -1103,15 +1147,8 @@ mod tests {
         assert!(!p.shutdown_pending);
     }
 
-    static SHUTDOWN_API_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn shutdown_success_aborts_immediately() {
-        let _api_guard = SHUTDOWN_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if enable_shutdown_privilege().is_err() {
-            eprintln!("skip: SeShutdownPrivilege not grantable in this context");
-            return;
-        }
         let dir = test_dir("p11_shutdown_ok");
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
         let log = wbox_core::events::EventLog::new(&dir);
@@ -1122,20 +1159,33 @@ mod tests {
             session_active: false,
             now: Instant::now(),
         };
+        let mock = Arc::new(MockHost::default());
         let mut p = IdleShutdown::new();
+        p.bind_host(mock.clone());
         p.conf.dry_run = false;
         p.conf.countdown_sec = 3600;
         p.conf.shutdown_reason = "P11 unit test; aborts immediately".into();
 
         let ok = p.trigger_shutdown(&env);
-        assert!(ok, "initiate must succeed after enabling privilege");
-        let r = win_sys::abort_shutdown();
-        assert!(
-            r.is_ok(),
-            "ABORT FAILED ({:?}): pending shutdown left behind, cancel manually now",
-            r
+        assert!(ok, "initiate must succeed via injected HostApi");
+        assert_eq!(
+            *mock.initiated.lock().unwrap(),
+            vec![("P11 unit test; aborts immediately".to_string(), 3600)],
+            "关机请求必须经 HostApi 回调"
         );
+        p.shutdown_pending = true;
+        p.armed = true;
+        p.quiet_since = Some(Instant::now());
+        let mut cfg = wbox_core::config::Config::default();
+        cfg.idle_shutdown.enabled = false;
+        p.on_config(&cfg);
         assert!(!p.shutdown_pending);
+        assert!(
+            mock.aborts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0,
+            "取消关机必须经 HostApi 回调"
+        );
     }
 
     #[test]
@@ -1162,7 +1212,6 @@ mod tests {
 
     #[test]
     fn hot_disable_clears_pending_and_retry_preserves_fail_count() {
-        let _api_guard = SHUTDOWN_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = test_dir("hot_dis_retry");
         let snap = wbox_core::procs::ProcSnapshot { entries: vec![] };
         let log = wbox_core::events::EventLog::new(&dir);
@@ -1174,6 +1223,8 @@ mod tests {
             now: Instant::now(),
         };
         let mut p = IdleShutdown::new();
+        let mock = Arc::new(MockHost::default());
+        p.bind_host(mock.clone());
         p.record_shutdown_failure(&env, "err1", "stub");
         assert_eq!(p.shutdown_fail.unwrap().1, 1);
         p.record_shutdown_failure(&env, "err2", "stub");
@@ -1186,6 +1237,12 @@ mod tests {
         cfg.idle_shutdown.enabled = false;
         p.on_config(&cfg);
         assert!(!p.shutdown_pending);
+        assert!(
+            mock.aborts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0,
+            "热禁用撤销关机必须经 HostApi 回调"
+        );
         assert!(!p.armed);
         assert!(p.quiet_since.is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1249,7 +1306,8 @@ mod tests {
         let wb = AGENT_CATALOG.iter().find(|a| a.id == "workbuddy").unwrap();
         let db = AGENT_CATALOG.iter().find(|a| a.id == "doubao").unwrap();
         let mut cache = String::new();
-        write_agents_catalog_if_changed(&dir, &[wb, db], &mut cache);
+        let mock = MockHost::default();
+        write_agents_catalog_if_changed(&dir, &[wb, db], &mut cache, &mock);
         let text = std::fs::read_to_string(dir.join(AGENTS_CATALOG_REL)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         let arr = v["settings"].as_array().unwrap();

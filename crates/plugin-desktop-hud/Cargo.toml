@@ -10,5 +10,5 @@ name = "plugin_desktop_hud"
 crate-type = ["cdylib"]
 
 [dependencies]
-wbox-core = { path = "../wbox-core", default-features = false, features = ["gpu"] }
+wbox-core = { path = "../wbox-core", default-features = false }
 serde_json = "1"
