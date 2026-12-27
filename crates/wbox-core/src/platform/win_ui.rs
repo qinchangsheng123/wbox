@@ -3,6 +3,8 @@
 
 use std::ffi::c_void;
 
+use crate::win_util::wide;
+
 pub type Hwnd = isize;
 pub type Hdc = isize;
 pub type GdiObj = isize;
@@ -18,10 +20,6 @@ pub struct Rect {
 
 fn hwnd(h: Hwnd) -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(h as *mut c_void)
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn from_win_rect(r: windows::Win32::Foundation::RECT) -> Rect {

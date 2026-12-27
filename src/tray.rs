@@ -1591,6 +1591,7 @@ mod tests {
     /// 本机 Win10 经典任务栏只读校验：delete_dead=false 不调用 NIM_DELETE；
     /// 读取到的 TBBUTTON/TRAYDATA 必须能识别出存活图标（偏移错误会把所有句柄判成失效）。
     #[test]
+    #[ignore = "需要本机交互式 explorer 经典任务栏；手动运行 cargo test -- --ignored classic_tray_live_scan"]
     fn classic_tray_live_scan_reads_valid_hwnds_without_deleting() {
         match scan_classic_tray_icons(false) {
             Ok(st) => {

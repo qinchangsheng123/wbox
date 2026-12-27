@@ -2,6 +2,7 @@
 // 注意 WBOX 铁律：ConnectNamedPipe 不能跨线程 Disconnect（死锁），停机走自连接唤醒
 
 use std::time::{Duration, Instant};
+use wbox_core::win_util::wide;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
@@ -47,10 +48,6 @@ const MAX_CLIENT_RESPONSE_BYTES: usize = 1024 * 1024;
 /// 仅当管道确实不存在/未连接时返回的固定错误文案（上层据此区分“守护未运行”）；
 /// 访问被拒绝、管道忙等在线故障不得复用该文案，避免误触发离线写回退。
 pub const PIPE_OPEN_FAILED: &str = "管道打开失败";
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 fn current_user_sid_string() -> Result<String, String> {
     unsafe {
@@ -283,17 +280,6 @@ pub fn serve_one_round_with(
     result
 }
 
-/// 兼容旧调用：请求为 "status" 时回 status()，其余回 "pong"。
-#[allow(dead_code)]
-pub fn serve_one_round(pipe: HANDLE, status: &dyn Fn() -> String) -> Result<String, String> {
-    serve_one_round_with(pipe, &|text| {
-        if text == "status" {
-            status()
-        } else {
-            "pong".to_string()
-        }
-    })
-}
 
 /// 心跳服务线程：循环 serve_one_round；句柄由本线程持有与关闭（对齐铁律 10）。
 /// R9/B4：在关闭当前已完成句柄后、调用 on_beat（同步写磁盘日志）之前立即预建下一监听实例，

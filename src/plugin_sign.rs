@@ -21,11 +21,14 @@ pub fn verify_dll(data: &[u8], signature: &str) -> Result<(), String> {
 /// 公钥指纹：内置公钥 base64 文本的 sha256（hex 64 字符）。
 /// P1 校验链绑定用：release.json 的 pubkey_fingerprint 与此不一致直接拒绝
 /// （防私钥泄露后被诱导换钥——公钥变更必须走显式版本发布）。
+/// 注：wbox_installer 经 `#[path]` 复用本模块并实际调用；root bin 编译时不走该调用，
+/// 因此保留 `allow(dead_code)`（属于跨目标复用，不是废弃代码）。
 #[allow(dead_code)]
 pub fn pubkey_fingerprint() -> String {
     sha256_hex(PLUGIN_PUBKEY_B64.as_bytes())
 }
 
+/// 同上：root bin 编译时由 pubkey_fingerprint 使用，wbox_installer 亦复用。
 #[allow(dead_code)]
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};

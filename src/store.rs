@@ -112,11 +112,6 @@ pub fn daemon_command(pipe_name: &str, request: Value, action: &str) -> Result<V
     Ok(reply)
 }
 
-/// 核心配置读取命令：由守护读取并按 config_schema 校验后返回配置与问题列表。
-#[allow(dead_code)]
-pub fn config_get(pipe_name: &str) -> Result<Value, String> {
-    daemon_command(pipe_name, json!({"cmd": "config_get"}), "读取配置")
-}
 
 /// 配置补丁落盘模式：在线由守护落盘，离线由核心受控服务校验后本地落盘。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

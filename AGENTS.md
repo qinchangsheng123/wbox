@@ -17,7 +17,12 @@
 - `crates/wbox-core/src/game_lib.rs`：游戏库扫描与识别规则，注册表/盘符/文件系统访问全部经 `GameLibraryPlatform` trait 注入。
 - `crates/wbox-core/src/events.rs`：`EventLog` JSONL 追加与多代轮转（`guard_rs.log` → `.1`/`.2`/`.3`），日志上限从 `config` 的只读扩展键函数获取。
 - `crates/wbox-core/src/host_api.rs`：ABI v3 纯契约面 `HostApi` / `HostHandle` 与平台无关值类型/窗口常量（零 `windows` 依赖、零 `unsafe`）；所有插件系统能力必须经该回调执行。
-- 守护组合根与调度：`src/main.rs`（主循环、500ms 配置热加载、会话状态机、命名管道命令分发、插件宿主调度与钩子超时治理、退出清理）。`src/main.rs` 是组合根，不得把核心规则下沉为业务面板私有逻辑。
+- 守护组合根与调度（P5 已从 `src/main.rs` 拆为职责模块，均在 `src/*.rs`，不新增 crate）：
+  - `src/main.rs`：入口与子命令分发。
+  - `src/daemon.rs`：守护主循环、500ms 配置热加载、会话状态机与退出清理。
+  - `src/commands.rs`：命名管道命令分发 `dispatch_daemon_json`、`plugin_list` 元数据构造。
+  - `src/selfcheck.rs` / `src/cli.rs` / `src/crash_hook.rs`：自检与探测超时、CLI 子命令、C19 崩溃日志钩子。
+  `src/main.rs`/`src/daemon.rs` 是组合根，不得把核心规则下沉为业务面板私有逻辑。
 - 核心层辅助文件：`crates/wbox-core/src/lib.rs`（模块入口与兼容 re-export）、`crates/wbox-core/src/win_util.rs`（`wide`、`now_secs`、`atomic_write_bytes` 等共享路径/时间/原子写工具）、`crates/wbox-core/src/snapshots/`（配置迁移与插件状态 insta 快照基线）。
 
 核心层禁止：直接 `use windows::`、直接调 Win32/WMI/注册表/COM、直接读取插件私有状态文件（如 `data/ace_state.json`、`data/hud.json`、`shutdown_alert.tmp` 等）。
@@ -46,7 +51,7 @@
 职责：展示、窗口交互与只读快照展示；所有配置修改与守护管理命令经命名管道或受控平台桥接发出。
 
 - `src/gui_cpui/**`：`mod.rs`、`icons.rs`、`list.rs`、`settings.rs`、`titlebar.rs`、`widgets.rs`（面板 UI 与设置页）。
-- `src/registry.rs`、`src/store.rs`：只读状态快照解析与命名管道命令适配（`store.rs` 优先管道；仅守护明确未运行时经核心 `config::apply_config_patch` 受控离线写，见 §2.3 第 4 条；`registry.rs::load_for_panel` 在守护离线时只读回退复用组合根 `build_plugin_metadata`，见 §2.3 第 5 条）。
+- `src/registry.rs`、`src/store.rs`：只读状态快照解析与命名管道命令适配（`store.rs` 优先管道；仅守护明确未运行时经核心 `config::apply_config_patch` 受控离线写，见 §2.3 第 4 条；`registry.rs::load_for_panel` 在守护离线时只读回退复用命令模块 `crate::commands::build_plugin_metadata`，见 §2.3 第 5 条）。
 - `src/skin.rs`、`src/skinpack.rs`：皮肤资源解析与皮肤包处理。
 
 面板层禁止：直接写 `config.json`、直接引用 `config_schema`/`windows::`；直接调用 `guardctl`、`plugins_loader`；直接修改核心配置或绕过管道写核心规则状态。离线配置写回只能由 `src/store.rs` 调核心 `wbox_core::config::apply_config_patch`，`src/gui_cpui/**` 仍只调 `store::config_patch`；离线插件清单只读展示只允许走 §2.3 第 5 条的 `registry::load_for_panel`。守护未运行时的唯一启动入口见 §2 受控边界 1。
@@ -64,7 +69,7 @@
   - `wmi_events.rs`：WMI 事件查询（受 `wmi` feature 控制）。
   - `sysinfo.rs`：`sysinfo` 进程快照提供者（受 `sysinfo-procs` feature 控制）。
   - `game_sys.rs`：游戏库默认 `GameLibraryPlatform` 实现（winreg/盘符/文件系统，受 `game-lib` feature 控制）。
-  - `daemon.rs`：命名管道配置客户端（`DaemonTransport`、`NamedPipeTransport`、`config_get_with`/`config_patch_with` 与 named 快捷入口），由宿主 `RealHostApi` 回调转发给插件。
+  - `daemon.rs`：命名管道配置客户端（`DaemonTransport`、`NamedPipeTransport`、`config_get_with`/`config_patch_with` 与 named 快捷入口），由宿主 `RealHostApi` 回调转发给插件
   - `win_ui.rs`：窗口、GDI、菜单、DPI、消息循环封装。
   - `win_sys.rs`：特权、关机、回收站、COM 初始化、系统时间/CPU/内存、频率、外部命令与记事本打开等封装。
 - 宿主平台文件：
@@ -106,7 +111,7 @@
 - 插件直接写 `config.json`、链接/引用 `wbox_core::platform::*`、直接 `use windows::` 或 `std::os::windows`、源码出现 `unsafe {}` 块、引用 `wbox_core::gates`/`config_schema`/`game_lib`/`linkage`/`plugin_versions` 等核心内部规则模块；插件 Cargo 不得开启任何 `wbox-core` feature。
 - 形成模块循环依赖（包括 `config` 与 `config_schema`、`src/platform` 与核心规则之间）。
 
-### 2.3 保留的 4 处受控边界
+### 2.3 保留的 5 处受控边界
 
 以下边界受物理/ABI 约束保留，后续维护必须严格遵守，不得随意扩散：
 
@@ -114,17 +119,18 @@
 2. ABI v3 `HostApi` 宿主能力回调模型：插件只持有 `HostHandle = Arc<dyn HostApi>`，所有进程/限速/ACE/GPU/管道配置/Win32 UI/系统调用经回调由宿主 `platform::RealHostApi` 执行。插件编译期零链接 `wbox_core::platform::*` 与 `windows`（`wbox-core --no-default-features` 可独立编译即为编译器铁证）；不得恢复平台门面直链或绕过 `HostApi` 新增系统调用。
 3. 宿主诊断/状态适配清单：`src/platform/state.rs`（`PLUGIN_PRIVATE_STATE_FILES` 等）。新增插件私有状态文件必须在此登记后交给诊断打包接口；核心层禁止直接读取插件私有文件。
 4. 守护离线受控配置写通道：`src/store.rs::config_patch` 优先经命名管道发守护 `config_patch`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才回退调用核心 `wbox_core::config::apply_config_patch` 校验修正并原子落盘，同时按固定提示告知面板。在线超时/非法响应/命令级失败/配置损坏/IO 失败一律 fail-closed 报错且不覆盖；`src/gui_cpui/**` 仍只调用 `store::config_patch`，不得直接碰文件 IO 或 `config_schema`。
-5. 守护离线只读插件清单回退：`src/registry.rs::load_for_panel` 优先经命名管道向守护查询 `plugin_list`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才只读调用组合根 `crate::build_plugin_metadata(app_dir, cfg_path)`（与守护 `plugin_list` 同一实现，单源构造 manifest 清单、生产默认值与启用状态）；权限拒绝、管道忙、超时、非法响应、`ok:false` 等非离线错误一律 fail-closed 报错不回退。该回退只读不写任何文件，不替代安装/卸载/确认等在线命令；`src/gui_cpui/**` 只调用 `registry::load_for_panel`，不得自行扫 zip 或拼装元数据。
+5. 守护离线只读插件清单回退：`src/registry.rs::load_for_panel` 优先经命名管道向守护查询 `plugin_list`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才只读调用 `crate::commands::build_plugin_metadata(app_dir, cfg_path)`（与守护 `plugin_list` 同一实现，单源构造 manifest 清单、生产默认值与启用状态）；权限拒绝、管道忙、超时、非法响应、`ok:false` 等非离线错误一律 fail-closed 报错不回退。该回退只读不写任何文件，不替代安装/卸载/确认等在线命令；`src/gui_cpui/**` 只调用 `registry::load_for_panel`，不得自行扫 zip 或拼装元数据。
 
 ## 3. 接口约定
 
 ### 3.1 面板/插件 <-> 守护：命名管道协议
 
-- 协议位置：`src/pipe.rs`；命令分发在 `src/main.rs::dispatch_daemon_json`。
+- 协议位置：`src/pipe.rs`；命令分发在 `src/commands.rs::dispatch_daemon_json`。
 - 当前命令：`config_get`、`config_patch`、`guard_task_state`、`guard_autostart_set`、`guard_stop`、`diag_export`、`plugin_list`、`plugin_confirm`、`plugin_install`、`plugin_uninstall`；保留兼容 `ping`（回 `pong`）与 `status`（回运行时快照 JSON）。`plugin_list` 在线经守护返回；守护离线时面板经 `registry::load_for_panel` 走 §2.3 第 5 条只读回退。
 - 帧格式：单行 JSON 请求，请求以 `\n` 或 NUL 结束（兼容旧客户端收到数据后静默判定结束）；服务端响应以 NUL 结束。单请求上限 `MAX_REQUEST_BYTES = 256 * 1024`（256KiB），客户端单响应读取上限 `MAX_CLIENT_RESPONSE_BYTES = 1024 * 1024`（1MiB）。
 - 配置写回：在线修改经守护 `config_patch`，离线回退经 `wbox_core::config::apply_config_patch`（同一 `config_schema::validate` 校验修正 → `win_util::atomic_write_bytes` 原子落盘 → `config_issues.json`）；`gui_cpui` 与插件均不得自行写 `config.json`。
 - 插件侧配置访问：只能通过 `HostApi::daemon_config_get` / `daemon_config_patch`（内部经宿主 `platform::daemon` 命名管道）；守护未连接时返回包含「守护未连接」的错误，禁止回退直写文件。
+
 
 ### 3.2 核心 <-> 平台：trait 注入与可脱离 Windows 单测
 
@@ -143,7 +149,7 @@
 ## 4. 给后续 AI 的硬性要求
 
 1. 改代码前先确认改动属于哪一层，对照 §1 核实目标文件与 crate 归属；只改指定层，禁止顺手重构无关层或改变既有功能行为。
-2. 严格遵守 §2 依赖矩阵与 4 处受控边界；需要新增跨层调用、新增 crate、新增外部依赖或触及 ABI v3 契约/HostApi 时，必须先停下来说明原因、影响范围与替代方案，等主人确认后再动手。
+2. 严格遵守 §2 依赖矩阵与 5 处受控边界；需要新增跨层调用、新增 crate、新增外部依赖或触及 ABI v3 契约/HostApi 时，必须先停下来说明原因、影响范围与替代方案，等主人确认后再动手。
 3. 不引入新框架、不新增大依赖；保持 `--offline` 可构建、可测试；不修改 `Cargo.lock` 中无依据的版本。
 4. 改动完成后必须运行 `cargo test --workspace --offline`（以及相关 `cargo check -p <crate> --offline`）并保证全绿；未通过不得提交。
 5. 如实汇报：改了哪一层/哪些文件、测试输出摘要、grep/验证证据、遗留风险与受控边界影响；未经确认严禁 `git push`。

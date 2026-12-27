@@ -118,3 +118,43 @@ pub(super) fn stroke_1px(p: &mut cpui::Painter<'_>, r: Rect, col: Color) {
     p.rect(Rect::new(r.x, r.y + 1.0, 1.0, r.h - 2.0), col);
     p.rect(Rect::new(r.x + r.w - 1.0, r.y + 1.0, 1.0, r.h - 2.0), col);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_and_pixel_rounding_rules_are_stable() {
+        assert_eq!(scale("small"), 1.0);
+        assert_eq!(scale("large"), 1.3);
+        assert_eq!(scale("unknown"), 1.15, "未知档位必须回落默认中号");
+        assert_eq!(q(0.2), 1.0, "像素取整下限为 1px");
+        assert_eq!(q(10.6), 11.0);
+        assert_eq!(row_h(1.0, 34.0), 34.0);
+        assert_eq!(row_h(1.3, 34.0), 44.0, "44.2 必须四舍五入为 44");
+    }
+
+    #[test]
+    fn truncate_with_ellipsis_handles_cjk_ascii_and_tiny_widths() {
+        let measure = |s: &str| s.chars().map(|c| if c.is_ascii() { 1.0 } else { 2.0 }).sum::<f32>();
+        assert_eq!(truncate_with_ellipsis("abc", 10.0, measure), "abc");
+        assert_eq!(truncate_with_ellipsis("abc", 0.0, measure), "abc");
+        // 省略号 '…' 在该测量器里按非 ASCII 计 2px：4px = "ab…"，5px 只能容 "中…"
+        assert_eq!(truncate_with_ellipsis("abcdef", 4.0, measure), "ab…");
+        assert_eq!(truncate_with_ellipsis("中文测试", 5.0, measure), "中…");
+        assert_eq!(
+            truncate_with_ellipsis("abc", 0.5, |_| 1.0),
+            "",
+            "省略号本身放不下时返回空串，避免溢出"
+        );
+    }
+
+    #[test]
+    fn color32_to_cpui_color_converts_all_channels() {
+        let c = c32(crate::skin::Color32::from_rgb(255, 0, 128));
+        assert!((c.r - 1.0).abs() < 1e-6);
+        assert!((c.g - 0.0).abs() < 1e-6);
+        assert!((c.b - 128.0 / 255.0).abs() < 1e-6);
+        assert!((c.a - 1.0).abs() < 1e-6);
+    }
+}

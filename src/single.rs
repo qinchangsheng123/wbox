@@ -3,25 +3,37 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
+use wbox_core::win_util::wide;
 
 pub const MUTEX_NAME: &str = r"Local\wbox-rs-single-instance";
 /// GUI 唤醒事件（与单实例互斥量同命名空间）。第二个 GUI 只 SetEvent，
 /// 第一个 GUI 收到后由 CPUI 的 update 把已有窗口 show/focus 出来。
 pub const GUI_ACTIVATE_EVENT: &str = r"Local\wbox-rs-single-instance-gui-activate";
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
-/// 返回 Err 表示已有实例在跑；Ok(handle) 必须持有保活
-#[allow(dead_code)]
-pub fn acquire() -> Result<HANDLE, String> {
-    acquire_keyed("")
+/// 校验沙箱实例键：空值表示默认实例；非空只允许字母/数字/下划线/连字符/点，最长 64 字节。
+pub fn validate_instance_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    if key.len() > 64 {
+        return Err(format!("instance_key 过长（{} 字节，上限 64）", key.len()));
+    }
+    if let Some(c) = key
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    {
+        return Err(format!(
+            "instance_key 含非法字符 {:?}（只允许字母、数字、下划线、连字符、点）",
+            c
+        ));
+    }
+    Ok(())
 }
 
 /// key 非空时互斥量名带后缀（v0.9.12 P3 干跑隔离）：
 /// `Local\wbox-rs-single-instance-<key>`，与默认实例互不排斥。
 pub fn acquire_keyed(key: &str) -> Result<HANDLE, String> {
+    validate_instance_key(key).map_err(|e| format!("instance_key 非法：{}", e))?;
     let name = if key.is_empty() {
         MUTEX_NAME.to_string()
     } else {
@@ -86,5 +98,18 @@ mod tests {
         unsafe {
             let _ = CloseHandle(after);
         }
+    }
+
+    #[test]
+    fn invalid_instance_key_is_rejected_before_win32_call() {
+        for bad in ["a\\b", "a/b", "bad\nkey", " bad", "中文"] {
+            let err = acquire_keyed(bad).unwrap_err();
+            assert!(err.contains("instance_key"), "错误文案必须指明 instance_key: {}", err);
+        }
+        let too_long = "k".repeat(65);
+        assert!(validate_instance_key(&too_long).is_err());
+        assert!(validate_instance_key("").is_ok());
+        assert!(validate_instance_key("sandbox-1").is_ok());
+        assert!(validate_instance_key("audit_2.0").is_ok());
     }
 }

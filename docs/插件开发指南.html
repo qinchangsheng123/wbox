@@ -31,11 +31,11 @@
 <body>
 <main>
   <h1>WBOX-RS 插件开发指南</h1>
-  <p class="lead">适用于 WBOX-RS 1.0.0-rc.13+，ABI 版本 2。当前生态只支持纯 Rust DLL 插件与 minisign 签名；不支持 Python 插件/面板，也不提供普通用户模式。</p>
+  <p class="lead">适用于 WBOX-RS 1.0.0-rc.17+，ABI 版本 3。当前生态只支持纯 Rust DLL 插件与 minisign 签名；不支持 Python 插件/面板，也不提供普通用户模式。</p>
 
   <div class="card note">
     <strong>先看结论：</strong>一个插件就是一个 zip，根目录放 <code>plugin.json</code> 和一个入口 DLL；
-    DLL 必须用 <code>wbox_core::export_plugin!</code> 导出三个 ABI v2 函数，并由 WBOX 发布密钥对 DLL 字节签名。
+    DLL 必须用 <code>wbox_core::export_plugin!</code> 导出三个 ABI v3 函数，并由 WBOX 发布密钥对 DLL 字节签名。
     加载器在内置公钥验签通过后才会调用插件。
   </div>
 
@@ -67,22 +67,25 @@
   <a href="PLUGIN-SPEC.md">PLUGIN-SPEC.md</a>。</p>
 
   <h2>3. 导出 ABI</h2>
-  <p>DLL 采用 <code>cdylib</code>。ABI v2 由 <code>wbox_core::export_plugin!</code> 统一生成
+  <p>DLL 采用 <code>cdylib</code>。ABI v3 由 <code>wbox_core::export_plugin!</code> 统一生成
   <code>wbox_abi_version</code> / <code>wbox_plugin_new</code> / <code>wbox_plugin_drop</code>，
   不要手写 ABI v1 的三个符号：</p>
 <pre><code>mod hello;
 
 wbox_core::export_plugin!(hello::build);</code></pre>
   <ul>
-    <li><code>wbox_abi_version</code> 返回 <code>wbox_core::abi::ABI_VERSION</code>（当前为 2）。</li>
+    <li><code>wbox_abi_version</code> 返回 <code>wbox_core::abi::ABI_VERSION</code>（当前为 3）。</li>
     <li>构造与析构都包在 <code>catch_unwind</code> 内；<code>wbox_plugin_new</code> 失败返回空指针。</li>
     <li>内核把 <code>wbox_plugin_new</code> 的返回指针当作 <code>Box&lt;dyn Plugin&gt;</code>
       的裸指针（<code>Box&lt;Box&lt;dyn Plugin&gt;&gt;::into_raw</code> 的结果），卸载前调用
       插件 DLL 自己的 <code>wbox_plugin_drop</code> 释放（跨 DLL 堆安全）；不要在宿主侧
       <code>Box::from_raw</code>。</li>
   </ul>
-  <p>ABI 版本不匹配或缺少任一导出符号都会被拒绝，但不会影响其他插件和内核启动。
-  清单里的 <code>api: 1</code> 是清单结构版本；二进制 ABI 是 2，两者不是同一个版本号。</p>
+  <p>ABI 版本不匹配（旧 ABI v1/v2 均拒载）或缺少任一导出符号都会被拒绝，但不会影响其他插件和内核启动。
+  清单里的 <code>api: 1</code> 是清单结构版本；二进制 ABI 是 3，两者不是同一个版本号。
+  插件只依赖 <code>wbox-core</code> 契约面（<code>default-features = false</code>），不得直接依赖
+  <code>windows</code> crate 或链接 <code>wbox_core::platform::*</code>；系统能力经 <code>bind_host</code>
+  接收的 <code>Arc&lt;dyn HostApi&gt;</code> 回调调用。</p>
 
   <h2>4. 实现 Plugin trait</h2>
 <pre><code>use wbox_core::config::Config;

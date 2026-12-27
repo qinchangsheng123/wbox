@@ -1,5 +1,36 @@
 use super::*;
 
+/// 标题栏悬停 ToolTip 判定（纯映射，无窗口可测）。
+fn title_tooltip_text(
+    back: Option<&str>,
+    plus: bool,
+    settings: bool,
+    close: bool,
+    maximize: bool,
+    minimize: bool,
+    maximized: bool,
+) -> Option<String> {
+    if let Some(tip) = back {
+        return Some(tip.to_string());
+    }
+    if plus {
+        return Some("安装插件…".to_string());
+    }
+    if settings {
+        return Some("打开设置".to_string());
+    }
+    if close {
+        return Some("关闭".to_string());
+    }
+    if maximize {
+        return Some(if maximized { "还原" } else { "最大化" }.to_string());
+    }
+    if minimize {
+        return Some("最小化".to_string());
+    }
+    None
+}
+
 impl CPApp {
     // ---------- 自绘标题栏 ----------
     pub(super) fn render_title(&mut self, ui: &mut Ui<'_>, pal: &Pal<'_>, s: f32, h: f32, layout_w: f32, off11: f32, off12: f32, off15b: f32) {
@@ -204,21 +235,15 @@ impl CPApp {
         // C16：标题栏按钮 ToolTip（插件列表 / 设置页两类）
         if let Some((x, y)) = ptr {
             let hit = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-            let tip = if let Some(sub) = sub_opt.filter(|_| hit(back_r)) {
-                Some(sub.back_tip().to_string())
-            } else if !settings && hit(plus_r) {
-                Some("安装插件…".to_string())
-            } else if !settings && hit(set_r) {
-                Some("打开设置".to_string())
-            } else if hit(close_r) {
-                Some("关闭".to_string())
-            } else if hit(max_r) {
-                Some(if maximized { "还原" } else { "最大化" }.to_string())
-            } else if hit(min_r) {
-                Some("最小化".to_string())
-            } else {
-                None
-            };
+            let tip = title_tooltip_text(
+                sub_opt.filter(|_| hit(back_r)).map(|sub| sub.back_tip()),
+                !settings && hit(plus_r),
+                !settings && hit(set_r),
+                hit(close_r),
+                hit(max_r),
+                hit(min_r),
+                maximized,
+            );
             if let Some(tip) = tip {
                 ui.tooltip(&resp, tip);
             }
@@ -226,4 +251,25 @@ impl CPApp {
         self.maximized = maximized;
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_tooltip_text;
+
+    #[test]
+    fn title_tooltip_maps_each_button_and_page_state() {
+        assert_eq!(title_tooltip_text(None, true, false, false, false, false, false).as_deref(), Some("安装插件…"));
+        assert_eq!(title_tooltip_text(None, false, true, false, false, false, false).as_deref(), Some("打开设置"));
+        assert_eq!(title_tooltip_text(None, false, false, true, false, false, false).as_deref(), Some("关闭"));
+        assert_eq!(title_tooltip_text(None, false, false, false, true, false, false).as_deref(), Some("最大化"));
+        assert_eq!(title_tooltip_text(None, false, false, false, true, false, true).as_deref(), Some("还原"));
+        assert_eq!(title_tooltip_text(None, false, false, false, false, true, false).as_deref(), Some("最小化"));
+        assert_eq!(title_tooltip_text(None, false, false, false, false, false, false), None);
+        assert_eq!(
+            title_tooltip_text(Some("返回设置"), true, true, true, true, true, true).as_deref(),
+            Some("返回设置"),
+            "返回键优先级最高"
+        );
+    }
 }

@@ -2,16 +2,13 @@
 //! 托盘图标适配、日志探测与外部进程调用统一收口到本模块，避免 UI 层直连系统 API。
 
 use std::path::{Path, PathBuf};
+use wbox_core::win_util::wide;
 
 pub mod state;
 pub mod task;
 
 /// 守护可能写入的核心日志文件名（面板只经 platform 探测，不直接拼路径）。
 pub const CORE_LOG_FILE: &str = "guard_rs.log";
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 struct StaGuard(bool);
 impl StaGuard {
@@ -70,22 +67,6 @@ pub fn confirm_dialog(title: &str, body: &str) -> bool {
         )
     };
     res.0 == IDYES.0
-}
-
-/// 系统模态提示框（确定）。
-pub fn message_dialog(title: &str, body: &str) {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
-    let title_w = wide(title);
-    let body_w = wide(body);
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR::from_raw(body_w.as_ptr()),
-            PCWSTR::from_raw(title_w.as_ptr()),
-            MB_OK | MB_ICONWARNING,
-        );
-    }
 }
 
 /// 当前进程是否以管理员令牌运行。
@@ -181,9 +162,19 @@ pub fn spawn_activation_listener(on_activate: impl Fn() + Send + 'static) {
     };
     let raw = handle.0 as usize;
     std::thread::spawn(move || {
-        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
         let h = HANDLE(raw as *mut std::ffi::c_void);
+        // 线程独占事件句柄所有权：无论正常退出还是等待失败都关闭，避免句柄泄漏。
+        struct OwnedEvent(HANDLE);
+        impl Drop for OwnedEvent {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let _owned = OwnedEvent(h);
         loop {
             let r = unsafe { WaitForSingleObject(h, INFINITE) };
             if r != WAIT_OBJECT_0 {

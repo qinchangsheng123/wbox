@@ -27,6 +27,18 @@ fn hit(ptr: Option<(f32, f32)>, r: Rect) -> bool {
     ptr.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
 }
 
+/// 分段控件命中矩形：从右缘向左依次排布（纯几何，便于无窗口单测）。
+fn segment_rects(win_w: f32, pad_x: f32, cy: f32, bh: f32, widths: &[f32]) -> Vec<Rect> {
+    let total: f32 = widths.iter().sum();
+    let mut x = win_w - pad_x - total;
+    let mut rects = Vec::with_capacity(widths.len());
+    for bw in widths {
+        rects.push(Rect::new(x, cy - bh / 2.0, *bw, bh));
+        x += *bw;
+    }
+    rects
+}
+
 /// 设置页动作（点击后统一在 run_action 分发）
 #[derive(Clone)]
 enum SAction {
@@ -470,11 +482,9 @@ impl CPApp {
         });
         {
             // 闭包外按同一套数学排命中矩形（从右缘向左）
-            let mut x = sc.win_w - sc.pad_x - total;
-            for (i, (v, _)) in opts.iter().enumerate() {
-                let bw = widths[i];
-                clicks.push((Rect::new(x, cy - bh / 2.0, bw, bh), (*v).to_string()));
-                x += bw;
+            let rects = segment_rects(sc.win_w, sc.pad_x, cy, bh, &widths);
+            for (br, (v, _)) in rects.into_iter().zip(opts.iter()) {
+                clicks.push((br, (*v).to_string()));
             }
         }
         if resp.clicked() {
@@ -630,5 +640,37 @@ impl CPApp {
             }
         }
         *y += h;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hit, segment_rects};
+    use cpui::Rect;
+
+    #[test]
+    fn hit_rejects_none_and_edges_and_accepts_inside_points() {
+        let r = Rect::new(10.0, 20.0, 30.0, 18.0);
+        assert!(!hit(None, r));
+        assert!(hit(Some((10.0, 20.0)), r), "左上边界包含");
+        assert!(hit(Some((39.9, 37.9)), r));
+        assert!(!hit(Some((40.0, 20.0)), r), "右边界不包含");
+        assert!(!hit(Some((10.0, 38.0)), r), "下边界不包含");
+        assert!(!hit(Some((9.9, 20.0)), r));
+    }
+
+    #[test]
+    fn segment_rects_pack_from_right_edge_without_overlap() {
+        let rects = segment_rects(480.0, 16.0, 17.0, 24.0, &[42.0, 54.0, 48.0]);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[0].x, 480.0 - 16.0 - 144.0);
+        assert_eq!(rects[1].x, rects[0].x + 42.0);
+        assert_eq!(rects[2].x, rects[1].x + 54.0);
+        assert_eq!(rects[2].x + rects[2].w, 464.0, "末段必须贴齐右内边距");
+        assert_eq!(rects[0].y, 5.0);
+        assert_eq!(rects[0].h, 24.0);
+        for pair in rects.windows(2) {
+            assert_eq!(pair[0].x + pair[0].w, pair[1].x, "分段不得重叠");
+        }
     }
 }

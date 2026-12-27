@@ -9,6 +9,25 @@
 use cpui::{Color, Painter, Path, Rect, StrokeStyle};
 use cpui::LineCap;
 
+/// 设计稿 24×24 到目标框的逻辑缩放系数。
+pub(super) fn icon_unit(size: f32) -> f32 {
+    size / 24.0
+}
+
+/// 折线描边宽度：与生产 Glyph 的 round(1.8*size/24) 同量级，最小 1px。
+pub(super) fn icon_stroke_width(size: f32) -> f32 {
+    (1.8 * icon_unit(size)).max(1.0)
+}
+
+/// 品牌标记（100 设计坐标）到图标框的映射，抽出便于无窗口几何测试。
+pub(super) fn mark_point(rect: Rect, size: f32, gx: f32, gy: f32) -> (f32, f32) {
+    let w = icon_unit(size);
+    (
+        rect.x + 5.2 * w + gx * size / 100.0,
+        rect.y + gy * size / 100.0,
+    )
+}
+
 /// 折线/闭合折线的描边画笔，几何坐标系同生产 Glyph（24×24 设计稿，mark 100×100）。
 struct Pen<'p, 'a> {
     p: &'p mut Painter<'a>,
@@ -23,9 +42,9 @@ impl<'p, 'a> Pen<'p, 'a> {
         // 设计坐标 24×24 → 图标框缩放系数。v0.8.3 及之前误写成 rect.w/size
         // （调用处 rect 边长 == size，u 恒为 1），glyph 全按 24 逻辑 px 原尺寸画：
         // 15px 的锁画出 24px、加号溢出 26px 按钮底——实测锁 ink 高 27px vs 生产 19px。
-        let u = size / 24.0;
+        let u = icon_unit(size);
         // 线宽与 egui 版 line_w 一致：生产 Glyph 是 round(1.8*size/24)
-        Pen { p, rect, u, lw: (1.8 * u).max(1.0), color }
+        Pen { p, rect, u, lw: icon_stroke_width(size), color }
     }
     fn pt(&self, x: f32, y: f32) -> (f32, f32) {
         (self.rect.x + x * self.u, self.rect.y + y * self.u)
@@ -99,8 +118,7 @@ pub fn glyph(p: &mut Painter<'_>, rect: Rect, kind: &str, size: f32, color: Colo
                 (19.2, 19.2), (33.2, 66.8), (50.0, 36.0), (66.8, 66.8), (80.8, 19.2),
             ];
             for (i, (gx, gy)) in pts.iter().enumerate() {
-                let x = rect.x + 5.2 * w + gx * size / 100.0;
-                let y = rect.y + gy * size / 100.0;
+                let (x, y) = mark_point(rect, size, *gx, *gy);
                 if i == 0 { path.move_to(x, y); } else { path.line_to(x, y); }
             }
             pen.p.stroke_path(&path, StrokeStyle::new(lw).cap(LineCap::Round), color);
@@ -217,5 +235,36 @@ pub fn glyph(p: &mut Painter<'_>, rect: Rect, kind: &str, size: f32, color: Colo
         "dot" => pen.dot(10.0, 10.0, 14.0, 14.0, color),
         // 未知 kind 兜底成点，绝不留空白方块（同生产）
         _ => pen.dot(10.0, 10.0, 14.0, 14.0, color),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_unit_and_stroke_follow_24px_design_box() {
+        assert!((icon_unit(24.0) - 1.0).abs() < 1e-6);
+        assert!((icon_unit(15.0) - 0.625).abs() < 1e-6);
+        assert!((icon_stroke_width(24.0) - 1.8).abs() < 1e-6);
+        assert!((icon_stroke_width(15.0) - 1.125).abs() < 1e-6);
+        assert_eq!(icon_stroke_width(8.0), 1.0, "小尺寸线宽下限 1px");
+    }
+
+    #[test]
+    fn mark_points_stay_inside_glyph_rect_at_all_sizes() {
+        let r = Rect::new(10.0, 20.0, 24.0, 24.0);
+        let (x, y) = mark_point(r, 24.0, 50.0, 36.0);
+        assert!((x - (10.0 + 5.2 + 12.0)).abs() < 1e-5, "x={x}");
+        assert!((y - (20.0 + 8.64)).abs() < 1e-5, "y={y}");
+        for size in [15.0f32, 24.0f32, 32.0f32] {
+            let rect = Rect::new(0.0, 0.0, size, size);
+            for (gx, gy) in [(19.2, 19.2), (33.2, 66.8), (50.0, 36.0), (66.8, 66.8), (80.8, 19.2)] {
+                let (px, py) = mark_point(rect, size, gx, gy);
+                // 生产 mark 横向按 100 设计坐标 + 5.2 偏移，最右点约 1.025×size，允许 3% 设计余量
+                assert!(px >= rect.x && px <= rect.x + rect.w * 1.03, "size={size} px={px}");
+                assert!(py >= rect.y && py <= rect.y + rect.h, "size={size} py={py}");
+            }
+        }
     }
 }

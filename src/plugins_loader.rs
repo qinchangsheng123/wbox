@@ -393,27 +393,6 @@ fn touch_reload_flag(app_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("写 plugins_reload.flag 失败: {}", e))
 }
 
-/// 已安装插件的 id 列表（来自 plugins/*.zip 内的 plugin.json）。
-/// GUI 用它隐藏已卸载插件的行，避免出现「行还在但插件已不存在」。
-#[allow(dead_code)]
-pub fn installed_ids(app_dir: &Path) -> Vec<String> {
-    let dir = plugins_dir_for(app_dir);
-    let mut ids = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().map(|x| x == "zip").unwrap_or(false) {
-                if let Some(id) = zip_manifest_id(&p) {
-                    ids.push(id);
-                }
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
 /// 卸载插件：zip 先备份到 data\removed-plugins-<epoch>\ 再删除，写 reload flag。
 /// 已加载的 DLL 不会在本进程内卸载；守卫空闲时按 reload flag 重建宿主，
 /// cache 目录的最终清理由下一次 sync_cache 完成。
@@ -514,18 +493,6 @@ pub fn plugin_confirm_text(zip_path: &Path) -> Result<String, String> {
         name, id, version, publisher, admin, file_count, sha, perms_text
     );
     Ok(body)
-}
-
-/// 兼容旧调用：系统确认框已收口到 platform 模块。
-#[allow(dead_code)]
-pub fn confirm_plugin_install(zip_path: &Path) -> bool {
-    match plugin_confirm_text(zip_path) {
-        Ok(body) => crate::platform::confirm_dialog("安装 WBOX 插件", &body),
-        Err(msg) => {
-            crate::platform::message_dialog("安装 WBOX 插件", &msg);
-            false
-        }
-    }
 }
 
 /// 启动时加载全部插件。任何单个失败只记日志不拦守护（空内核也能起）。
@@ -1017,16 +984,6 @@ mod tests {
 
     fn manifest_id_only(id: &str, ver: &str) -> Vec<u8> {
         format!("{{\"id\":\"{}\",\"version\":\"{}\",\"entry\":\"x.dll\"}}", id, ver).into_bytes()
-    }
-
-    #[test]
-    fn installed_ids_lists_zip_manifests() {
-        let d = tdir("installed-ids");
-        let plugins = d.join("plugins");
-        std::fs::create_dir_all(&plugins).unwrap();
-        make_zip(&plugins.join("b-1.zip"), &[("plugin.json", &manifest_id_only("b", "1.0.0"))]);
-        make_zip(&plugins.join("a-1.zip"), &[("plugin.json", &manifest_id_only("a", "1.0.0"))]);
-        assert_eq!(installed_ids(&d), vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]

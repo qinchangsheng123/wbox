@@ -69,26 +69,31 @@ impl HostAdlClock for RealAdlClock {
 
 struct RealMenu(std::sync::Arc<std::sync::Mutex<Option<win_ui::Menu>>>);
 
+fn lock_menu<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl HostMenu for RealMenu {
     fn append_item(&self, label: &str, id: usize, checked: bool) {
-        if let Some(m) = self.0.lock().unwrap().as_ref() {
+        if let Some(m) = lock_menu(&self.0).as_ref() {
             m.append_item(label, id, checked);
         }
     }
     fn track_popup(&self, hwnd: Hwnd, x: i32, y: i32) {
-        if let Some(m) = self.0.lock().unwrap().as_ref() {
+        if let Some(m) = lock_menu(&self.0).as_ref() {
             m.track_popup(hwnd, x, y);
         }
     }
     fn append_separator(&self) {
-        if let Some(m) = self.0.lock().unwrap().as_ref() {
+        if let Some(m) = lock_menu(&self.0).as_ref() {
             m.append_separator();
         }
     }
     fn append_submenu(&self, label: &str, sub: Box<dyn HostMenu>) {
         if let Some(sub) = sub.as_any().downcast_ref::<RealMenu>() {
-            let took = sub.0.lock().unwrap().take();
-            if let (Some(sub_m), Some(parent)) = (took, self.0.lock().unwrap().as_ref()) {
+            let took = lock_menu(&sub.0).take();
+            let parent_guard = lock_menu(&self.0);
+            if let (Some(sub_m), Some(parent)) = (took, parent_guard.as_ref()) {
                 parent.append_submenu(label, sub_m);
             }
         }

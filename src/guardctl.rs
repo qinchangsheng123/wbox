@@ -17,26 +17,6 @@ pub fn query_task_state(task: &str) -> Result<(bool, bool), String> {
     }
 }
 
-/// 计划任务是否存在（设置页自启失效提示用）。Err = 查询失败（调用方重试）
-#[allow(dead_code)]
-pub fn task_exists(task: &str) -> Result<bool, String> {
-    match task::query_task(task) {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) => Ok(false),
-        Err(_) => task::ps_task_exists(task),
-    }
-}
-
-/// 开机自启是否生效：计划任务存在且触发器 enabled。Err = 查询失败（调用方重试，不缓存假值）
-#[allow(dead_code)]
-pub fn autostart_state(task: &str) -> Result<bool, String> {
-    match task::query_task(task) {
-        Ok(Some(st)) => Ok(st.trigger_enabled),
-        Ok(None) => Ok(false),
-        Err(_) => task::ps_autostart_state(task),
-    }
-}
-
 /// 开/关开机自启：只切触发器（不删任务，保证手动启动仍可用）。优先 COM，失败回退 PowerShell
 pub fn set_autostart(task: &str, on: bool) -> Result<(), String> {
     if task::set_triggers_enabled(task, on).is_ok() {

@@ -4,6 +4,8 @@
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 
+use crate::win_util::wide;
+
 /// 原子写文件（经核心共享 win_util；插件只经平台门面调用，不直接依赖核心内部工具模块）。
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     crate::win_util::atomic_write_bytes(path, data)
@@ -11,10 +13,6 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 // ---------------- 特权与关机 ----------------
 

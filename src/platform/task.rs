@@ -24,6 +24,35 @@ fn fmt_hresult(e: &windows::core::Error) -> String {
     format!("HRESULT 0x{:08X} ({})", hr.0 as u32, e)
 }
 
+/// 任务不存在（文件/路径未找到）统一判定；其它 HRESULT 必须上抛，不能当成未创建。
+fn is_task_not_found_code(code: u32) -> bool {
+    code == HR_FILE_NOT_FOUND || code == HR_PATH_NOT_FOUND
+}
+
+/// 启动任务失败的信息映射：仅在安装器禁止启用禁用任务时给出明确 fail-closed 文案。
+fn start_task_error_message(
+    name: &str,
+    allow_enable_disabled: bool,
+    code: u32,
+    formatted: &str,
+) -> String {
+    if code == HR_TASK_DISABLED && !allow_enable_disabled {
+        format!("任务 {} 处于 Disabled，安装器禁止擅自启用（§5 fail-closed）", name)
+    } else {
+        formatted.to_string()
+    }
+}
+
+/// PowerShell 布尔输出解析：仅 true（大小写不敏感、忽略首尾空白）为真。
+fn ps_output_true(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("true")
+}
+
+/// PowerShell 启动任务失败是否属于“任务被禁用”。
+fn ps_start_disabled_error(err: &str) -> bool {
+    err.contains("0x80041326") || err.to_lowercase().contains("disabled")
+}
+
 fn com_mta<T>(
     f: impl FnOnce(&ITaskService) -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
@@ -59,7 +88,7 @@ pub fn query_task(name: &str) -> Result<Option<TaskStatus>, String> {
             Ok(t) => t,
             Err(e) => {
                 let code = e.code().0 as u32;
-                if code == HR_FILE_NOT_FOUND || code == HR_PATH_NOT_FOUND {
+                if is_task_not_found_code(code) {
                     return Ok(None);
                 }
                 return Err(e);
@@ -112,15 +141,8 @@ pub fn start_task(name: &str, allow_enable_disabled: bool) -> Result<String, Str
         Ok(note)
     });
     res.map_err(|e| {
-        if e.code().0 as u32 == HR_TASK_DISABLED {
-            if allow_enable_disabled {
-                fmt_hresult(&e)
-            } else {
-                format!("任务 {} 处于 Disabled，安装器禁止擅自启用（§5 fail-closed）", name)
-            }
-        } else {
-            fmt_hresult(&e)
-        }
+        let formatted = fmt_hresult(&e);
+        start_task_error_message(name, allow_enable_disabled, e.code().0 as u32, &formatted)
     })
 }
 
@@ -237,46 +259,56 @@ pub fn ps_run(script: &str) -> Result<String, String> {
     }
 }
 
+/// 转义为 PowerShell 单引号字符串字面量（内部单引号写两遍），防止任务名破坏脚本。
+pub(crate) fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 pub fn ps_task_exists(task: &str) -> Result<bool, String> {
+    let q = ps_quote(task);
     ps_run(&format!(
-        "$t = Get-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue; $null -ne $t",
-        task
+        "$t = Get-ScheduledTask -TaskName {} -ErrorAction SilentlyContinue; $null -ne $t",
+        q
     ))
-    .map(|s| s.trim().eq_ignore_ascii_case("true"))
+    .map(|s| ps_output_true(&s))
 }
 
 pub fn ps_autostart_state(task: &str) -> Result<bool, String> {
+    let q = ps_quote(task);
     let script = format!(
-        "$t = Get-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue; \
+        "$t = Get-ScheduledTask -TaskName {} -ErrorAction SilentlyContinue; \
          if ($t) {{ (@($t.Triggers | Where-Object {{ $_.Enabled }})).Count -gt 0 }} else {{ $false }}",
-        task
+        q
     );
-    ps_run(&script).map(|s| s.trim().eq_ignore_ascii_case("true"))
+    ps_run(&script).map(|s| ps_output_true(&s))
 }
 
 pub fn ps_set_autostart(task: &str, on: bool) -> Result<(), String> {
     let flag = if on { "$true" } else { "$false" };
+    let q = ps_quote(task);
+    let missing = ps_quote(&format!("计划任务 {} 不存在", task));
     let script = format!(
-        "$t = Get-ScheduledTask -TaskName '{}'; \
+        "$t = Get-ScheduledTask -TaskName {}; \
          if ($t) {{ \
             $t.Triggers | ForEach-Object {{ $_.Enabled = {} }}; \
-            Set-ScheduledTask -TaskName '{}' -Trigger $t.Triggers | Out-Null \
-         }} else {{ throw '计划任务 {} 不存在' }}",
-        task, flag, task, task
+            Set-ScheduledTask -TaskName {} -Trigger $t.Triggers | Out-Null \
+         }} else {{ throw {} }}",
+        q, flag, q, missing
     );
     ps_run(&script).map(|_| ())
 }
 
 /// PowerShell 启动任务；SCHED_E_TASK_DISABLED 时先启用再启动。
 pub fn ps_start_task(task: &str) -> Result<String, String> {
-    match ps_run(&format!("Start-ScheduledTask -TaskName '{}'", task)) {
+    let q = ps_quote(task);
+    match ps_run(&format!("Start-ScheduledTask -TaskName {}", q)) {
         Ok(_) => Ok(String::new()),
         Err(e) => {
-            if e.contains("0x80041326") || e.to_lowercase().contains("disabled") {
+            if ps_start_disabled_error(&e) {
                 let script = format!(
-                    "Enable-ScheduledTask -TaskName '{}' | Out-Null; \
-                     Start-ScheduledTask -TaskName '{}'",
-                    task, task
+                    "Enable-ScheduledTask -TaskName {} | Out-Null; \
+                     Start-ScheduledTask -TaskName {}",
+                    q, q
                 );
                 ps_run(&script)?;
                 Ok("任务原先被禁用，已启用后启动".to_string())
@@ -284,5 +316,52 @@ pub fn ps_start_task(task: &str) -> Result<String, String> {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_task_not_found_code, ps_output_true, ps_quote, ps_start_disabled_error,
+        start_task_error_message, HR_PATH_NOT_FOUND, HR_TASK_DISABLED, HR_FILE_NOT_FOUND,
+    };
+
+    #[test]
+    fn ps_quote_doubles_single_quotes() {
+        assert_eq!(ps_quote("WBOX-RS"), "'WBOX-RS'");
+        assert_eq!(ps_quote("a'b"), "'a''b'");
+        assert_eq!(ps_quote("a'; Remove-Item x"), "'a''; Remove-Item x'");
+        assert_eq!(ps_quote(""), "''");
+    }
+
+    #[test]
+    fn task_not_found_codes_map_to_none_but_other_errors_stay_errors() {
+        assert!(is_task_not_found_code(HR_FILE_NOT_FOUND));
+        assert!(is_task_not_found_code(HR_PATH_NOT_FOUND));
+        assert!(!is_task_not_found_code(HR_TASK_DISABLED));
+        assert!(!is_task_not_found_code(0x8007_0005)); // 访问拒绝不得误判为任务不存在
+    }
+
+    #[test]
+    fn disabled_task_error_mapping_honors_installer_fail_closed() {
+        let formatted = "HRESULT 0x80041326 (任务已禁用)";
+        let deny = start_task_error_message("WBOX", false, HR_TASK_DISABLED, formatted);
+        assert!(deny.contains("禁止擅自启用") && deny.contains("WBOX"), "{}", deny);
+        let allow = start_task_error_message("WBOX", true, HR_TASK_DISABLED, formatted);
+        assert_eq!(allow, formatted, "守护控制面板允许启用禁用任务后重试");
+        let other = start_task_error_message("WBOX", false, 0x8007_0005, "HRESULT 0x80070005");
+        assert_eq!(other, "HRESULT 0x80070005");
+    }
+
+    #[test]
+    fn powershell_bool_and_disabled_output_parsing() {
+        assert!(ps_output_true("True\r\n"));
+        assert!(ps_output_true(" TRUE "));
+        assert!(!ps_output_true("False"));
+        assert!(!ps_output_true(""));
+        assert!(!ps_output_true("true extra"));
+        assert!(ps_start_disabled_error("SCHED_E_TASK_DISABLED (0x80041326)"));
+        assert!(ps_start_disabled_error("The task is currently Disabled"));
+        assert!(!ps_start_disabled_error("Access is denied"));
     }
 }

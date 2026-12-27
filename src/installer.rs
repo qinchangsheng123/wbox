@@ -145,6 +145,9 @@ pub trait TaskCtl: Send {
 }
 
 /// P0/P1 mock：只记录调用，不碰真实任务。
+/// 同时服务于 `wbox_installer` 不带 `--real` 的干跑分支（该 bin 复用本模块，
+/// 无法仅用测试条件编译限定），并作为单元测试的失败注入替身；调用方不得在
+/// 需要真实任务启停的路径上传入它。
 pub struct MockTask {
     pub calls: Mutex<Vec<String>>,
     /// 故意失败注入点："stop" | "start" | "verify"
@@ -1021,8 +1024,20 @@ fn restore_prev(l: &Layout, prev: &str) -> Result<(), String> {
 fn fail(l: &Layout, st: &mut AppState, msg: String) -> String {
     st.stage = Stage::Failed;
     st.last_error = Some(msg.clone());
-    let _ = write_state(l, st);
+    write_state_note(l, st, "failed");
     msg
+}
+
+/// best-effort 状态写盘并记录失败（状态文件写失败不应静默丢失诊断信息）。
+fn write_state_note(l: &Layout, st: &AppState, stage: &str) {
+    if let Err(e) = write_state(l, st) {
+        eprintln!(
+            "[installer] 写状态失败（{}，{}）: {}",
+            stage,
+            l.state_path().display(),
+            e
+        );
+    }
 }
 
 /// 升级事务（§3）。P0/P1 的 stop/start/verify 全部由 TaskCtl 提供（当前 mock）。
@@ -1038,17 +1053,17 @@ pub fn switch_current(l: &Layout, ver: &str, task: &dyn TaskCtl) -> Result<AppSt
     let prev = st.version.clone();
     // Preparing：目标版本过 P1 校验链（红线：未验签版本不得指向 current）
     st.stage = Stage::Preparing;
-    let _ = write_state(l, &st);
+    write_state_note(l, &st, "preparing");
     verify_installed_version(l, ver).map_err(|e| fail(l, &mut st, format!("验签失败: {}", e)))?;
     // Staging：停守护
     st.stage = Stage::Staging;
-    let _ = write_state(l, &st);
+    write_state_note(l, &st, "staging");
     if let Err(e) = task.stop() {
         return Err(fail(l, &mut st, format!("stop 守护失败: {}", e)));
     }
     // Switching：切指针（失败时尝试回滚旧指针）
     st.stage = Stage::Switching;
-    let _ = write_state(l, &st);
+    write_state_note(l, &st, "switching");
     if let Err(e) = swap_junction(l, ver) {
         let mut msg = format!("指针切换失败: {}", e);
         if let Err(re) = restore_prev(l, &prev) {
@@ -1058,25 +1073,51 @@ pub fn switch_current(l: &Layout, ver: &str, task: &dyn TaskCtl) -> Result<AppSt
     }
     // Verifying：拉起 + 查活（失败时先停新守护，再恢复旧指针并拉起旧版本）
     st.stage = Stage::Verifying;
-    let _ = write_state(l, &st);
-    let rollback_after_start = |msg: &mut String| {
-        let _ = task.stop();
+    write_state_note(l, &st, "verifying");
+    let rollback_after_start = |msg: &mut String| -> bool {
+        let stop_ok = match task.stop() {
+            Ok(()) => true,
+            Err(se) => {
+                msg.push_str(&format!("；回滚停新守护失败: {}", se));
+                false
+            }
+        };
         if let Err(re) = restore_prev(l, &prev) {
             msg.push_str(&format!("；回滚失败: {}", re));
-        } else if !prev.is_empty() && prev != "none" {
-            if let Err(se) = task.start() {
+            return false;
+        }
+        if prev.is_empty() || prev == "none" || prev == ver || !stop_ok {
+            return false;
+        }
+        match task.start() {
+            Ok(()) => true,
+            Err(se) => {
                 msg.push_str(&format!("；旧版重启失败: {}", se));
+                false
             }
         }
     };
     if let Err(e) = task.start() {
         let mut msg = format!("start 失败: {}", e);
-        rollback_after_start(&mut msg);
+        let rolled_back = rollback_after_start(&mut msg);
+        if rolled_back {
+            // 旧版本已重新接管并启动成功：状态恢复为 Committed，失败原因保留在 last_error。
+            st.stage = Stage::Committed;
+            st.last_error = Some(msg.clone());
+            write_state_note(l, &st, "rolled_back");
+            return Err(msg);
+        }
         return Err(fail(l, &mut st, msg));
     }
     if let Err(e) = task.verify_running() {
         let mut msg = format!("verify 失败: {}", e);
-        rollback_after_start(&mut msg);
+        let rolled_back = rollback_after_start(&mut msg);
+        if rolled_back {
+            st.stage = Stage::Committed;
+            st.last_error = Some(msg.clone());
+            write_state_note(l, &st, "rolled_back");
+            return Err(msg);
+        }
         return Err(fail(l, &mut st, msg));
     }
     // Committed
@@ -1243,7 +1284,7 @@ pub fn uninstall(l: &Layout, task: &dyn TaskCtl, opts: &UninstallOpts) -> Result
     // 1. 优雅停：即使 state.json 丢失，只要 bin/ 仍在也要停守护（RealTask 按 guard.pid 判活）
     if had_state || fs::symlink_metadata(l.bin_dir()).is_ok() {
         st.stage = Stage::Staging;
-        let _ = write_state(l, &st);
+        write_state_note(l, &st, "uninstall_staging");
         if let Err(e) = task.stop() {
             return Err(fail(
                 l,
@@ -1258,7 +1299,7 @@ pub fn uninstall(l: &Layout, task: &dyn TaskCtl, opts: &UninstallOpts) -> Result
 
     // 2. 删 bin/（先 current junction 后版本目录；不存在则跳过——幂等）
     st.stage = Stage::Switching;
-    let _ = write_state(l, &st);
+    write_state_note(l, &st, "uninstall_switching");
     if fs::symlink_metadata(l.bin_dir()).is_ok() {
         if fs::symlink_metadata(l.current()).is_ok() {
             fs::remove_dir(l.current())
@@ -1272,14 +1313,14 @@ pub fn uninstall(l: &Layout, task: &dyn TaskCtl, opts: &UninstallOpts) -> Result
     let inv = data_inventory(l);
     if opts.purge && l.data_dir().exists() {
         st.stage = Stage::Staging;
-        let _ = write_state(l, &st);
+        write_state_note(l, &st, "uninstall_purge");
         fs::remove_dir_all(l.data_dir())
             .map_err(|e| fail(l, &mut st, format!("purge data/ 失败: {}", e)))?;
     }
 
     // 4. 注销任务（幂等：任务不存在 = 已注销，不报错）
     st.stage = Stage::Verifying;
-    let _ = write_state(l, &st);
+    write_state_note(l, &st, "uninstall_verifying");
     if let Err(e) = task.unregister() {
         return Err(fail(
             l,
@@ -1630,14 +1671,33 @@ mod tests {
         );
         let st = read_state(&l).unwrap();
         assert_eq!(st.version, "8.0.0");
-        assert_eq!(st.stage, Stage::Failed);
-        switch_current(&l, "8.0.0", &MockTask::ok()).unwrap(); // 恢复 committed
+        assert_eq!(
+            st.stage,
+            Stage::Committed,
+            "旧版本已恢复并启动成功，状态应回到 Committed 而非 Failed"
+        );
+        assert!(
+            st.last_error.as_deref().unwrap_or("").contains("verify 失败"),
+            "回滚后必须保留失败原因: {:?}",
+            st.last_error
+        );
+        switch_current(&l, "8.0.0", &MockTask::ok()).unwrap(); // 幂等返回 committed
         let err2 = switch_current(&l, "8.1.0", &MockTask::fail_at("stop")).unwrap_err();
         assert!(err2.contains("stop 守护失败"), "{}", err2);
         assert_eq!(fs::read_to_string(l.current().join("marker.txt")).unwrap(), "8.0.0");
+        assert_eq!(read_state(&l).unwrap().stage, Stage::Failed, "stop 失败未切换，保持 Failed");
         let err3 = switch_current(&l, "8.1.0", &MockTask::fail_at("start")).unwrap_err();
         assert!(err3.contains("start 失败"), "{}", err3);
         assert_eq!(fs::read_to_string(l.current().join("marker.txt")).unwrap(), "8.0.0");
+        let st3 = read_state(&l).unwrap();
+        assert_eq!(st3.version, "8.0.0");
+        assert_eq!(
+            st3.stage,
+            Stage::Failed,
+            "MockTask 注入 start 持续失败时旧版也拉不起来，必须保持 Failed 等人工处理"
+        );
+        let le = st3.last_error.as_deref().unwrap_or("");
+        assert!(le.contains("start 失败") && le.contains("旧版重启失败"), "last_error={}", le);
     }
 
     // ===== P2（v0.9.11）：计划任务集成 =====

@@ -37,7 +37,7 @@ expression: cfg.to_json()
     "relaunch_sec": 30
   },
   "idle_shutdown": {
-    "enabled": true,
+    "enabled": false,
     "window": "night",
     "idle_minutes": 10,
     "countdown_sec": 60,

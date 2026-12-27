@@ -1244,4 +1244,14 @@ mod tests {
         assert!(!msg2.contains("还没有安装任何插件"), "连接失败不得误报未安装");
         assert!(sub2.contains("自动刷新"), "sub={sub2}");
     }
+    #[test]
+    fn settings_sub_titles_and_back_hierarchy_are_stable() {
+        assert_eq!(SettingsSub::Home.title(), "设置");
+        assert_eq!(SettingsSub::Appearance.back_page(), Page::Settings(SettingsSub::Home));
+        assert_eq!(SettingsSub::Runtime.back_page(), Page::Settings(SettingsSub::Home));
+        assert_eq!(SettingsSub::Home.back_page(), Page::List);
+        assert_eq!(Page::Settings(SettingsSub::About).settings_sub(), Some(SettingsSub::About));
+        assert_eq!(Page::List.settings_sub(), None);
+    }
+
 }

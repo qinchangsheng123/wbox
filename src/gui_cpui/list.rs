@@ -1,6 +1,53 @@
 use super::*;
 use crate::registry::{SettingSpec, SettingType};
 
+/// 插件列表行几何（逻辑坐标，与生产 make_row 右缘锚定布局一致），抽为纯函数便于无窗口测试。
+#[derive(Clone, Copy, Debug)]
+struct ListRowLayout {
+    pad_x: f32,
+    icon_px: f32,
+    icon_r: Rect,
+    name_x: f32,
+    name_r: Rect,
+    chev_r: Rect,
+    sw_r: Rect,
+    ver_x: f32,
+    dot_cx: f32,
+    ver_r: Rect,
+}
+
+fn list_row_layout(s: f32, h: f32, win_w: f32, metrics_icon: f32) -> ListRowLayout {
+    let cy = h / 2.0;
+    let chev_w = 14.0 * s;
+    let sw_w = 36.0 * s;
+    let sw_h = 18.0 * s;
+    let pad_x = 16.0 * s;
+    let mut rx = win_w - pad_x - chev_w;
+    let chev_r = Rect::new(rx, 0.0, chev_w, h);
+    rx -= 10.0 * s + sw_w;
+    let sw_r = Rect::new(rx, cy - sw_h / 2.0, sw_w, sw_h);
+    rx -= 8.0 * s;
+    let ver_x = rx;
+    let dot_cx = ver_x - 44.0 * s - 5.0 * s - 3.0 * s;
+    let ver_r = Rect::new(ver_x - 60.0 * s, 0.0, 60.0 * s, h);
+    let icon_px = q(metrics_icon * s);
+    let icon_r = Rect::new(q(pad_x), q(cy - icon_px / 2.0), icon_px, icon_px);
+    let name_x = q(pad_x + icon_px + 10.0 * s);
+    let name_r = Rect::new(name_x, 0.0, 150.0 * s, h);
+    ListRowLayout {
+        pad_x,
+        icon_px,
+        icon_r,
+        name_x,
+        name_r,
+        chev_r,
+        sw_r,
+        ver_x,
+        dot_cx,
+        ver_r,
+    }
+}
+
 impl CPApp {
     // ---------- 列表页一行 ----------
     fn render_row(&mut self, ui: &mut Ui<'_>, pal: &Pal<'_>, s: f32, h: f32, origin_y: f32, win_w: f32, idx: usize, meta: &PluginMeta, off11: f32, off13: f32) {
@@ -17,24 +64,19 @@ impl CPApp {
         // 布局数学与生产 make_row 逐项对应（逻辑 ×s，右缘向左，v0.8.3 实测对齐）：
         // arrow 右距 12 · sw 右距 10+22+4=36 · ver 右锚 = sw 左缘 - 6（槽 44）
         // · dot 右缘 = ver锚 - 44 - 5（生产 dot 在版本号左侧，实测 608 vs 609 吻合）
-        let chev_w = 14.0 * s;
-        let sw_w = 36.0 * s;
-        let sw_h = 18.0 * s;
-        let pad_x = 16.0 * s;
+        let lay = list_row_layout(s, h, win_w, self.metrics.icon);
+        let pad_x = lay.pad_x;
         let ver = format!("v{}", meta.version);
         let ver_w = ui.font_system().measure(f_prop(11.0 * s), &ver);
-        let mut rx = win_w - pad_x - chev_w;
-        let chev_r = Rect::new(rx, 0.0, chev_w, h);
-        rx -= 10.0 * s + sw_w;
-        let sw_r = Rect::new(rx, cy - sw_h / 2.0, sw_w, sw_h);
-        rx -= 8.0 * s;
-        let ver_x = rx; // 版本号右对齐锚
-        let dot_cx = ver_x - 44.0 * s - 5.0 * s - 3.0 * s; // dot 中心（6s 点）
-        let ver_r = Rect::new(ver_x - 60.0 * s, 0.0, 60.0 * s, h); // 版本区可点展开（生产 clickable 含 ver_lbl）
-        let icon_px = q(self.metrics.icon * s);
-        let icon_r = Rect::new(q(pad_x), q(cy - icon_px / 2.0), icon_px, icon_px);
-        let name_x = q(pad_x + icon_px + 10.0 * s);
-        let name_r = Rect::new(name_x, 0.0, 150.0 * s, h);
+        let chev_r = lay.chev_r;
+        let sw_r = lay.sw_r;
+        let ver_x = lay.ver_x; // 版本号右对齐锚
+        let dot_cx = lay.dot_cx;
+        let ver_r = lay.ver_r;
+        let icon_px = lay.icon_px;
+        let icon_r = lay.icon_r;
+        let name_x = lay.name_x;
+        let name_r = lay.name_r;
 
         // 指针本地坐标（行 canvas 原点 (0, origin_y)）
         let ptr = ui.pointer().map(|(x, y)| (x, y - origin_y));
@@ -446,6 +488,43 @@ impl CPApp {
                 }
                 yy += line_h;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{list_row_layout, q};
+
+    #[test]
+    fn row_layout_anchors_right_controls_without_overlap() {
+        let lay = list_row_layout(1.0, 34.0, 480.0, 16.0);
+        assert_eq!(lay.pad_x, 16.0);
+        assert_eq!(lay.icon_px, 16.0);
+        assert_eq!(lay.icon_r.x, 16.0);
+        assert_eq!(lay.name_x, 42.0);
+        assert_eq!(lay.chev_r.x, 450.0);
+        assert_eq!(lay.chev_r.w, 14.0);
+        assert_eq!(lay.sw_r.x, 404.0);
+        assert_eq!(lay.sw_r.w, 36.0);
+        assert_eq!(lay.ver_x, 396.0);
+        assert_eq!(lay.dot_cx, 344.0);
+        assert_eq!(lay.ver_r.x, 336.0);
+        assert!(lay.sw_r.x + lay.sw_r.w <= lay.chev_r.x);
+        assert!(lay.ver_x <= lay.sw_r.x);
+        assert!(lay.icon_r.y + lay.icon_px / 2.0 >= 16.0);
+    }
+
+    #[test]
+    fn row_layout_scales_with_ui_size() {
+        for (ui_size, s) in [("small", 1.0f32), ("medium", 1.15f32), ("large", 1.3f32)] {
+            let win_w = 480.0 * s;
+            let row_h = q(34.0 * s);
+            let lay = list_row_layout(s, row_h, win_w, 16.0);
+            assert_eq!(lay.chev_r.x + lay.chev_r.w + 16.0 * s, win_w, "{ui_size}");
+            assert!(lay.sw_r.x + lay.sw_r.w < lay.chev_r.x, "{ui_size}");
+            assert!(lay.name_r.x > lay.icon_r.x + lay.icon_px, "{ui_size}");
+            assert!((lay.icon_r.y + lay.icon_px / 2.0 - row_h / 2.0).abs() <= 1.0, "{ui_size}");
         }
     }
 }

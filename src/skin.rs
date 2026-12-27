@@ -260,7 +260,7 @@ pub fn validate(data: &serde_json::Value, expect_id: Option<&str>) -> Result<(),
 
 fn skin_from(data: &serde_json::Value, builtin: bool) -> Result<Skin, String> {
     validate(data, None)?;
-    let obj = data.as_object().unwrap();
+    let obj = data.as_object().ok_or("skin.json 顶层必须是对象")?;
     let m = &obj["metrics"];
     let metrics = Metrics {
         row: m["row"].as_i64().unwrap_or(40) as f32,
@@ -355,6 +355,25 @@ const GOOGLE_DARK_RAW: &str = r##"{
  "icon_bg":"#8AB4F8","icon_fg":"#06121F",
  "amb0":"#060B12","amb1":"#0E1826","amb2":"#03060B","amb3":"#0B1520"}"##;
 
+fn parse_builtin_value(raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| {
+        serde_json::Value::Object(serde_json::Map::new())
+    })
+}
+
+fn fallback_plain_skin() -> Skin {
+    Skin {
+        id: "plain".into(),
+        name: "默认".into(),
+        version: "1.2.0".into(),
+        description: "内置皮肤常量异常时的最小回退".into(),
+        builtin: true,
+        metrics: Metrics::default(),
+        light: HashMap::new(),
+        dark: HashMap::new(),
+    }
+}
+
 pub fn builtin_plain() -> Skin {
     let data = serde_json::json!({
         "id": "plain", "name": "默认", "version": "1.2.0", "api": 1,
@@ -362,26 +381,42 @@ pub fn builtin_plain() -> Skin {
         "author": "WBOX", "description": "方角纯色，零位图零动画",
         "metrics": {"row": 40, "font": 13, "icon": 16, "titlebar": 36},
         "radius": {"window": 0, "card": 0, "row": 0},
-        "light": serde_json::from_str::<serde_json::Value>(PLAIN_LIGHT_RAW).unwrap(),
-        "dark": serde_json::from_str::<serde_json::Value>(PLAIN_DARK_RAW).unwrap(),
+        "light": parse_builtin_value(PLAIN_LIGHT_RAW),
+        "dark": parse_builtin_value(PLAIN_DARK_RAW),
     });
-    skin_from(&data, true).expect("内置 plain 必须合法")
+    match skin_from(&data, true) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[skin] 内置 plain 配置异常，使用最小回退: {}", e);
+            fallback_plain_skin()
+        }
+    }
 }
 
-fn merge_tokens(dst: &mut serde_json::Value, over: &str) {
-    let over: serde_json::Value = serde_json::from_str(over).expect("内置配色 JSON 必须合法");
+fn merge_tokens(dst: &mut serde_json::Value, over: &str) -> Result<(), String> {
+    let over: serde_json::Value =
+        serde_json::from_str(over).map_err(|e| format!("内置配色 JSON 非法: {}", e))?;
     if let (Some(dst), Some(src)) = (dst.as_object_mut(), over.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
         }
     }
+    Ok(())
 }
 
-fn builtin_variant(id: &str, name: &str, description: &str, light_over: &str, dark_over: &str) -> Skin {
-    let mut light = serde_json::from_str::<serde_json::Value>(PLAIN_LIGHT_RAW).unwrap();
-    let mut dark = serde_json::from_str::<serde_json::Value>(PLAIN_DARK_RAW).unwrap();
-    merge_tokens(&mut light, light_over);
-    merge_tokens(&mut dark, dark_over);
+fn builtin_variant_skin(
+    id: &str,
+    name: &str,
+    description: &str,
+    light_over: &str,
+    dark_over: &str,
+) -> Result<Skin, String> {
+    let mut light: serde_json::Value = serde_json::from_str(PLAIN_LIGHT_RAW)
+        .map_err(|e| format!("内置 plain light JSON 非法: {}", e))?;
+    let mut dark: serde_json::Value = serde_json::from_str(PLAIN_DARK_RAW)
+        .map_err(|e| format!("内置 plain dark JSON 非法: {}", e))?;
+    merge_tokens(&mut light, light_over)?;
+    merge_tokens(&mut dark, dark_over)?;
     let data = serde_json::json!({
         "id": id, "name": name, "version": "1.0.0", "api": 1,
         "engine": "flat", "performance": "minimal", "chrome": "custom",
@@ -390,7 +425,17 @@ fn builtin_variant(id: &str, name: &str, description: &str, light_over: &str, da
         "radius": {"window": 0, "card": 0, "row": 0},
         "light": light, "dark": dark,
     });
-    skin_from(&data, true).expect("内置配色必须合法")
+    skin_from(&data, true)
+}
+
+fn builtin_variant(id: &str, name: &str, description: &str, light_over: &str, dark_over: &str) -> Skin {
+    match builtin_variant_skin(id, name, description, light_over, dark_over) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[skin] 内置配色 {} 构建失败，回退 plain: {}", id, e);
+            builtin_plain()
+        }
+    }
 }
 
 pub fn builtin_kuan() -> Skin {
@@ -505,6 +550,14 @@ mod tests {
         let c = catalog(Path::new(r"Z:\definitely-missing-wbox-rs"));
         assert_eq!(c.len(), 3);
         assert_eq!(c[0].id, "plain");
+    }
+
+    #[test]
+    fn invalid_builtin_variant_falls_back_without_panic() {
+        let s = builtin_variant("bad", "坏配色", "bad", "{broken", "[]");
+        assert_eq!(s.id, "plain", "非法内置配色应回退到 plain 而不是 panic");
+        let p = s.palette(false);
+        assert_eq!(p.bg, Color32::from_rgb(255, 255, 255));
     }
 
     #[test]

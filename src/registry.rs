@@ -307,7 +307,7 @@ pub fn load_for_panel(
                 return Err(crate::store::map_pipe_error(&err, "读取插件列表"));
             }
             eprintln!("[gui] 守护未运行，已按本地已安装插件清单只读展示");
-            crate::build_plugin_metadata(app_dir, cfg_path)
+            crate::commands::build_plugin_metadata(app_dir, cfg_path)
         }
     }
 }
@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(list[0].version, "1.2.3");
         assert!(list[0].enabled, "离线回退必须按本地配置正确计算启用状态");
 
-        let direct = crate::build_plugin_metadata(&dir, &cfg_path).unwrap();
+        let direct = crate::commands::build_plugin_metadata(&dir, &cfg_path).unwrap();
         assert_eq!(direct.len(), list.len());
         assert_eq!(direct[0].id, list[0].id);
         assert_eq!(direct[0].name, list[0].name);

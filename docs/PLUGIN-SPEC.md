@@ -1,6 +1,6 @@
 # WBOX-RS 插件规范（Rust DLL / minisign）
 
-适用版本：WBOX-RS 1.0.0-rc.13+（内核 ABI 2）。本规范只描述 **纯 Rust 插件**。
+适用版本：WBOX-RS 1.0.0-rc.17+（内核 ABI 3）。本规范只描述 **纯 Rust 插件**。
 Python 插件、Python 面板和普通用户模式不在本产品的支持范围内。
 
 ## 1. 包格式
@@ -21,8 +21,8 @@ plugin_xxx.dll
 
 ## 2. Rust ABI
 
-ABI 版本由 `wbox_core::abi::ABI_VERSION` 定义，当前为 **2**。请使用宿主提供的
-`wbox_core::export_plugin!` 宏统一生成 ABI v2 的三个导出符号，不要手写这些符号
+ABI 版本由 `wbox_core::abi::ABI_VERSION` 定义，当前为 **3**。请使用宿主提供的
+`wbox_core::export_plugin!` 宏统一生成 ABI v3 的三个导出符号，不要手写这些符号
 （ABI v1 的旧模板已废弃）：
 
 ```rust
@@ -33,16 +33,18 @@ wbox_core::export_plugin!(hello::build);
 
 宏会生成 `wbox_abi_version`、`wbox_plugin_new` 与 `wbox_plugin_drop`：
 
-- `wbox_abi_version` 返回 `wbox_core::abi::ABI_VERSION`（当前 2）；
+- `wbox_abi_version` 返回 `wbox_core::abi::ABI_VERSION`（当前 3）；
 - `wbox_plugin_new` 在 `catch_unwind` 中构造插件，失败时返回空指针；
 - `wbox_plugin_drop` 在 `catch_unwind` 中于插件 DLL 自己的堆上释放对象：
   内核把 `wbox_plugin_new` 的返回指针当作 `Box<dyn Plugin>` 的裸指针
   （即 `Box<Box<dyn Plugin>>::into_raw` 的结果，指针类型为 `*mut Box<dyn Plugin>`），
   由加载器持有的 `DllPlugin` 在卸载前调用该 DLL 的 `wbox_plugin_drop`。因此先 Drop 宿主、
-  再释放 DLL 的顺序是 ABI v2 的契约，不能改成在宿主堆上 `Box::from_raw`。
+  再释放 DLL 的顺序是 ABI v3 的契约，不能改成在宿主堆上 `Box::from_raw`。
 
 加载器先校验 ABI 版本，再校验 DLL 签名，两者任一失败都只拒绝该插件，不阻止内核启动。
-同一 DLL 必须整体用同一批次的 `wbox-core` 重新编译；ABI 1 的旧 DLL 会被明确拒绝。
+同一 DLL 必须整体用同一批次的 `wbox-core` 重新编译；旧 ABI v1 / ABI v2 的 DLL 会被明确拒绝。
+插件 Cargo 必须使用 `wbox-core = { path = "...", default-features = false }`，编译期零链接
+`wbox_core::platform::*` 与 `windows` crate；需要系统能力时经 `HostApi` 回调调用。
 
 ## 3. Plugin trait
 
@@ -51,6 +53,7 @@ pub trait Plugin: Send {
     fn id(&self) -> &'static str;
     fn version(&self) -> &'static str { /* 内置插件表 */ }
     fn enabled(&self) -> bool;
+    fn bind_host(&mut self, host: HostHandle) {}
     fn on_config(&mut self, cfg: &Config);
     fn on_session(&mut self, ev: SessionEvent, env: &mut TickEnv);
     fn on_tick(&mut self, env: &mut TickEnv);
@@ -103,7 +106,7 @@ pub trait Plugin: Send {
 | `icon`、`order`、`home` | 面板图标与排序提示；`home` 保留给正式版兼容字段 |
 | `toggle`、`settings`、`config.keys` | 面板配置绑定元数据；未识别的键不会凭空生成内核配置字段 |
 | `requires_admin` | 安装前来源确认提示用 |
-| `api` | 清单结构版本，当前仍为 1；它与二进制 ABI（当前为 2）是两回事，实际 ABI 以 DLL 的 `wbox_abi_version` 为准 |
+| `api` | 清单结构版本，当前仍为 1；它与二进制 ABI（当前为 3）是两回事，实际 ABI 以 DLL 的 `wbox_abi_version` 为准 |
 
 ## 5. 签名（强制）
 

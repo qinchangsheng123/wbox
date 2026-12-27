@@ -135,7 +135,7 @@ impl Default for LinkageConf {
     }
 }
 
-/// 空闲关机配置（安全边界继承 idle_shutdown v1.0.0：默认夜窗 + 默认关 + 宁可不关）
+/// 空闲关机配置（安全边界：默认夜窗 + 默认关 + 宁可不关；Default 统一委托 serde 缺省）
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct IdleShutdownConf {
     #[serde(default = "d_false")]
@@ -183,24 +183,9 @@ pub struct IdleShutdownConf {
 
 impl Default for IdleShutdownConf {
     fn default() -> Self {
-        IdleShutdownConf {
-            enabled: true, // 生产 idle_shutdown_enabled 默认 True
-            window: d_night(),
-            idle_minutes: 10,
-            countdown_sec: 60,
-            probe_processes: d_probe(),
-            require_activity: true,
-            require_idle_input: true,
-            watch_workbuddy: true,
-            watch_qoder: true,
-            watch_doubao: true,
-            nas_shutdown: false,
-            dry_run: false,
-            poll_sec: 30,
-            cpu_max: 8.0,
-            nas_helper: String::new(),
-            shutdown_reason: d_reason(),
-        }
+        // 单一来源：字段缺省值只由上面的 #[serde(default...)] 定义；
+        // 缺省关闭（enabled=false），与字段缺省/注释保持完全一致。
+        serde_json::from_str("{}").unwrap()
     }
 }
 
@@ -579,7 +564,7 @@ pub struct Config {
     /// 插件：本地 AI 按需启停
     #[serde(default)]
     pub local_ai: LocalAiConf,
-    /// 插件：桌面监控 HUD（默认关）
+    /// 插件：桌面监控 HUD（默认开，与生产一致）
     #[serde(default)]
     pub desktop_hud: DesktopHudConf,
     /// 游戏库自动识别（生产 game_lib 段：五平台开关 + 重扫周期）
@@ -599,8 +584,11 @@ impl Default for Config {
         ab.enabled = true; // core_defaults: afterburner_enabled=True
         ab.manage_family = true;
         ab.processes = d_rtss();
-        let mut gp = LinkageConf::default();
-        gp.enabled = true;
+        let gp = {
+            let mut gp = LinkageConf::default();
+            gp.enabled = true;
+            gp
+        };
         Config {
             grace_sec: d_grace(),
             ace_age_sec: d_ace_age(),
@@ -866,6 +854,55 @@ impl Config {
         let issues = crate::config_schema::validate(&mut v, &defaults);
         let cfg = serde_json::from_value(Self::normalize(v)).map_err(|e| e.to_string())?;
         Ok((cfg, issues))
+    }
+
+    /// 保守回退：禁用会修改系统/结束进程/关机/启动外部程序的可选插件。
+    /// 只改运行期值，不写回配置，不改 Config 结构体布局（ABI 冻结）。
+    pub fn disable_destructive_plugins_for_fallback(&mut self) {
+        self.afterburner.enabled = false;
+        self.gamepp.enabled = false;
+        self.idle_shutdown.enabled = false;
+        self.idle_shutdown.dry_run = true;
+        self.popup_guard.enabled = false;
+        self.popup_guard.observe_only = true;
+        self.ace_cleanup.enabled = false;
+        self.ace_cleanup.dry_run = true;
+        self.ace_throttle.enabled = false;
+        self.shutdown_bin.enabled = false;
+        self.local_ai.enabled = false;
+    }
+
+    /// 保守默认配置：系统缺省值 + 禁用破坏性/系统修改插件。
+    pub fn conservative_fallback() -> Self {
+        let mut cfg = Config::default();
+        cfg.disable_destructive_plugins_for_fallback();
+        cfg
+    }
+
+    /// 守护启动专用加载：配置缺失/读取失败/解析损坏时回退保守配置并返回显著错误；
+    /// 配置可读但存在 schema 修复项时，同样保守禁用破坏性插件。
+    /// 本函数只读配置文件，绝不把默认值回写覆盖用户配置。
+    pub fn load_for_daemon(
+        path: &Path,
+    ) -> (Config, Vec<crate::config_schema::Issue>, Option<String>) {
+        match Self::load_checked(path) {
+            Ok((mut cfg, issues)) => {
+                if !issues.is_empty() {
+                    cfg.disable_destructive_plugins_for_fallback();
+                }
+                (cfg, issues, None)
+            }
+            Err(e) => {
+                let cfg = Self::conservative_fallback();
+                let issue = crate::config_schema::Issue {
+                    path: "config.json".to_string(),
+                    got: serde_json::Value::String(e.clone()),
+                    value: serde_json::Value::String("conservative_fallback".to_string()),
+                    why: "配置读取/解析失败，已回退保守默认并禁用破坏性插件".to_string(),
+                };
+                (cfg, vec![issue], Some(e))
+            }
+        }
     }
 
     pub fn load_checked(
@@ -1295,6 +1332,112 @@ mod tests {
         assert_eq!(instance_key_from_file(&p), "");
         assert_eq!(log_max_kb_from_file(&p), None);
         assert_eq!(read_config_extension_str(&dir.join("missing.json"), "instance_key"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_shutdown_default_single_source_and_conservative() {
+        let def = Config::default().idle_shutdown;
+        assert!(!def.enabled, "IdleShutdownConf 缺省必须关闭");
+        let empty = Config::parse_text("{}").unwrap().idle_shutdown;
+        let partial = Config::parse_text(r#"{"idle_shutdown":{}}"#).unwrap().idle_shutdown;
+        let v_def = serde_json::to_value(&def).unwrap();
+        assert_eq!(v_def, serde_json::to_value(&empty).unwrap(), "缺段与 Default 必须一致");
+        assert_eq!(v_def, serde_json::to_value(&partial).unwrap(), "缺键与 Default 必须一致");
+        assert!(!empty.enabled && !partial.enabled);
+    }
+
+    #[test]
+    fn conservative_fallback_disables_destructive_plugins() {
+        let mut c = Config::default();
+        c.disable_destructive_plugins_for_fallback();
+        assert!(!c.afterburner.enabled, "afterburner 必须禁用");
+        assert!(!c.gamepp.enabled, "gamepp 必须禁用");
+        assert!(!c.popup_guard.enabled && c.popup_guard.observe_only, "popup 必须禁用并只读");
+        assert!(!c.ace_cleanup.enabled && c.ace_cleanup.dry_run, "ace_cleanup 必须禁用+dry_run");
+        assert!(!c.ace_throttle.enabled, "ace_throttle 必须禁用");
+        assert!(!c.shutdown_bin.enabled, "shutdown_bin 必须禁用");
+        assert!(!c.local_ai.enabled, "local_ai 必须禁用");
+        assert!(!c.idle_shutdown.enabled && c.idle_shutdown.dry_run, "idle_shutdown 必须禁用+dry_run");
+        let fb = Config::conservative_fallback();
+        assert!(!fb.afterburner.enabled && !fb.gamepp.enabled && !fb.popup_guard.enabled);
+        assert!(!fb.ace_cleanup.enabled && fb.ace_cleanup.dry_run);
+        assert!(!fb.ace_throttle.enabled && !fb.shutdown_bin.enabled && !fb.local_ai.enabled);
+        assert!(!fb.idle_shutdown.enabled && fb.idle_shutdown.dry_run);
+        assert!(!Config::production_defaults()["idle_shutdown_enabled"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn partial_config_missing_keys_do_not_enable_idle_or_rewrite_file() {
+        let dir = std::env::temp_dir().join(format!("wbox-cfg-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        // 缺 idle_shutdown 整段：缺省必须关闭（修复三处矛盾）
+        std::fs::write(&p, r#"{"grace_sec":8}"#).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let (c1, issues1, err1) = Config::load_for_daemon(&p);
+        assert!(err1.is_none() && issues1.is_empty());
+        assert_eq!(c1.grace_sec, 8);
+        assert!(!c1.idle_shutdown.enabled, "缺失 idle_shutdown 段必须默认关闭");
+        assert_eq!(std::fs::read(&p).unwrap(), before, "加载缺键配置不得回写文件");
+        // 显式开启 idle_shutdown（缺键用 serde 缺省）：保留用户显式开关
+        std::fs::write(&p, r#"{"idle_shutdown":{"enabled":true}}"#).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let (c2, issues2, err2) = Config::load_for_daemon(&p);
+        assert!(err2.is_none() && issues2.is_empty());
+        assert!(c2.idle_shutdown.enabled, "显式 enabled=true 必须保留");
+        assert!(!c2.idle_shutdown.dry_run, "缺 dry_run 按键缺省值 false");
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_load_conservative_fallback_and_no_writeback() {
+        let dir = std::env::temp_dir().join(format!("wbox-cfg-safe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+
+        // 1) 配置缺失：保守默认，且不创建/改写文件
+        let (c1, issues1, err1) = Config::load_for_daemon(&p);
+        assert!(err1.is_some() && !issues1.is_empty());
+        assert!(!p.exists(), "缺失配置不得写出默认文件");
+        assert!(!c1.afterburner.enabled && !c1.gamepp.enabled && !c1.popup_guard.enabled);
+        assert!(!c1.ace_cleanup.enabled && c1.ace_cleanup.dry_run);
+        assert!(!c1.ace_throttle.enabled && !c1.shutdown_bin.enabled && !c1.local_ai.enabled);
+        assert!(!c1.idle_shutdown.enabled && c1.idle_shutdown.dry_run);
+
+        // 2) 损坏 JSON：保守默认，原文件字节不变
+        let bad = b"{\"idle_shutdown_enabled\": true, broken";
+        std::fs::write(&p, bad).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let (c2, issues2, err2) = Config::load_for_daemon(&p);
+        assert!(err2.is_some() && !issues2.is_empty());
+        assert_eq!(std::fs::read(&p).unwrap(), before, "损坏配置不得被改写");
+        assert!(!c2.idle_shutdown.enabled && c2.idle_shutdown.dry_run && !c2.ace_cleanup.enabled);
+
+        // 3) 合法且显式开启的既有配置：保持用户语义，不被默认值覆盖也不回写
+        let good = r#"{"afterburner_enabled":true,"idle_shutdown_enabled":true,"ace_cleanup":{"enabled":true,"dry_run":false},"shutdown_bin_enabled":true,"popup_guard":{"enabled":true},"ace_throttle":{"enabled":true},"local_ai_enabled":true}"#;
+        std::fs::write(&p, good).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let (c3, issues3, err3) = Config::load_for_daemon(&p);
+        assert!(err3.is_none());
+        assert!(c3.afterburner.enabled && c3.idle_shutdown.enabled);
+        assert!(c3.ace_cleanup.enabled && !c3.ace_cleanup.dry_run);
+        assert!(c3.shutdown_bin.enabled && c3.popup_guard.enabled && c3.ace_throttle.enabled && c3.local_ai.enabled);
+        assert!(issues3.is_empty(), "显式合法配置不应产生修复项: {:?}", issues3);
+        assert_eq!(std::fs::read(&p).unwrap(), before, "合法用户配置不得被回写");
+
+        // 4) 合法但存在 schema 修复项：保守禁用破坏性插件，原文件字节不变
+        let repaired = r#"{"grace_sec":5,"idle_shutdown_enabled":true,"ace_cleanup":{"enabled":true,"dry_run":false},"afterburner_enabled":"bad"}"#;
+        std::fs::write(&p, repaired).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let (c4, issues4, err4) = Config::load_for_daemon(&p);
+        assert!(err4.is_none() && !issues4.is_empty());
+        assert!(!c4.idle_shutdown.enabled && c4.idle_shutdown.dry_run);
+        assert!(!c4.ace_cleanup.enabled && c4.ace_cleanup.dry_run);
+        assert_eq!(std::fs::read(&p).unwrap(), before, "校验修复不得写回用户配置");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
