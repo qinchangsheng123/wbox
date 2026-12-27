@@ -1,4 +1,4 @@
-// 守护主循环与配置问题日志，从 main.rs 拆出（P5）。
+// 守护主循环与配置问题日志，从 main.rs 拆出（P5）；P3/P4 的令牌与看门狗接线也在此。
 
 use wbox_core::plugin::{SessionEvent, TickEnv};
 use wbox_core::{config, config_schema, events, gates, game_lib, procs, throttle, wmi_events};
@@ -35,6 +35,14 @@ fn note_config_issues(
         log.write("config", &format!("写 config_issues.json 失败: {}", e));
     }
 }
+
+/// 把插件宿主治理事件（超时/degraded/降频/工作线程异常）显著写入守护日志。
+fn log_host_notices(host: &mut wbox_core::plugin::PluginHost, log: &events::EventLog) {
+    for n in host.drain_notices() {
+        log.write("plugin", &format!("告警：{}", n));
+    }
+}
+
 
 /// 守护主循环（v0.7.10 对齐生产的节拍与语义）：
 /// ① 500ms 短轮询只做配置热加载与托盘消息（<0.1% CPU）
@@ -281,6 +289,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
     }
     let mut sys = procs::new_system();
     host.dispatch_config(&cfg);
+    log_host_notices(&mut host, &log);
     // on_start 钩子（对齐生产 dispatch('on_start')：弹窗启动清理 / 悬浮窗建窗等）
     {
         let log_tick = log.clone();
@@ -296,6 +305,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
             now: Instant::now(),
         };
         host.dispatch_on_start(&mut env);
+        log_host_notices(&mut host, &log);
     }
     let (on, total, degraded, errors) = host.health();
     *plugin_health.lock().unwrap_or_else(|e| e.into_inner()) = (on, total, degraded, errors);
@@ -348,12 +358,14 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                     let logger = move |s: &str| log_exit.write("plugin", s);
                     host.dispatch_on_exit("reload", &logger);
                 }
+                log_host_notices(&mut host, &log_tick);
                 let reloaded = plugins_loader::load_all(&app_dir_run, &log_tick);
                 // 旧、新 DLL 全部保活到本进程结束：插件可能起线程/窗口，不能 FreeLibrary
                 libs.extend(reloaded.libs);
                 host = reloaded.host;
                 load_rounds += 1;
                 host.dispatch_config(&cfg);
+                log_host_notices(&mut host, &log_tick);
                 {
                     let log_s = log_tick.clone();
                     let snap = match sys.as_mut() {
@@ -368,6 +380,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                         now: Instant::now(),
                     };
                     host.dispatch_on_start(&mut env);
+                    log_host_notices(&mut host, &log_tick);
                 }
                 let (on, total, degraded, errors) = host.health();
                 *plugin_health.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -404,6 +417,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                 cfg.exclude_processes.clone(),
             );
             host.dispatch_config(&cfg);
+            log_host_notices(&mut host, &log_tick);
             let (on, total, degraded, errors) = host.health();
             *plugin_health.lock().unwrap_or_else(|e| e.into_inner()) = (on, total, degraded, errors);
             // R11/UI-B1：配置热重载后立即落盘 plugins_state.json 并触发当拍 on_tick，
@@ -507,6 +521,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                         // 新会话开始：立即取消可能挂起的会话后托盘残影扫描
                         tray::cancel_session_nudge();
                         host.dispatch_session(SessionEvent::Start, &mut env);
+                        log_host_notices(&mut host, &log_tick);
                     }
                 }
                 gates::Phase::Active => {
@@ -516,6 +531,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                         grace_until = Some(now + Duration::from_secs(g));
                         log_tick.write("session", &format!("游戏已退出，进入 {}s 宽限", g));
                         host.dispatch_session(SessionEvent::End, &mut env);
+                        log_host_notices(&mut host, &log_tick);
                         if cfg.popup_guard.enabled {
                             watch_until =
                                 Some(now + Duration::from_secs(cfg.popup_guard.watch_sec));
@@ -530,6 +546,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                         tray::cancel_session_nudge();
                         // Resume（对齐生产 on_session_resume）：沿用会话，不重置插件状态
                         host.dispatch_session(SessionEvent::Resume, &mut env);
+                        log_host_notices(&mut host, &log_tick);
                     } else if grace_until.map(|t| now >= t).unwrap_or(true) {
                         if snap.entries.is_empty() {
                             // 生产 on_session_close 的 retry_close：取不到进程表时保持宽限重试
@@ -612,9 +629,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
             );
 
             host.dispatch_tick(&mut env);
-            for n in host.drain_notices() {
-                log_tick.write("plugin", &n);
-            }
+            log_host_notices(&mut host, &log_tick);
             let (on, total, degraded, errors) = host.health();
             *plugin_health.lock().unwrap_or_else(|e| e.into_inner()) =
                 (on, total, degraded, errors);
@@ -641,6 +656,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
         let log_exit = log.clone();
         let logger = move |s: &str| log_exit.write("plugin", s);
         host.dispatch_on_exit("guard_stop", &logger);
+        log_host_notices(&mut host, &log);
     }
     let _ = std::fs::remove_file(&stop_flag);
     let _ = std::fs::remove_file(&reload_flag);

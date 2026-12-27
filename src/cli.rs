@@ -94,11 +94,7 @@ pub(crate) fn cmd_plugin(ids_arg: &str) -> Result<(), String> {
     let loaded = plugins_loader::load_all(&app_dir, &log);
     let _libs = loaded.libs;
     let mut host = loaded.host;
-    for id in &ids {
-        if host.get(id).is_none() {
-            return Err(format!("未知插件 {}，可用: {:?}", id, host.ids()));
-        }
-    }
+    host.retain_ids(&ids)?;
     println!("[plugin-run] 启用 {:?}，5s 一轮，Ctrl+C 退出", ids);
     log.write("plugin-run", &format!("start {}", ids.join(",")));
     // v0.7.15：实验入口同样合并游戏库名单（与守护判定口径一致）
@@ -136,21 +132,14 @@ pub(crate) fn cmd_plugin(ids_arg: &str) -> Result<(), String> {
             transition = Some(SessionEvent::End);
             session_started = false;
         }
-        for id in &ids {
-            if let Some(p) = host.get(id) {
-                // 实验入口同样隔离第三方钩子 panic，避免调试/真机实验进程被带走。
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_config(&cfg))).is_err() {
-                    eprintln!("[plugin-run] {} on_config panic，已隔离", id);
-                }
-                if let Some(ev) = transition {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_session(ev, &mut env))).is_err() {
-                        eprintln!("[plugin-run] {} on_session panic，已隔离", id);
-                    }
-                }
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_tick(&mut env))).is_err() {
-                    eprintln!("[plugin-run] {} on_tick panic，已隔离", id);
-                }
-            }
+        // 实验入口复用 PluginHost 的工作线程看门狗与 panic 隔离，不再直接调插件对象。
+        host.dispatch_config(&cfg);
+        if let Some(ev) = transition {
+            host.dispatch_session(ev, &mut env);
+        }
+        host.dispatch_tick(&mut env);
+        for n in host.drain_notices() {
+            eprintln!("[plugin-run] {}", n);
         }
         if tick % 12 == 0 {
             println!(

@@ -11,9 +11,10 @@
 
 use crate::config::Config;
 use crate::events::EventLog;
-use crate::procs::ProcSnapshot;
-use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use crate::procs::{ProcEntry, ProcSnapshot};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 钩子告警线（生产 HOOK_SLOW_SEC = 5.0）
 pub const HOOK_SLOW_SEC: f64 = 5.0;
@@ -23,6 +24,11 @@ pub const HOOK_SLOW_DEGRADE: u32 = 3;
 pub const TICK_FAIL_DEGRADE: u32 = 3;
 /// 降频后每多少轮才跑一次（生产 TICK_SKIP_ROUNDS）
 pub const TICK_SKIP_ROUNDS: u64 = 3;
+/// 单次插件钩子的看门狗超时：超时后主循环/退出流程立即返回，插件健康降级并跳过后续调度。
+/// 不 TerminateThread、不卸载插件 DLL（避免 0xC0000005）；超时工作线程留待进程退出回收。
+pub const HOOK_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(2);
+/// 退出阶段所有插件 on_exit 共享的总预算：卡死插件不能把守护退出拖死。
+pub const ON_EXIT_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 
 fn now_epoch() -> f64 {
     SystemTime::now()
@@ -121,26 +127,187 @@ impl PluginStat {
     }
 }
 
-/// 分发器：依次调 on_config / on_session / on_tick，单插件故障被隔离并计入状态
+/// 工作线程侧独立的钩子环境：TickEnv 含引用不能跨线程，故按需 owned 化后在钩子线程重建。
+struct WorkerEnv {
+    snapshot: Arc<ProcSnapshot>,
+    log: EventLog,
+    app_dir: PathBuf,
+    session_active: bool,
+    now: Instant,
+}
+
+fn clone_proc_snapshot(s: &ProcSnapshot) -> ProcSnapshot {
+    ProcSnapshot {
+        entries: s
+            .entries
+            .iter()
+            .map(|e| ProcEntry {
+                pid: e.pid,
+                name: e.name.clone(),
+                exe: e.exe.clone(),
+                start_time_sec: e.start_time_sec,
+            })
+            .collect(),
+    }
+}
+
+impl WorkerEnv {
+    fn from_tick_env(env: &TickEnv<'_>) -> Self {
+        WorkerEnv {
+            snapshot: Arc::new(clone_proc_snapshot(env.snapshot)),
+            log: env.log.clone(),
+            app_dir: env.app_dir.to_path_buf(),
+            session_active: env.session_active,
+            now: env.now,
+        }
+    }
+}
+
+struct ConfigOutcome {
+    hook: Result<(), String>,
+    enabled: Result<bool, String>,
+}
+
+struct HookOutcome {
+    enabled: Option<Result<bool, String>>,
+    hook: Result<(), String>,
+}
+
+struct ExitOutcome {
+    hook: Result<(), String>,
+    logs: Vec<String>,
+}
+
+enum WorkerCmd {
+    Config {
+        cfg: Arc<Config>,
+        reply: mpsc::Sender<ConfigOutcome>,
+    },
+    Session {
+        ev: SessionEvent,
+        env: Arc<WorkerEnv>,
+        reply: mpsc::Sender<HookOutcome>,
+    },
+    OnStart {
+        env: Arc<WorkerEnv>,
+        reply: mpsc::Sender<HookOutcome>,
+    },
+    Tick {
+        env: Arc<WorkerEnv>,
+        reply: mpsc::Sender<HookOutcome>,
+    },
+    OnExit {
+        reason: String,
+        reply: mpsc::Sender<ExitOutcome>,
+    },
+}
+
+/// 专用插件工作线程：独占插件实例并串行执行钩子；只通过 mpsc 与主循环交互。
+/// 钩子 panic 在 worker 内 catch_unwind；超时后主循环直接放弃等待并跳过该插件，
+/// 工作线程保持存活（不 TerminateThread、不 FreeLibrary），插件实例随通道关闭在退出时释放。
+fn run_worker(mut plugin: Box<dyn Plugin>, rx: mpsc::Receiver<WorkerCmd>) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            WorkerCmd::Config { cfg, reply } => {
+                let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    plugin.on_config(&cfg)
+                }))
+                .map_err(|e| panic_text(&e));
+                let enabled = plugin_call_enabled(&*plugin);
+                let _ = reply.send(ConfigOutcome { hook, enabled });
+            }
+            WorkerCmd::Session { ev, env, reply } => {
+                let out = worker_env_hook(&mut *plugin, &env, true, |p, e| p.on_session(ev, e));
+                let _ = reply.send(out);
+            }
+            WorkerCmd::OnStart { env, reply } => {
+                let out = worker_env_hook(&mut *plugin, &env, true, |p, e| p.on_start(e));
+                let _ = reply.send(out);
+            }
+            WorkerCmd::Tick { env, reply } => {
+                let out = worker_env_hook(&mut *plugin, &env, true, |p, e| p.on_tick(e));
+                let _ = reply.send(out);
+            }
+            WorkerCmd::OnExit { reason, reply } => {
+                let logs = Mutex::new(Vec::<String>::new());
+                let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    plugin.on_exit(&reason, &|s: &str| {
+                        logs.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(s.to_string());
+                    });
+                }))
+                .map_err(|e| panic_text(&e));
+                let logs = logs.into_inner().unwrap_or_else(|e| e.into_inner());
+                let _ = reply.send(ExitOutcome { hook, logs });
+            }
+        }
+    }
+}
+
+fn worker_env_hook<F>(
+    plugin: &mut dyn Plugin,
+    env: &WorkerEnv,
+    check_enabled: bool,
+    hook: F,
+) -> HookOutcome
+where
+    F: FnOnce(&mut dyn Plugin, &mut TickEnv<'_>),
+{
+    let enabled = if check_enabled {
+        Some(plugin_call_enabled(plugin))
+    } else {
+        None
+    };
+    if matches!(&enabled, Some(Ok(false)) | Some(Err(_))) {
+        return HookOutcome {
+            enabled,
+            hook: Ok(()),
+        };
+    }
+    let mut local = TickEnv {
+        snapshot: &env.snapshot,
+        log: &env.log,
+        app_dir: env.app_dir.as_path(),
+        session_active: env.session_active,
+        now: env.now,
+    };
+    let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(plugin, &mut local)))
+        .map_err(|e| panic_text(&e));
+    HookOutcome { enabled, hook }
+}
+
+struct PluginWorker {
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+    /// 钩子超时/工作线程异常后置位：跳过该插件的全部后续调度。
+    timed_out: bool,
+}
+
+/// 分发器：每个插件托管到专用工作线程，按 channel + recv_timeout 施加看门狗超时；
+/// 单插件故障（panic/超时）被隔离并计入状态，不阻塞其它健康插件。
 pub struct PluginHost {
-    plugins: Vec<Box<dyn Plugin>>,
+    workers: Vec<PluginWorker>,
     stats: Vec<PluginStat>,
     tick_seq: u64,
-    /// 治理事件（降频/degraded），由 main 取走写日志
+    /// 治理事件（降频/degraded/超时），由 main 取走写日志
     notices: Vec<String>,
     /// 上次落盘的 plugins JSON 快照串（未变化且目标文件存在时跳过写盘）
-    last_state_json: std::sync::Mutex<String>,
+    last_state_json: Mutex<String>,
+    hook_timeout: Duration,
+    exit_budget: Duration,
 }
 
 impl PluginHost {
     /// 由加载器组装（内置 build_all 已被 zip 化取代）
     pub fn with_plugins(plugins: Vec<Box<dyn Plugin>>) -> Self {
         let mut host = PluginHost {
-            plugins: Vec::new(),
+            workers: Vec::new(),
             stats: Vec::new(),
             tick_seq: 0,
             notices: Vec::new(),
-            last_state_json: std::sync::Mutex::new(String::new()),
+            last_state_json: Mutex::new(String::new()),
+            hook_timeout: HOOK_WATCHDOG_TIMEOUT,
+            exit_budget: ON_EXIT_TOTAL_BUDGET,
         };
         for p in plugins {
             if let Err(e) = host.push(p) {
@@ -151,15 +318,7 @@ impl PluginHost {
     }
 
     pub fn ids(&self) -> Vec<String> {
-        self.plugins
-            .iter()
-            .enumerate()
-            .map(|(i, p)| match plugin_call_id(&**p) {
-                Ok(id) => id.to_string(),
-                // 元数据方法 panic 时回退到 push 时保存的 id，避免再次穿透到调用方。
-                Err(_) => self.stats.get(i).map(|s| s.id.clone()).unwrap_or_default(),
-            })
-            .collect()
+        self.stats.iter().map(|s| s.id.clone()).collect()
     }
 
     /// 追加插件并按其自报 id/version/enabled 建运行状态。
@@ -169,8 +328,45 @@ impl PluginHost {
         let version = plugin_call_version(&*p)?;
         let enabled = plugin_call_enabled(&*p)?;
         let st = PluginStat::new(id, version, enabled);
+        let (tx, rx) = mpsc::channel();
+        let thread_name = format!("wbox-plugin-{}", id);
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || run_worker(p, rx))
+            .map_err(|e| format!("启动插件 {} 工作线程失败: {}", id, e))?;
         self.stats.push(st);
-        self.plugins.push(p);
+        self.workers.push(PluginWorker {
+            cmd_tx: tx,
+            timed_out: false,
+        });
+        Ok(())
+    }
+
+    /// 测试/嵌入场景可注入更小的看门狗与退出预算（生产默认 2s / 4s）。
+    pub fn with_timeouts(mut self, hook_timeout: Duration, exit_budget: Duration) -> Self {
+        self.hook_timeout = hook_timeout;
+        self.exit_budget = exit_budget;
+        self
+    }
+
+    /// 实验入口裁剪：只保留指定 id 的插件（未匹配 id 返回错误）。
+    pub fn retain_ids(&mut self, ids: &[String]) -> Result<(), String> {
+        let available: Vec<String> = self.stats.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            if !available.iter().any(|a| a == id) {
+                return Err(format!("未知插件 {}，可用: {:?}", id, available));
+            }
+        }
+        let old_workers = std::mem::take(&mut self.workers);
+        let old_stats = std::mem::take(&mut self.stats);
+        for (w, s) in old_workers.into_iter().zip(old_stats.into_iter()) {
+            if ids.iter().any(|id| id == &s.id) {
+                self.workers.push(w);
+                self.stats.push(s);
+            } else {
+                drop(w);
+            }
+        }
         Ok(())
     }
 
@@ -200,92 +396,253 @@ impl PluginHost {
         std::mem::take(&mut self.notices)
     }
 
-    pub fn get(&mut self, id: &str) -> Option<&mut Box<dyn Plugin>> {
-        let idx = self.plugins.iter().position(|p| {
-            matches!(plugin_call_id(&**p), Ok(pid) if pid == id)
-        })?;
-        self.plugins.get_mut(idx)
+    fn mark_timeout(&mut self, idx: usize, hook: &'static str, timeout: Duration) {
+        if let Some(w) = self.workers.get_mut(idx) {
+            w.timed_out = true;
+        }
+        let st = &mut self.stats[idx];
+        st.degraded = true;
+        st.error_count += 1;
+        st.last_error = format!(
+            "{} 钩子超时（>{:.2}s），已健康降级并跳过后续调度",
+            hook,
+            timeout.as_secs_f64()
+        );
+        st.last_error_at = now_epoch();
+        let msg = format!(
+            "插件 {} {} 超时（>{:.2}s），标记 degraded 并跳过后续调度",
+            st.id,
+            hook,
+            timeout.as_secs_f64()
+        );
+        self.notices.push(msg);
+    }
+
+    fn mark_worker_dead(&mut self, idx: usize, hook: &'static str, detail: &str) {
+        if let Some(w) = self.workers.get_mut(idx) {
+            w.timed_out = true;
+        }
+        let st = &mut self.stats[idx];
+        st.degraded = true;
+        record_error(st, hook, &format!("插件工作线程异常退出: {}", detail));
+        let msg = format!("插件 {} 工作线程异常退出，标记 degraded 并跳过后续调度", st.id);
+        self.notices.push(msg);
+    }
+
+    fn send_cmd(&mut self, idx: usize, cmd: WorkerCmd, hook: &'static str) -> bool {
+        match self.workers[idx].cmd_tx.send(cmd) {
+            Ok(()) => true,
+            Err(e) => {
+                self.mark_worker_dead(idx, hook, &e.to_string());
+                false
+            }
+        }
+    }
+
+    fn wait_outcome<T>(
+        &mut self,
+        idx: usize,
+        rx: &mpsc::Receiver<T>,
+        hook: &'static str,
+        timeout: Duration,
+    ) -> Option<T> {
+        match rx.recv_timeout(timeout) {
+            Ok(v) => Some(v),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.mark_timeout(idx, hook, timeout);
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.mark_worker_dead(idx, hook, "通道断开");
+                None
+            }
+        }
     }
 
     pub fn dispatch_config(&mut self, cfg: &Config) {
-        let (plugins, stats) = (&mut self.plugins, &mut self.stats);
-        for i in 0..plugins.len() {
-            let p = &mut plugins[i];
-            let st = &mut stats[i];
+        let cfg_arc = Arc::new(cfg.clone());
+        let timeout = self.hook_timeout;
+        for i in 0..self.workers.len() {
+            if self.workers[i].timed_out {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
             let t = Instant::now();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_config(cfg))) {
-                Ok(()) => {
-                    st.tick_fails = 0;
-                }
-                Err(e) => {
-                    record_error(st, "on_config", &panic_text(&e));
-                }
+            if !self.send_cmd(
+                i,
+                WorkerCmd::Config {
+                    cfg: Arc::clone(&cfg_arc),
+                    reply: tx,
+                },
+                "on_config",
+            ) {
+                continue;
             }
-            match plugin_call_enabled(&**p) {
-                Ok(v) => st.enabled = v,
-                Err(e) => {
-                    st.enabled = false;
-                    record_error(st, "enabled", &e);
-                }
-            }
+            let Some(out) = self.wait_outcome(i, &rx, "on_config", timeout) else {
+                continue;
+            };
             let cost = t.elapsed().as_secs_f64();
+            let st = &mut self.stats[i];
+            match out.hook {
+                Ok(()) => st.tick_fails = 0,
+                Err(msg) => record_error(st, "on_config", &msg),
+            }
+            match out.enabled {
+                Ok(v) => st.enabled = v,
+                Err(msg) => {
+                    st.enabled = false;
+                    record_error(st, "enabled", &msg);
+                }
+            }
             record_cost(st, "on_config", cost);
         }
     }
 
-    pub fn dispatch_session(&mut self, ev: SessionEvent, env: &mut TickEnv) {        let (plugins, stats) = (&mut self.plugins, &mut self.stats);
-        for i in 0..plugins.len() {
-            let p = &mut plugins[i];
-            let st = &mut stats[i];
-            if !enabled_or_record(&**p, st) {
+    pub fn dispatch_session(&mut self, ev: SessionEvent, env: &mut TickEnv) {
+        let hook_name = session_hook_name(ev);
+        if self.workers.iter().all(|w| w.timed_out) {
+            self.after_hooks();
+            return;
+        }
+        let wenv = Arc::new(WorkerEnv::from_tick_env(env));
+        let timeout = self.hook_timeout;
+        for i in 0..self.workers.len() {
+            if self.workers[i].timed_out {
                 continue;
             }
+            let (tx, rx) = mpsc::channel();
             let t = Instant::now();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_session(ev, env))) {
-                Ok(()) => {}
-                Err(e) => record_error(st, "on_session", &panic_text(&e)),
+            if !self.send_cmd(
+                i,
+                WorkerCmd::Session {
+                    ev,
+                    env: Arc::clone(&wenv),
+                    reply: tx,
+                },
+                hook_name,
+            ) {
+                continue;
             }
+            let Some(out) = self.wait_outcome(i, &rx, hook_name, timeout) else {
+                continue;
+            };
             let cost = t.elapsed().as_secs_f64();
-            record_cost(st, session_hook_name(ev), cost);
+            let st = &mut self.stats[i];
+            match out.enabled {
+                Some(Err(msg)) => {
+                    st.enabled = false;
+                    record_error(st, "enabled", &msg);
+                    continue;
+                }
+                Some(Ok(false)) => continue,
+                _ => {}
+            }
+            if let Err(msg) = out.hook {
+                record_error(st, hook_name, &msg);
+            }
+            record_cost(st, hook_name, cost);
         }
         self.after_hooks();
     }
 
     /// 守护启动钩子（对齐生产 on_start dispatch）
     pub fn dispatch_on_start(&mut self, env: &mut TickEnv) {
-        let (plugins, stats) = (&mut self.plugins, &mut self.stats);
-        for i in 0..plugins.len() {
-            let p = &mut plugins[i];
-            let st = &mut stats[i];
-            if !enabled_or_record(&**p, st) {
+        if self.workers.iter().all(|w| w.timed_out) {
+            self.after_hooks();
+            return;
+        }
+        let wenv = Arc::new(WorkerEnv::from_tick_env(env));
+        let timeout = self.hook_timeout;
+        for i in 0..self.workers.len() {
+            if self.workers[i].timed_out {
                 continue;
             }
+            let (tx, rx) = mpsc::channel();
             let t = Instant::now();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_start(env))) {
-                Ok(()) => {}
-                Err(e) => record_error(st, "on_start", &panic_text(&e)),
+            if !self.send_cmd(
+                i,
+                WorkerCmd::OnStart {
+                    env: Arc::clone(&wenv),
+                    reply: tx,
+                },
+                "on_start",
+            ) {
+                continue;
             }
+            let Some(out) = self.wait_outcome(i, &rx, "on_start", timeout) else {
+                continue;
+            };
             let cost = t.elapsed().as_secs_f64();
+            let st = &mut self.stats[i];
+            match out.enabled {
+                Some(Err(msg)) => {
+                    st.enabled = false;
+                    record_error(st, "enabled", &msg);
+                    continue;
+                }
+                Some(Ok(false)) => continue,
+                _ => {}
+            }
+            if let Err(msg) = out.hook {
+                record_error(st, "on_start", &msg);
+            }
             record_cost(st, "on_start", cost);
         }
         self.after_hooks();
     }
 
     /// 守护退出钩子（对齐生产 on_exit dispatch；契约：单插件 ≤2s）
+    /// 所有插件共享 exit_budget 总预算；卡死插件超时后直接放弃等待并记 degraded。
     pub fn dispatch_on_exit(&mut self, reason: &str, log: &dyn Fn(&str)) {
-        let (plugins, stats) = (&mut self.plugins, &mut self.stats);
-        for i in 0..plugins.len() {
-            let p = &mut plugins[i];
-            let st = &mut stats[i];
-            let t = Instant::now();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                p.on_exit(reason, log)
-            })) {
-                Ok(()) => {}
-                Err(e) => record_error(st, "on_exit", &panic_text(&e)),
+        let deadline = Instant::now() + self.exit_budget;
+        let reason_owned = reason.to_string();
+        let timeout = self.hook_timeout;
+        for i in 0..self.workers.len() {
+            if self.workers[i].timed_out {
+                continue;
             }
-            let cost = t.elapsed().as_secs_f64();
-            record_cost(st, "on_exit", cost);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let st = &self.stats[i];
+                self.notices.push(format!(
+                    "退出总预算（{:.2}s）已用尽，跳过插件 {} on_exit",
+                    self.exit_budget.as_secs_f64(),
+                    st.id
+                ));
+                break;
+            }
+            let wait = timeout.min(remaining);
+            let (tx, rx) = mpsc::channel();
+            let t = Instant::now();
+            if !self.send_cmd(
+                i,
+                WorkerCmd::OnExit {
+                    reason: reason_owned.clone(),
+                    reply: tx,
+                },
+                "on_exit",
+            ) {
+                continue;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(out) => {
+                    for line in &out.logs {
+                        log(line);
+                    }
+                    let cost = t.elapsed().as_secs_f64();
+                    let st = &mut self.stats[i];
+                    if let Err(msg) = out.hook {
+                        record_error(st, "on_exit", &msg);
+                    }
+                    record_cost(st, "on_exit", cost);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.mark_timeout(i, "on_exit", wait);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.mark_worker_dead(i, "on_exit", "通道断开");
+                }
+            }
         }
         self.after_hooks();
     }
@@ -293,38 +650,71 @@ impl PluginHost {
     pub fn dispatch_tick(&mut self, env: &mut TickEnv) {
         self.tick_seq += 1;
         let seq = self.tick_seq;
-        let (plugins, stats, notices) = (&mut self.plugins, &mut self.stats, &mut self.notices);
-        for i in 0..plugins.len() {
-            let p = &mut plugins[i];
-            let st = &mut stats[i];
-            if !enabled_or_record(&**p, st) {
+        if self.workers.iter().all(|w| w.timed_out) {
+            self.after_hooks();
+            return;
+        }
+        let wenv = Arc::new(WorkerEnv::from_tick_env(env));
+        let timeout = self.hook_timeout;
+        for i in 0..self.workers.len() {
+            if self.workers[i].timed_out {
                 continue;
             }
             // 降频：连败后每 TICK_SKIP_ROUNDS 轮才试一次
-            if st.tick_fails >= TICK_FAIL_DEGRADE && seq % TICK_SKIP_ROUNDS != 0 {
-                st.tick_skipped += 1;
+            if self.stats[i].tick_fails >= TICK_FAIL_DEGRADE && seq % TICK_SKIP_ROUNDS != 0 {
+                self.stats[i].tick_skipped += 1;
                 continue;
             }
+            let (tx, rx) = mpsc::channel();
             let t = Instant::now();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.on_tick(env))) {
-                Ok(()) => {
-                    st.ticks += 1;
-                    st.tick_fails = 0;
+            if !self.send_cmd(
+                i,
+                WorkerCmd::Tick {
+                    env: Arc::clone(&wenv),
+                    reply: tx,
+                },
+                "on_tick",
+            ) {
+                continue;
+            }
+            let Some(out) = self.wait_outcome(i, &rx, "on_tick", timeout) else {
+                continue;
+            };
+            let cost = t.elapsed().as_secs_f64();
+            let mut degrade_notice: Option<String> = None;
+            {
+                let st = &mut self.stats[i];
+                match out.enabled {
+                    Some(Err(msg)) => {
+                        st.enabled = false;
+                        record_error(st, "enabled", &msg);
+                        continue;
+                    }
+                    Some(Ok(false)) => continue,
+                    _ => {}
                 }
-                Err(e) => {
-                    st.ticks += 1;
-                    st.tick_fails += 1;
-                    record_error(st, "on_tick", &panic_text(&e));
-                    if st.tick_fails == TICK_FAIL_DEGRADE {
-                        notices.push(format!(
-                            "插件 {} on_tick 连续失败 {} 次，降频为每 {} 轮一次",
-                            st.id, st.tick_fails, TICK_SKIP_ROUNDS
-                        ));
+                match out.hook {
+                    Ok(()) => {
+                        st.ticks += 1;
+                        st.tick_fails = 0;
+                    }
+                    Err(msg) => {
+                        st.ticks += 1;
+                        st.tick_fails += 1;
+                        record_error(st, "on_tick", &msg);
+                        if st.tick_fails == TICK_FAIL_DEGRADE {
+                            degrade_notice = Some(format!(
+                                "插件 {} on_tick 连续失败 {} 次，降频为每 {} 轮一次",
+                                st.id, st.tick_fails, TICK_SKIP_ROUNDS
+                            ));
+                        }
                     }
                 }
+                record_cost(st, "on_tick", cost);
             }
-            let cost = t.elapsed().as_secs_f64();
-            record_cost(st, "on_tick", cost);
+            if let Some(n) = degrade_notice {
+                self.notices.push(n);
+            }
         }
         self.after_hooks();
     }
@@ -412,18 +802,6 @@ fn plugin_call_enabled(p: &dyn Plugin) -> Result<bool, String> {
         .map_err(|e| format!("enabled() panic: {}", panic_text(&e)))
 }
 
-/// dispatch 前的 enabled() 守卫：panic 只记错误并按禁用处理，不穿透。
-fn enabled_or_record(p: &dyn Plugin, st: &mut PluginStat) -> bool {
-    match plugin_call_enabled(p) {
-        Ok(v) => v,
-        Err(e) => {
-            st.enabled = false;
-            record_error(st, "enabled", &e);
-            false
-        }
-    }
-}
-
 fn session_hook_name(ev: SessionEvent) -> &'static str {
     match ev {
         SessionEvent::Start => "on_session_start",
@@ -466,8 +844,8 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
 
     /// 会 panic 的假插件：验证 panic 不穿透 dispatch
     struct BoomPlugin {
@@ -561,13 +939,9 @@ mod tests {
 
     #[test]
     fn panic_in_tick_is_isolated_and_counted() {
-        let mut host = PluginHost {
-            plugins: vec![Box::new(BoomPlugin { ticks: Cell::new(0) })],
-            stats: vec![PluginStat::new("boom", "1.0.0", true)],
-            tick_seq: 0,
-            notices: Vec::new(),
-            last_state_json: std::sync::Mutex::new(String::new()),
-        };
+        let mut host = PluginHost::with_plugins(vec![Box::new(BoomPlugin {
+            ticks: Cell::new(0),
+        })]);
         let snap = ProcSnapshot { entries: Vec::new() };
         let dir = std::env::temp_dir().join("wbox-rs-test-plugin-governance");
         std::fs::create_dir_all(&dir).unwrap();
@@ -640,6 +1014,264 @@ mod tests {
         );
         assert!(host.stats[0].last_error.contains("enabled() panic"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn release_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        let (m, c) = &**gate;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        c.notify_all();
+    }
+
+    fn wait_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        let (m, c) = &**gate;
+        let mut open = m.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = c.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    struct BlockingTickPlugin {
+        calls: Arc<AtomicUsize>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Plugin for BlockingTickPlugin {
+        fn id(&self) -> &'static str {
+            "blocking_tick"
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn on_config(&mut self, _cfg: &Config) {}
+        fn on_session(&mut self, _ev: SessionEvent, _env: &mut TickEnv) {}
+        fn on_tick(&mut self, _env: &mut TickEnv) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            wait_gate(&self.gate);
+        }
+    }
+
+    struct HealthyTickPlugin {
+        ticks: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for HealthyTickPlugin {
+        fn id(&self) -> &'static str {
+            "healthy_tick"
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn on_config(&mut self, _cfg: &Config) {}
+        fn on_session(&mut self, _ev: SessionEvent, _env: &mut TickEnv) {}
+        fn on_tick(&mut self, _env: &mut TickEnv) {
+            self.ticks.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct BlockingExitPlugin {
+        entered: Arc<AtomicUsize>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Plugin for BlockingExitPlugin {
+        fn id(&self) -> &'static str {
+            "blocking_exit"
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn on_config(&mut self, _cfg: &Config) {}
+        fn on_session(&mut self, _ev: SessionEvent, _env: &mut TickEnv) {}
+        fn on_tick(&mut self, _env: &mut TickEnv) {}
+        fn on_exit(&mut self, _reason: &str, _log: &dyn Fn(&str)) {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            wait_gate(&self.gate);
+        }
+    }
+
+    struct HealthyExitPlugin {
+        msg: &'static str,
+    }
+
+    impl Plugin for HealthyExitPlugin {
+        fn id(&self) -> &'static str {
+            "healthy_exit"
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn on_config(&mut self, _cfg: &Config) {}
+        fn on_session(&mut self, _ev: SessionEvent, _env: &mut TickEnv) {}
+        fn on_tick(&mut self, _env: &mut TickEnv) {}
+        fn on_exit(&mut self, _reason: &str, log: &dyn Fn(&str)) {
+            log(self.msg);
+        }
+    }
+
+    /// 阻塞 Mock 插件单测 1：on_tick 阻塞时 dispatch_tick 按超时阈值返回；
+    /// 超时插件降级并跳过后续调度；其它健康插件继续正常 tick（不 TerminateThread）。
+    #[test]
+    fn blocking_on_tick_times_out_degrades_skips_and_healthy_plugin_keeps_ticking() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let healthy_ticks = Arc::new(AtomicUsize::new(0));
+        let mut host = PluginHost::with_plugins(vec![
+            Box::new(BlockingTickPlugin {
+                calls: Arc::clone(&calls),
+                gate: Arc::clone(&gate),
+            }),
+            Box::new(HealthyTickPlugin {
+                ticks: Arc::clone(&healthy_ticks),
+            }),
+        ])
+        .with_timeouts(Duration::from_millis(80), Duration::from_millis(250));
+        let snap = ProcSnapshot { entries: Vec::new() };
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-rs-test-plugin-block-tick-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = EventLog::new(&dir);
+        let mut env = env_for(&snap, &log, &dir);
+
+        let t = Instant::now();
+        host.dispatch_tick(&mut env);
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(600),
+            "dispatch_tick 应按 80ms 超时阈值及时返回，实测 {:?}",
+            elapsed
+        );
+        assert!(host.stats[0].degraded, "超时插件必须标记 degraded");
+        assert!(
+            host.stats[0].last_error.contains("on_tick 钩子超时")
+                && host.stats[0].last_error.contains("跳过后续调度"),
+            "last_error={}",
+            host.stats[0].last_error
+        );
+        assert_eq!(
+            healthy_ticks.load(Ordering::SeqCst),
+            1,
+            "其它健康插件必须继续正常 tick"
+        );
+        assert!(!host.stats[1].degraded);
+        assert_eq!(host.health().2, 1, "health 必须上报 degraded 插件数");
+        assert!(
+            host.drain_notices()
+                .iter()
+                .any(|n| n.contains("超时") && n.contains("跳过后续调度")),
+            "超时降级必须有显著治理告警"
+        );
+
+        let t2 = Instant::now();
+        host.dispatch_tick(&mut env);
+        assert!(
+            t2.elapsed() < Duration::from_millis(300),
+            "后续 tick 必须跳过已超时插件，不能再次等待 {:?}",
+            t2.elapsed()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "超时插件后续调度必须跳过（不再调用其 on_tick）"
+        );
+        assert_eq!(healthy_ticks.load(Ordering::SeqCst), 2);
+        assert!(!host.stats[0].last_error.is_empty());
+
+        // 放行 worker 线程，避免残留阻塞线程；host drop 会关闭通道让线程退出。
+        release_gate(&gate);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 阻塞 Mock 插件单测 2a：on_exit 阻塞按单钩子超时返回，其它健康插件仍可完成退出日志。
+    #[test]
+    fn blocking_on_exit_times_out_and_healthy_plugin_still_runs() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut host = PluginHost::with_plugins(vec![
+            Box::new(BlockingExitPlugin {
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            }),
+            Box::new(HealthyExitPlugin {
+                msg: "healthy-exit-log",
+            }),
+        ])
+        .with_timeouts(Duration::from_millis(120), Duration::from_millis(800));
+        let logs_cb = Arc::clone(&logs);
+        let t = Instant::now();
+        host.dispatch_on_exit("test", &|s| {
+            logs_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(s.to_string());
+        });
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(90) && elapsed < Duration::from_millis(700),
+            "on_exit 阻塞必须在预算内返回，实测 {:?}",
+            elapsed
+        );
+        assert!(host.stats[0].degraded);
+        assert!(
+            host.stats[0].last_error.contains("on_exit 钩子超时"),
+            "last_error={}",
+            host.stats[0].last_error
+        );
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+        assert!(
+            logs.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|l| l == "healthy-exit-log"),
+            "超时插件后健康插件仍应执行 on_exit 并回放日志"
+        );
+        release_gate(&gate);
+        drop(host);
+    }
+
+    /// 阻塞 Mock 插件单测 2b：on_exit 总预算独立于单钩子超时；连续卡死插件也不会拖死退出。
+    #[test]
+    fn blocking_on_exit_respects_total_budget_not_hook_timeout() {
+        let gate1 = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered1 = Arc::new(AtomicUsize::new(0));
+        let entered2 = Arc::new(AtomicUsize::new(0));
+        let mut host = PluginHost::with_plugins(vec![
+            Box::new(BlockingExitPlugin {
+                entered: Arc::clone(&entered1),
+                gate: Arc::clone(&gate1),
+            }),
+            Box::new(BlockingExitPlugin {
+                entered: Arc::clone(&entered2),
+                gate: Arc::clone(&gate2),
+            }),
+        ])
+        .with_timeouts(Duration::from_secs(5), Duration::from_millis(150));
+        let t = Instant::now();
+        host.dispatch_on_exit("test", &|_| {});
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "退出总预算 150ms 必须压过 5s 单钩子超时，实测 {:?}",
+            elapsed
+        );
+        assert!(host.stats[0].degraded);
+        assert!(host.stats[0].last_error.contains("on_exit 钩子超时"));
+        assert_eq!(entered1.load(Ordering::SeqCst), 1);
+        assert!(
+            host.notices
+                .iter()
+                .any(|n| n.contains("超时") || n.contains("退出总预算")),
+            "notices={:?}",
+            host.notices
+        );
+        release_gate(&gate1);
+        release_gate(&gate2);
+        drop(host);
     }
 
 }

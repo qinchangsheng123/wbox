@@ -19,7 +19,7 @@
 - `crates/wbox-core/src/host_api.rs`：ABI v3 纯契约面 `HostApi` / `HostHandle` 与平台无关值类型/窗口常量（零 `windows` 依赖、零 `unsafe`）；所有插件系统能力必须经该回调执行。
 - 守护组合根与调度（P5 已从 `src/main.rs` 拆为职责模块，均在 `src/*.rs`，不新增 crate）：
   - `src/main.rs`：入口与子命令分发。
-  - `src/daemon.rs`：守护主循环、500ms 配置热加载、会话状态机、运行期会话令牌生命周期与退出清理。
+  - `src/daemon.rs`：守护主循环、500ms 配置热加载、会话状态机、运行期会话令牌生命周期、插件看门狗告警落日志与退出清理。
   - `src/commands.rs`：命名管道命令分发 `dispatch_daemon_json`、令牌鉴权策略、`plugin_list` 元数据/缓存构造。
   - `src/selfcheck.rs` / `src/cli.rs` / `src/crash_hook.rs`：自检与探测超时、CLI 子命令、C19 崩溃日志钩子。
   `src/main.rs`/`src/daemon.rs` 是组合根，不得把核心规则下沉为业务面板私有逻辑。
@@ -42,7 +42,7 @@
   - `crates/plugin-popup`（id `popup`）
   - `crates/plugin-shutdown-bin`（id `shutdown_bin`）
 - `crates/wbox-core/src/abi.rs`：ABI v3 契约（`ABI_VERSION = 3`、`export_plugin!` 三导出符号 `wbox_abi_version` / `wbox_plugin_new` / `wbox_plugin_drop`；旧 ABI v2 由加载器明确拒绝）。
-- `crates/wbox-core/src/plugin.rs`：`Plugin` trait（含 `bind_host(HostHandle)`）、`TickEnv`、`SessionEvent`、`PluginHost` 分发治理与 `PluginStat` 状态统计。
+- `crates/wbox-core/src/plugin.rs`：`Plugin` trait（含 `bind_host(HostHandle)`）、`TickEnv`、`SessionEvent`、`PluginHost` 分发治理与 `PluginStat` 状态统计。每个插件实例托管到专用工作线程，通过 mpsc + `recv_timeout` 施加看门狗超时（见 §3.4）。
 
 插件层允许依赖：ABI v3 契约面 `wbox_core::{abi, plugin, config, events, procs, host_api}`；`Cargo.toml` 固定 `wbox-core = { path = "../wbox-core", default-features = false }`。插件层禁止：`wbox_core::platform::*`、直接 `use windows::` 或 `std::os::windows`、源码中的 `unsafe {}` 块、直接读写 `config.json`、引用核心内部规则模块（`gates`、`config_schema`、`game_lib`、`linkage`/`plugin_versions` 等）、引入未受控的根路径平台别名。宿主加载器在 `on_config`/`on_tick` 前注入 `Arc::new(RealHostApi)`。
 
@@ -147,6 +147,13 @@
 - 配置扩展键（如 `instance_key`、`log_max_kb`）不得加入 `Config` 结构体；只读查询统一走 `wbox_core::config` 的只读扩展键函数（`read_config_extension_str`、`read_config_extension_u64`、`instance_key_from_file`、`log_max_kb_from_file`）。
 - 插件加载、清单校验、公钥指纹绑定与 `minisign` 验签流程（`src/plugins_loader.rs`、`src/plugin_sign.rs`、`src/installer.rs`）不可擅改；不得以兼容或调试为名跳过校验。
 - `wbox-core` 的 feature flag（`platform`、`wmi`、`ace-service`、`sysinfo-procs`、`game-lib`、`gpu`）只影响模块编入，不得影响 `Config`/`Plugin`/`TickEnv`/`ProcSnapshot` 布局；`platform` 开启可选 `windows` 依赖并编译 `platform/**`，插件必须以 `default-features = false` 编译。
+
+### 3.4 插件看门狗机制（P4）
+
+- `PluginHost::push` 为每个插件启动专用工作线程（`wbox-plugin-<id>`），插件实例独占在线程内；`dispatch_config`/`dispatch_session`/`dispatch_on_start`/`dispatch_tick`/`dispatch_on_exit` 经 mpsc 发送 owned 环境（`WorkerEnv`：快照深拷贝一次共享 Arc、EventLog clone、app_dir PathBuf、会话位、now）并由主线程 `recv_timeout` 等待结果。
+- 默认看门狗：单钩子 `HOOK_WATCHDOG_TIMEOUT = 2s`，退出阶段所有插件共享 `ON_EXIT_TOTAL_BUDGET = 4s`；测试可用 `PluginHost::with_timeouts` 注入小阈值。超时后主线程立即返回、标记该插件 `degraded`、`last_error` 记录超时并置 `timed_out` 跳过后续全部调度；其它健康插件继续正常执行。
+- 治理事件（超时/degraded/降频/工作线程异常）进入 `notices`，由 `daemon.rs::log_host_notices` 以「告警：」写入 `guard_rs.log` 并在 `plugins_state.json`/`status` 中体现 degraded/errors。
+- 红线：禁止 `TerminateThread`、禁止 `FreeLibrary`/卸载插件 DLL；超时工作线程保持存活、通道关闭前不释放插件实例，插件 DLL 由宿主进程生命周期保活，避免 `0xC0000005`。`Plugin` trait 签名、`HostApi`、`Config`/`TickEnv` 布局保持不变。
 
 ## 4. 给后续 AI 的硬性要求
 
