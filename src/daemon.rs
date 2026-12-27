@@ -103,6 +103,28 @@ pub(crate) fn cmd_run() -> Result<(), String> {
     };
     stage(1, "config+mutex+pidfile", t_boot, &log);
 
+    // P3：每会话随机令牌，写入按 instance_key/pipe_name 隔离且 ACL 收紧的运行期文件；
+    // Drop 时清理。令牌本身不写任何日志。
+    let auth_token = pipe::generate_auth_token();
+    let _token_guard = match pipe::AuthTokenFile::create(
+        &app_dir_run,
+        &inst_key,
+        &cfg.pipe_name,
+        &auth_token,
+    ) {
+        Ok(g) => {
+            log.write("auth", "会话令牌文件已就绪（同用户受控可读）");
+            Some(g)
+        }
+        Err(e) => {
+            log.write(
+                "auth",
+                &format!("严重：会话令牌文件创建失败，写/控制命令将返回 AUTH_REQUIRED: {}", e),
+            );
+            None
+        }
+    };
+
     let log_beat = log.clone();
     // 运行时快照（设置页「进程事件 / 插件健康」经 status 请求读取）
     let wmi_health = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -130,11 +152,13 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                 })
                 .to_string()
             };
-        let ctx = DaemonCtx::new(
+        let mut ctx = DaemonCtx::new(
             app_dir_run.clone(),
             cfg_path.to_path_buf(),
             std::sync::Arc::clone(&config_refresh),
+            auth_token.clone(),
         );
+        ctx.log = log.clone();
         pipe::serve_forever_with(
             &cfg.pipe_name,
             move |text| {

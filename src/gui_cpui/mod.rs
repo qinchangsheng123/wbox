@@ -526,8 +526,14 @@ impl CPApp {
             }
             Err(e) => {
                 eprintln!("[gui] 读取插件列表失败: {}", e);
+                let auth_failed = is_auth_error_text(&e);
+                if self.plugins.is_empty() || auth_failed {
+                    self.plugins_error = Some(e.clone());
+                    if auth_failed {
+                        self.notify(&format!("读取插件列表失败：{}", e));
+                    }
+                }
                 if self.plugins.is_empty() {
-                    self.plugins_error = Some(e);
                     self.plugins_loaded = false;
                 } else {
                     // 保留上一次成功列表（只读缓存），恢复连接后由在线转换触发刷新
@@ -1029,7 +1035,7 @@ impl App for CPApp {
 
         // 一次性提示：底部通栏深色条，3 秒消失（必须给 overlay 设 w_fill + 显式画布宽，避免 FIT 塌缩成 0px）
         if let Some((msg, t)) = self.notice.clone() {
-            if t.elapsed() > Duration::from_secs(3) {
+            if t.elapsed() > notice_ttl(&msg) {
                 self.notice = None;
             } else {
                 let clean = sanitize_notice(&msg);
@@ -1074,6 +1080,20 @@ fn close_action(cfg: &store::Snapshot) -> CloseAction {
 /// 单行清理提示文本：把换行/制表符折叠为空格，防止底部通栏条绘制错位
 fn sanitize_notice(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 鉴权失败（带 AUTH_REQUIRED/AUTH_INVALID 错误码）必须显式展示，不静默吞掉。
+fn is_auth_error_text(msg: &str) -> bool {
+    msg.contains("AUTH_REQUIRED") || msg.contains("AUTH_INVALID")
+}
+
+/// 提示条展示时长：鉴权/失败类错误延长到 8 秒，避免用户还没看清就消失。
+fn notice_ttl(msg: &str) -> Duration {
+    if is_auth_error_text(msg) || msg.contains("失败") {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(3)
+    }
 }
 
 #[cfg(test)]
@@ -1244,6 +1264,24 @@ mod tests {
         assert!(!msg2.contains("还没有安装任何插件"), "连接失败不得误报未安装");
         assert!(sub2.contains("自动刷新"), "sub={sub2}");
     }
+
+    #[test]
+    fn auth_error_helpers_surface_explicit_code_and_extend_ttl() {
+        assert!(is_auth_error_text("设置写入失败：AUTH_REQUIRED：需要会话令牌"));
+        assert!(is_auth_error_text("AUTH_INVALID：令牌无效"));
+        assert!(!is_auth_error_text("普通写入失败"));
+        assert_eq!(
+            notice_ttl("AUTH_REQUIRED：需要会话令牌"),
+            Duration::from_secs(8),
+            "鉴权错误提示必须延长展示，不得一闪而过"
+        );
+        assert_eq!(notice_ttl("设置写入失败：磁盘只读"), Duration::from_secs(8));
+        assert_eq!(notice_ttl("已保存"), Duration::from_secs(3));
+        let clean = sanitize_notice("AUTH_REQUIRED：\n需要会话令牌\t请重试");
+        assert_eq!(clean, "AUTH_REQUIRED： 需要会话令牌 请重试");
+        assert!(clean.starts_with("AUTH_REQUIRED"), "错误码必须保留在提示开头");
+    }
+
     #[test]
     fn settings_sub_titles_and_back_hierarchy_are_stable() {
         assert_eq!(SettingsSub::Home.title(), "设置");
@@ -1253,5 +1291,4 @@ mod tests {
         assert_eq!(Page::Settings(SettingsSub::About).settings_sub(), Some(SettingsSub::About));
         assert_eq!(Page::List.settings_sub(), None);
     }
-
 }

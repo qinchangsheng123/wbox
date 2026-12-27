@@ -381,6 +381,36 @@ pub fn manifests(app_dir: &Path) -> Vec<serde_json::Value> {
     zips.iter().filter_map(|p| zip_manifest_value(p)).collect()
 }
 
+/// 插件清单缓存指纹：已解析插件目录下所有 zip 的文件名/大小/mtime 排序拼接，
+/// 并纳入 plugins_reload.flag 存在性；安装/卸载/热重载/配置变更后键必变。
+pub fn plugin_list_fingerprint(app_dir: &Path) -> String {
+    use std::time::UNIX_EPOCH;
+    let dir = plugins_dir_for(app_dir);
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "zip").unwrap_or(false) {
+                let meta = std::fs::metadata(&p).ok();
+                let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mt = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                parts.push(format!("{}:{}:{}", name, len, mt));
+            }
+        }
+    }
+    parts.sort();
+    let reload = app_dir.join("plugins_reload.flag").exists();
+    format!("reload={};{}", reload, parts.join("|"))
+}
+
 fn epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

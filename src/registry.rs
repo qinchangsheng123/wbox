@@ -294,11 +294,7 @@ pub fn load_for_panel(
     match crate::pipe::client_json(pipe_name, &serde_json::json!({"cmd": "plugin_list"})) {
         Ok(reply) => {
             if reply.get("ok").and_then(Value::as_bool) == Some(false) {
-                let msg = reply
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("守护命令执行失败");
-                return Err(msg.to_string());
+                return Err(crate::pipe::reply_error_message(&reply));
             }
             parse_plugin_list_reply(reply)
         }
@@ -587,6 +583,37 @@ mod tests {
         let err = load_for_panel(&pipe, &dir, &cfg_path)
             .expect_err("非法响应必须严格报错，不得回退本地清单");
         assert!(err.contains("读取插件列表失败"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_for_panel_auth_error_includes_code_and_does_not_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "wbox-reg-panel-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        make_zip(
+            &plugins.join("local-1.0.0.zip"),
+            &[("plugin.json", br#"{"id":"local","version":"1.0.0"}"#)],
+        );
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        let pipe = unique_pipe("panel-auth");
+        crate::pipe::serve_forever_with(&pipe, |_| {}, |_text| {
+            r#"{"ok":false,"code":"AUTH_REQUIRED","error":"该读取需要会话令牌"}"#.to_string()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let err = load_for_panel(&pipe, &dir, &cfg_path)
+            .expect_err("鉴权失败必须显式报错，不得静默回退离线清单");
+        assert!(err.contains("AUTH_REQUIRED"), "{}", err);
+        assert!(err.contains("需要会话令牌"), "{}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

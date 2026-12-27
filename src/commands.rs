@@ -1,7 +1,8 @@
 // 守护侧命名管道命令分发与插件元数据组合根（从 main.rs 拆出，P5）。
 // 鉴权策略与 plugin_list 缓存也在本模块集中实现。
 
-use wbox_core::{config, config_schema};
+use wbox_core::platform::daemon::{AUTH_FIELD, AUTH_INVALID, AUTH_REQUIRED};
+use wbox_core::{config, config_schema, events};
 use crate::{guardctl, plugins_loader, registry};
 
 /// 守护侧命名管道命令上下文（入口与面板通过命令交互的共享状态）。
@@ -9,6 +10,12 @@ pub(crate) struct DaemonCtx {
     pub(crate) app_dir: std::path::PathBuf,
     pub(crate) cfg_path: std::path::PathBuf,
     pub(crate) config_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 本守护会话随机令牌（启动时生成，校验写/控制命令）。
+    pub(crate) auth_token: String,
+    /// 守护日志：鉴权失败等安全事件写 EventLog。
+    pub(crate) log: events::EventLog,
+    /// plugin_list 响应缓存：按 config.json mtime/len + 插件目录指纹 + reload flag 失效。
+    pub(crate) plugin_cache: std::sync::Arc<std::sync::Mutex<PluginListCache>>,
 }
 
 impl DaemonCtx {
@@ -16,9 +23,26 @@ impl DaemonCtx {
         app_dir: std::path::PathBuf,
         cfg_path: std::path::PathBuf,
         config_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        auth_token: String,
     ) -> Self {
-        DaemonCtx { app_dir, cfg_path, config_refresh }
+        let log = events::EventLog::new(&app_dir);
+        DaemonCtx {
+            app_dir,
+            cfg_path,
+            config_refresh,
+            auth_token,
+            log,
+            plugin_cache: std::sync::Arc::new(std::sync::Mutex::new(PluginListCache::default())),
+        }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct PluginListCache {
+    key: String,
+    reply: Option<serde_json::Value>,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
 }
 
 fn parse_patch_items(
@@ -105,6 +129,81 @@ pub(crate) fn build_plugin_metadata(
     Ok(metas)
 }
 
+/// 写/控制高危命令必须携带本会话令牌；四个只读探活/读取命令保持无令牌可用。
+pub(crate) fn command_requires_auth(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "config_patch"
+            | "guard_autostart_set"
+            | "guard_stop"
+            | "diag_export"
+            | "plugin_confirm"
+            | "plugin_install"
+            | "plugin_uninstall"
+    )
+}
+
+fn token_matches(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn auth_failure(ctx: &DaemonCtx, cmd: &str, reply: serde_json::Value, log_detail: &str) -> serde_json::Value {
+    ctx.log
+        .write("auth", &format!("拒绝命令 {}：{}", cmd, log_detail));
+    reply
+}
+
+/// plugin_list 缓存键：配置 mtime/len + 插件目录指纹（zip 元数据 + reload flag 状态）。
+pub(crate) fn plugin_list_cache_key(app_dir: &std::path::Path, cfg_path: &std::path::Path) -> String {
+    use std::time::UNIX_EPOCH;
+    let cfg_stamp = std::fs::metadata(cfg_path)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{}", m.len(), mt)
+        })
+        .unwrap_or_else(|| "missing".to_string());
+    format!(
+        "cfg={};plugins={}",
+        cfg_stamp,
+        plugins_loader::plugin_list_fingerprint(app_dir)
+    )
+}
+
+fn plugin_list_cached(ctx: &DaemonCtx) -> Result<serde_json::Value, String> {
+    let key = plugin_list_cache_key(&ctx.app_dir, &ctx.cfg_path);
+    let mut cache = ctx
+        .plugin_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.key == key {
+        if let Some(reply) = cache.reply.clone() {
+            cache.hits += 1;
+            return Ok(reply);
+        }
+    }
+    let plugins = build_plugin_metadata(&ctx.app_dir, &ctx.cfg_path)?;
+    let reply = serde_json::json!({"ok": true, "plugins": plugins});
+    cache.key = key;
+    cache.reply = Some(reply.clone());
+    cache.misses += 1;
+    Ok(reply)
+}
+
 pub(crate) fn dispatch_daemon_json(
     ctx: &DaemonCtx,
     req: &serde_json::Value,
@@ -113,6 +212,35 @@ pub(crate) fn dispatch_daemon_json(
         .get("cmd")
         .and_then(|x| x.as_str())
         .ok_or_else(|| "请求缺少 cmd 字段".to_string())?;
+    if command_requires_auth(cmd) {
+        match req.get(AUTH_FIELD).and_then(|v| v.as_str()) {
+            Some(provided) if token_matches(provided, &ctx.auth_token) => {}
+            Some(_) => {
+                return Ok(auth_failure(
+                    ctx,
+                    cmd,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": AUTH_INVALID,
+                        "error": "会话令牌无效或已过期，请重新打开面板并确认守护令牌可读后重试"
+                    }),
+                    "会话令牌无效",
+                ));
+            }
+            None => {
+                return Ok(auth_failure(
+                    ctx,
+                    cmd,
+                    serde_json::json!({
+                        "ok": false,
+                        "code": AUTH_REQUIRED,
+                        "error": "该写/控制命令需要守护会话令牌，请通过受信客户端或面板重试"
+                    }),
+                    "缺少会话令牌",
+                ));
+            }
+        }
+    }
     match cmd {
         "config_get" => {
             let (config, issues) = handle_config_get(&ctx.cfg_path)?;
@@ -159,8 +287,7 @@ pub(crate) fn dispatch_daemon_json(
             Ok(serde_json::json!({"ok": true, "path": path}))
         }
         "plugin_list" => {
-            let plugins = build_plugin_metadata(&ctx.app_dir, &ctx.cfg_path)?;
-            Ok(serde_json::json!({"ok": true, "plugins": plugins}))
+            plugin_list_cached(ctx)
         }
         "plugin_confirm" => {
             let zip = req
@@ -202,10 +329,16 @@ mod tests {
         cfg_path: std::path::PathBuf,
         refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> DaemonCtx {
-        DaemonCtx::new(dir, cfg_path, refresh)
+        DaemonCtx::new(dir, cfg_path, refresh, "test-session-token".to_string())
     }
 
-    fn call(ctx: &DaemonCtx, req: serde_json::Value) -> Result<serde_json::Value, String> {
+    /// 旧用例统一走自动携带合法令牌的调用辅助；鉴权失败用例直接用 dispatch_daemon_json。
+    fn call(ctx: &DaemonCtx, mut req: serde_json::Value) -> Result<serde_json::Value, String> {
+        if req.get("auth").is_none() {
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("auth".to_string(), json!(ctx.auth_token));
+            }
+        }
         dispatch_daemon_json(ctx, &req)
     }
 
@@ -493,5 +626,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn auth_required_for_control_commands_logged_and_readonly_commands_stay_open() {
+        let dir = temp_cfg_dir("auth-policy");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"ui_theme":"dark"}"#).unwrap();
+        let ctx = test_ctx(
+            dir.clone(),
+            cfg_path.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
 
+        // 缺令牌：写命令拒绝、显式 AUTH_REQUIRED、日志留痕、配置不变
+        let missing = dispatch_daemon_json(
+            &ctx,
+            &json!({"cmd": "config_patch", "items": [{"path": ["ui_theme"], "value": "light"}]}),
+        )
+        .expect("鉴权失败应返回结构化响应");
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["code"], "AUTH_REQUIRED");
+        assert!(
+            missing["error"].as_str().unwrap_or("").contains("会话令牌"),
+            "{}",
+            missing
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            r#"{"ui_theme":"dark"}"#,
+            "未授权写命令不得修改配置"
+        );
+        let log = std::fs::read_to_string(dir.join("guard_rs.log")).unwrap_or_default();
+        assert!(log.contains("auth") && log.contains("缺少会话令牌"), "{}", log);
+
+        // 错令牌：显式 AUTH_INVALID 且同样不生效、记日志
+        let wrong = dispatch_daemon_json(
+            &ctx,
+            &json!({
+                "cmd": "config_patch",
+                "auth": "wrong-token",
+                "items": [{"path": ["ui_theme"], "value": "light"}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(wrong["ok"], false);
+        assert_eq!(wrong["code"], "AUTH_INVALID");
+        let log = std::fs::read_to_string(dir.join("guard_rs.log")).unwrap_or_default();
+        assert!(log.contains("令牌无效"), "{}", log);
+
+        // 只读命令无需令牌
+        let got = dispatch_daemon_json(&ctx, &json!({"cmd": "config_get"})).unwrap();
+        assert_eq!(got["ok"], true);
+        let listed = dispatch_daemon_json(&ctx, &json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(listed["ok"], true);
+
+        // 正确令牌通过并落盘
+        let ok = call(
+            &ctx,
+            json!({"cmd": "config_patch", "items": [{"path": ["ui_theme"], "value": "light"}]}),
+        )
+        .unwrap();
+        assert_eq!(ok["ok"], true);
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk["ui_theme"], "light");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_list_cache_hits_and_invalidates_on_config_plugin_and_reload_changes() {
+        let dir = temp_cfg_dir("plugin-cache");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"desktop_hud_enabled":true}"#).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let manifest =
+            br#"{"id":"demo","version":"1.0.0","entry":"x.dll","toggle":["desktop_hud_enabled"]}"#;
+        make_test_zip(&dir.join("plugins").join("demo.zip"), &[("plugin.json", manifest)]);
+        let ctx = test_ctx(
+            dir.clone(),
+            cfg_path.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let stats = |c: &DaemonCtx| {
+            let cache = c.plugin_cache.lock().unwrap_or_else(|e| e.into_inner());
+            (cache.hits, cache.misses)
+        };
+
+        let first = call(&ctx, json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(first["plugins"][0]["enabled"], true);
+        assert_eq!(stats(&ctx), (0, 1));
+        let second = call(&ctx, json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(second["plugins"][0]["enabled"], true);
+        assert_eq!(stats(&ctx), (1, 1), "未变更时第二次 plugin_list 必须命中缓存");
+
+        // config.json 变更 → 缓存失效并重新判定 enabled
+        call(
+            &ctx,
+            json!({"cmd": "config_patch", "items": [
+                {"path": ["desktop_hud_enabled"], "value": false}
+            ]}),
+        )
+        .unwrap();
+        let after_cfg = call(&ctx, json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(after_cfg["plugins"][0]["enabled"], false);
+        assert_eq!(stats(&ctx), (1, 2), "配置变更后必须失效重建");
+
+        // 热重载标记出现/消失 → 指纹变化 → 缓存失效
+        std::fs::write(dir.join("plugins_reload.flag"), "reload").unwrap();
+        let _ = call(&ctx, json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(stats(&ctx), (1, 3));
+        let _ = std::fs::remove_file(dir.join("plugins_reload.flag"));
+        let _ = call(&ctx, json!({"cmd": "plugin_list"})).unwrap();
+        assert_eq!(stats(&ctx), (1, 4));
+
+        // 插件安装/卸载（zip 增删）→ 缓存失效并反映列表
+        std::fs::remove_file(dir.join("plugins").join("demo.zip")).unwrap();
+        let empty = call(&ctx, json!({"cmd": "plugin_list"})).unwrap();
+        assert!(empty["plugins"].as_array().unwrap().is_empty());
+        assert_eq!(stats(&ctx), (1, 5), "插件目录变化后必须失效重建");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
