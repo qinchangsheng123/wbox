@@ -2,14 +2,14 @@
 
 WBOX（僚机）的纯 Rust 重写版：Windows x64、纯 Rust DLL 插件、minisign 签名；不提供普通用户模式。
 
-- 当前版本：**v1.0.0-rc.17**（插件 **ABI v3**）
+- 当前版本：**v1.0.0-rc.18**（插件 **ABI v3**）
 - 官方插件库（独立仓库）：[qinchangsheng123/wbox-plugins](https://github.com/qinchangsheng123/wbox-plugins)
 - 插件功能说明（纯文本）：[docs/插件功能说明.txt](docs/插件功能说明.txt)
 
 > 本仓库是公开源码快照，已清理本机路径；内部开发、审查和部署记录不包含在此仓库中。
 > `config.json` 和部分工具脚本里的路径为示例值，使用前请改成你自己的环境路径。
 
-## 主要特性（v1.0.0-rc.17）
+## 主要特性（v1.0.0-rc.18）
 
 - **四层解耦架构**：运行时按核心层（`crates/wbox-core` 规则、配置与宿主治理）、插件层（ABI v3 纯回调）、面板层（`src/gui_cpui` CPUI 面板与 `registry.rs`/`store.rs`）、平台层（`crates/wbox-core/src/platform` 与 `src/platform` 的 Win32/WMI/管道/任务封装）组织，依赖只能上层指向下层；完整层职责、依赖矩阵与受控边界见 [AGENTS.md](AGENTS.md)。
 - **插件 ABI v3**：宿主与插件之间使用 `HostApi` 回调契约（`HostHandle = Arc<dyn HostApi>`）。8 个官方插件只依赖 `wbox_core` 的契约面（`default-features = false`），编译期零链接 `wbox_core::platform::*` 与 `windows` crate；旧 ABI v2 插件会被加载器明确拒绝。
