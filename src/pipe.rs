@@ -1,12 +1,11 @@
 // 命名管道心跳：对齐 guard_beat.py 的管道模型（服务端 accept → 读 → 回 pong → 断开）
 // 注意 WBOX 铁律：ConnectNamedPipe 不能跨线程 Disconnect（死锁），停机走自连接唤醒
 
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wbox_core::win_util::wide;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
     ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -14,8 +13,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -24,6 +23,7 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
@@ -60,48 +60,8 @@ pub const PIPE_OPEN_FAILED: &str = "管道打开失败";
 const CLIENT_OPEN_RETRY_TIMEOUT: Duration = Duration::from_millis(300);
 const CLIENT_OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
-#[link(name = "advapi32")]
-extern "system" {
-    fn SystemFunction036(pb_buffer: *mut u8, cb_buffer: u32) -> u8;
-}
-
-/// 生成 32 字节随机会话令牌（64 位十六进制）。优先使用系统 CSPRNG，失败回退到时间/PID 哈希。
-pub fn generate_auth_token() -> String {
-    let mut bytes = [0u8; 32];
-    let ok = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } != 0;
-    if !ok {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.update(std::process::id().to_le_bytes());
-        h.update(now.to_le_bytes());
-        h.update((&bytes as *const _ as usize).to_le_bytes());
-        let d = h.finalize();
-        bytes.copy_from_slice(&d[..32]);
-    }
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
-}
-
-fn token_file_sddl() -> String {
-    let mut sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string();
-    match current_user_sid_string().ok().as_deref() {
-        Some(sid) if sid == SYSTEM_SID => sddl.push_str("(A;;FR;;;IU)"),
-        Some(sid) if !sid.is_empty() => sddl.push_str(&format!("(A;;FA;;;{})", sid)),
-        _ => {}
-    }
-    sddl
-}
-
-fn apply_token_file_dacl(path: &Path) -> Result<(), String> {
-    let w = wide(&path.to_string_lossy());
-    let sddl = wide(&token_file_sddl());
+fn sddl_to_security_descriptor(sddl_text: &str) -> Result<PSECURITY_DESCRIPTOR, String> {
+    let sddl = wide(sddl_text);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -111,77 +71,11 @@ fn apply_token_file_dacl(path: &Path) -> Result<(), String> {
             None,
         )
     }
-    .map_err(|e| format!("令牌文件 ACL 解析失败: {}", e))?;
-    let ok = unsafe {
-        SetFileSecurityW(
-            PCWSTR::from_raw(w.as_ptr()),
-            DACL_SECURITY_INFORMATION,
-            sd,
-        )
-    }
-    .as_bool();
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(sd.0)));
-    }
-    if ok {
-        Ok(())
-    } else {
-        Err("给会话令牌文件设置受控 DACL 失败".into())
-    }
+    .map_err(|e| format!("安全描述符解析失败: {}", e))?;
+    Ok(sd)
 }
 
-/// 运行期会话令牌文件守卫：创建时写入并收紧 DACL，Drop 时按 instance_key/pipe_name 清理。
-pub struct AuthTokenFile {
-    path: PathBuf,
-}
-
-impl AuthTokenFile {
-    pub fn create(
-        base_dir: &Path,
-        instance_key: &str,
-        pipe_name: &str,
-        token: &str,
-    ) -> Result<Self, String> {
-        let path = wbox_core::platform::daemon::auth_token_path(base_dir, instance_key, pipe_name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建令牌目录失败: {}", e))?;
-        }
-        std::fs::write(&path, token.as_bytes()).map_err(|e| format!("写会话令牌文件失败: {}", e))?;
-        if let Err(e) = apply_token_file_dacl(&path) {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-        Ok(Self { path })
-    }
-
-    #[cfg(test)]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for AuthTokenFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// 为写/控制请求附带会话令牌（配置路径所在目录为应用目录；相对路径回落当前目录）。
-pub fn attach_auth_from_cfg(
-    request: &mut serde_json::Value,
-    cfg_path: &Path,
-    pipe_name: &str,
-) {
-    let base = cfg_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let key = wbox_core::config::instance_key_from_file(cfg_path);
-    wbox_core::platform::daemon::attach_auth_token(request, &base, &key, pipe_name);
-}
-
-/// 从命令级错误响应提取可展示文案：保留显式错误码前缀（如 AUTH_REQUIRED：...）。
+/// 从命令级错误响应提取可展示文案：保留显式错误码前缀（如 E_DENIED：...）。
 pub fn reply_error_message(reply: &serde_json::Value) -> String {
     let msg = reply
         .get("error")
@@ -195,79 +89,136 @@ pub fn reply_error_message(reply: &serde_json::Value) -> String {
     }
 }
 
+fn user_sid_string(token: HANDLE) -> Result<String, String> {
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
+        }
+        // TOKEN_USER 内含指针，按 usize 对齐分配，避免 Vec<u8> 对齐不足的 UB 风险
+        let word_size = std::mem::size_of::<usize>();
+        let words = (needed as usize + word_size - 1) / word_size;
+        let mut buf = vec![0usize; words];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut raw = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut raw)
+            .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
+        let text = raw
+            .to_string()
+            .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
+        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
+        text
+    }
+}
+
 fn current_user_sid_string() -> Result<String, String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
             .map_err(|e| format!("OpenProcessToken: {}", e))?;
-        let result = (|| -> Result<String, String> {
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
-            }
-            // TOKEN_USER 内含指针，按 usize 对齐分配，避免 Vec<u8> 对齐不足的 UB 风险
-            let word_size = std::mem::size_of::<usize>();
-            let words = (needed as usize + word_size - 1) / word_size;
-            let mut buf = vec![0usize; words];
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast()),
-                needed,
-                &mut needed,
-            )
-            .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut raw = windows::core::PWSTR::null();
-            ConvertSidToStringSidW(user.User.Sid, &mut raw)
-                .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
-            let text = raw
-                .to_string()
-                .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
-            let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
-            text
-        })();
+        let result = user_sid_string(token);
         let _ = CloseHandle(token);
         result
     }
 }
 
-/// 在当前基础 DACL 上补充同用户受限令牌可用的最小权限 ACE。守护以 SYSTEM
-/// 运行时当前令牌用户是 SYSTEM，无法预知交互用户，退化为 INTERACTIVE 用户
-/// 读写权限（PIPE_REJECT_REMOTE_CLIENTS 仍拒绝远程客户端）。
+/// SYSTEM 守护不能使用 Interactive Users 宽放行；只查询活动控制台会话用户 SID。
+fn active_console_user_sid_string() -> Result<String, String> {
+    unsafe {
+        let session_id = WTSGetActiveConsoleSessionId();
+        if session_id == u32::MAX {
+            return Err("无活动控制台会话（WTSGetActiveConsoleSessionId=0xFFFFFFFF）".into());
+        }
+        let mut token = HANDLE::default();
+        WTSQueryUserToken(session_id, &mut token)
+            .map_err(|e| format!("WTSQueryUserToken(session={}) 失败: {}", session_id, e))?;
+        let result = user_sid_string(token);
+        let _ = CloseHandle(token);
+        result
+    }
+}
+
+fn resolve_pipe_user_sid_with(
+    current: Result<String, String>,
+    console: Option<Result<String, String>>,
+) -> (Option<String>, Option<String>) {
+    match current {
+        Ok(sid) if sid == SYSTEM_SID => {
+            let console = console.unwrap_or_else(|| Err("未查询活动控制台会话用户".to_string()));
+            match console {
+                Ok(sid) if !sid.is_empty() => (Some(sid), None),
+                Ok(_) => (
+                    None,
+                    Some(
+                        "告警：守护以 SYSTEM 运行，但活动控制台会话用户 SID 为空，管道仅授权 SYSTEM/Administrators，不回退 Interactive Users"
+                            .to_string(),
+                    ),
+                ),
+                Err(e) => (
+                    None,
+                    Some(format!(
+                        "告警：守护以 SYSTEM 运行，无法获取活动控制台会话用户 SID（{}），管道仅授权 SYSTEM/Administrators，不回退 Interactive Users",
+                        e
+                    )),
+                ),
+            }
+        }
+        Ok(sid) if !sid.is_empty() => (Some(sid), None),
+        Ok(_) => (
+            None,
+            Some("告警：无法读取当前用户 SID，管道仅授权 SYSTEM/Administrators".into()),
+        ),
+        Err(e) => (
+            None,
+            Some(format!(
+                "告警：读取当前用户 SID 失败（{}），管道仅授权 SYSTEM/Administrators",
+                e
+            )),
+        ),
+    }
+}
+
+fn resolve_pipe_user_sid() -> (Option<String>, Option<String>) {
+    let current = current_user_sid_string();
+    let console = match &current {
+        Ok(sid) if sid == SYSTEM_SID => Some(active_console_user_sid_string()),
+        _ => None,
+    };
+    resolve_pipe_user_sid_with(current, console)
+}
+
+/// 在当前基础 DACL 上补充当前用户（或 SYSTEM 下的活动控制台用户）最小权限 ACE。
+/// 绝不回退 Interactive Users；查不到目标用户时仅保留基础 SYSTEM/Administrators。
 fn build_pipe_sddl(user_sid: Option<&str>) -> String {
     let mut sddl = PIPE_SDDL.to_string();
-    match user_sid {
-        Some(sid) if sid == SYSTEM_SID => {
-            sddl.push_str(&format!("(A;;{};;;IU)", PIPE_USER_RIGHTS));
-        }
-        Some(sid) if !sid.is_empty() => {
-            sddl.push_str(&format!("(A;;{};;;{})", PIPE_USER_RIGHTS, sid));
-        }
-        _ => {}
+    if let Some(sid) = user_sid.filter(|s| !s.is_empty() && *s != SYSTEM_SID) {
+        sddl.push_str(&format!("(A;;{};;;{})", PIPE_USER_RIGHTS, sid));
     }
     sddl
 }
 
+fn build_pipe_sddl_with_warning() -> (String, Option<String>) {
+    let (sid, warning) = resolve_pipe_user_sid();
+    (build_pipe_sddl(sid.as_deref()), warning)
+}
+
+#[cfg(test)]
 fn pipe_sddl() -> String {
-    let sid = current_user_sid_string().ok();
-    build_pipe_sddl(sid.as_deref())
+    build_pipe_sddl_with_warning().0
 }
 
 fn create_server_pipe_full(name: &str, sddl_text: &str, first_instance: bool) -> Result<HANDLE, String> {
     let w = wide(name);
-    let sddl = wide(sddl_text);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR::from_raw(sddl.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-    }
-    .map_err(|e| format!("CreateNamedPipeW 安全描述符失败: {}", e))?;
+    let sd = sddl_to_security_descriptor(sddl_text)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
@@ -289,11 +240,26 @@ fn create_server_pipe_full(name: &str, sddl_text: &str, first_instance: bool) ->
             Some(&sa),
         )
     };
+    let err_code = if h == INVALID_HANDLE_VALUE {
+        Some(unsafe { GetLastError() }.0)
+    } else {
+        None
+    };
     unsafe {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
-    if h == INVALID_HANDLE_VALUE {
-        Err("CreateNamedPipeW 失败".into())
+    if let Some(code) = err_code {
+        let name = match code {
+            5 => "ERROR_ACCESS_DENIED",
+            2 => "ERROR_FILE_NOT_FOUND",
+            80 => "ERROR_FILE_EXISTS",
+            87 => "ERROR_INVALID_PARAMETER",
+            123 => "ERROR_INVALID_NAME",
+            231 => "ERROR_PIPE_BUSY",
+            233 => "ERROR_PIPE_NOT_CONNECTED",
+            _ => "Win32Error",
+        };
+        Err(format!("CreateNamedPipeW 失败: {} ({})", name, code))
     } else {
         Ok(h)
     }
@@ -618,49 +584,100 @@ pub fn serve_forever(
     });
 }
 
-/// 通用命令服务线程：handler 接收完整请求文本，返回响应体（不带 '\0'）。
-pub fn serve_forever_with(
+fn spawn_pipe_worker<H>(
+    pipe_name: String,
+    sddl: String,
+    handler: std::sync::Arc<std::sync::Mutex<H>>,
+    log_tx: std::sync::mpsc::Sender<String>,
+    first_init: Option<std::sync::mpsc::Sender<Result<(), String>>>,
+) where
+    H: Fn(&str) -> String + Send + 'static,
+{
+    std::thread::spawn(move || {
+        if let Some(init_tx) = first_init {
+            match create_server_pipe_full(&pipe_name, &sddl, true) {
+                Ok(pipe) => {
+                    let _ = init_tx.send(Ok(()));
+                    serve_connection(pipe, &handler, &log_tx);
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        loop {
+            match create_server_pipe_full(&pipe_name, &sddl, false) {
+                Ok(pipe) => serve_connection(pipe, &handler, &log_tx),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    });
+}
+
+/// 通用命令服务线程：先同步抢占式创建首实例（FILE_FLAG_FIRST_PIPE_INSTANCE），
+/// 失败立即 fail-closed 返回 Err 并回调 on_error，绝不降级为无 flag 实例并存。
+pub fn serve_forever_with_error(
     pipe_name: &str,
     on_beat: impl Fn(&str) + Send + 'static,
     handler: impl Fn(&str) -> String + Send + 'static,
-) {
+    on_error: impl Fn(&str) + Send + 'static,
+) -> Result<(), String> {
     let pipe_name = pipe_name.to_string();
     let handler = std::sync::Arc::new(std::sync::Mutex::new(handler));
+    let (sddl, sddl_warning) = build_pipe_sddl_with_warning();
+    if let Some(w) = sddl_warning {
+        on_error(&w);
+    }
     let (log_tx, log_rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         while let Ok(text) = log_rx.recv() {
             on_beat(&text);
         }
     });
-    let sddl = pipe_sddl();
-    let first_try = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    for _ in 0..PIPE_POOL_WORKERS {
-        let pipe_name = pipe_name.clone();
-        let sddl = sddl.clone();
-        let handler = std::sync::Arc::clone(&handler);
-        let log_tx = log_tx.clone();
-        let first_try = std::sync::Arc::clone(&first_try);
-        std::thread::spawn(move || loop {
-            let want_first = first_try.swap(false, std::sync::atomic::Ordering::SeqCst);
-            let pipe = match create_server_pipe_full(&pipe_name, &sddl, want_first) {
-                Ok(h) => h,
-                Err(_) if want_first => {
-                    match create_server_pipe_full(&pipe_name, &sddl, false) {
-                        Ok(h) => h,
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(100));
-                            continue;
-                        }
-                    }
-                }
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            };
-            serve_connection(pipe, &handler, &log_tx);
-        });
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    spawn_pipe_worker(
+        pipe_name.clone(),
+        sddl.clone(),
+        std::sync::Arc::clone(&handler),
+        log_tx.clone(),
+        Some(init_tx),
+    );
+    match init_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let msg = format!(
+                "严重：命名管道首实例创建失败，疑似被其他进程抢占（pipe={}, err={}）",
+                pipe_name, e
+            );
+            on_error(&msg);
+            return Err(msg);
+        }
+        Err(_) => {
+            let msg = format!("严重：命名管道首实例创建超时（pipe={}）", pipe_name);
+            on_error(&msg);
+            return Err(msg);
+        }
     }
+    for _ in 1..PIPE_POOL_WORKERS {
+        spawn_pipe_worker(
+            pipe_name.clone(),
+            sddl.clone(),
+            std::sync::Arc::clone(&handler),
+            log_tx.clone(),
+            None,
+        );
+    }
+    Ok(())
+}
+
+/// 兼容入口：保留给既有测试/自检；首实例失败时打印严重错误并 fail-closed 返回。
+pub fn serve_forever_with(
+    pipe_name: &str,
+    on_beat: impl Fn(&str) + Send + 'static,
+    handler: impl Fn(&str) -> String + Send + 'static,
+) {
+    let _ = serve_forever_with_error(pipe_name, on_beat, handler, |msg| eprintln!("{}", msg));
 }
 
 /// 客户端读超时。对齐 PecoFence 的 IoDeadline 思路：命名管道本身没有超时，
@@ -781,6 +798,50 @@ mod tests {
         assert!(second.is_err(), "FILE_FLAG_FIRST_PIPE_INSTANCE 必须拒绝第二实例");
         unsafe {
             let _ = CloseHandle(first);
+        }
+    }
+
+    #[test]
+    fn serve_forever_refuses_preempted_first_instance_with_alert() {
+        let pipe = unique_pipe("preempted-first");
+        let attacker = create_server_pipe(&pipe).expect("模拟抢占者首实例应创建成功");
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logs2 = std::sync::Arc::clone(&logs);
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called2 = std::sync::Arc::clone(&called);
+        let err = serve_forever_with_error(
+            &pipe,
+            |_| {},
+            move |_| {
+                called2.store(true, std::sync::atomic::Ordering::SeqCst);
+                "pong".to_string()
+            },
+            move |msg| {
+                logs2
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(msg.to_string())
+            },
+        )
+        .expect_err("首实例被抢占必须 fail-closed 返回错误");
+        assert!(
+            err.contains("严重：命名管道首实例创建失败，疑似被其他进程抢占"),
+            "err={err}"
+        );
+        assert!(err.contains("ERROR_ACCESS_DENIED (5)"), "err={err}");
+        let captured = logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            captured
+                .iter()
+                .any(|m| m.contains("疑似被其他进程抢占") && m.contains("ERROR_ACCESS_DENIED (5)")),
+            "logs={captured:?}"
+        );
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "抢占后不得启动 handler 或静默降级并存"
+        );
+        unsafe {
+            let _ = CloseHandle(attacker);
         }
     }
 
@@ -909,7 +970,15 @@ mod tests {
         assert!(!sddl.contains("(A;;GA;;;IU)"), "同用户场景不得放宽到所有交互用户: {sddl}");
 
         let sys = build_pipe_sddl(Some(SYSTEM_SID));
-        assert!(sys.contains("(A;;GRGW;;;IU)"), "SYSTEM 守护需允许交互用户最小读写: {sys}");
+        assert_eq!(sys, PIPE_SDDL, "SYSTEM 无活动会话用户 SID 时仅保留基础 DACL: {sys}");
+        assert!(!sys.contains("IU"), "SYSTEM 分支不得回退 Interactive Users: {sys}");
+        let console_sid = "S-1-5-21-1-2-3-1001";
+        let exact = build_pipe_sddl(Some(console_sid));
+        assert!(
+            exact.contains(&format!("(A;;GRGW;;;{})", console_sid)),
+            "SYSTEM 应精确授权活动控制台用户 SID: {exact}"
+        );
+        assert!(!exact.contains("IU"), "精确 SID 分支不得出现 IU: {exact}");
 
         // 生成的 DACL 必须能被 Windows SDDL 解析器接受（SID 不能加 `*` 前缀）
         let w = wide(&sddl);
@@ -926,6 +995,47 @@ mod tests {
         unsafe {
             let _ = LocalFree(Some(HLOCAL(sd.0)));
         }
+    }
+
+    #[test]
+    fn system_branch_uses_exact_console_sid_and_never_iu() {
+        let user_sid = "S-1-5-21-1-2-3-1001";
+        let (sid, warn) =
+            resolve_pipe_user_sid_with(Ok(SYSTEM_SID.to_string()), Some(Ok(user_sid.to_string())));
+        assert_eq!(sid.as_deref(), Some(user_sid));
+        assert!(warn.is_none());
+        let pipe = build_pipe_sddl(sid.as_deref());
+        assert!(
+            pipe.contains(&format!("(A;;GRGW;;;{})", user_sid)),
+            "pipe_sddl={pipe}"
+        );
+        assert!(!pipe.contains("IU"), "pipe_sddl={pipe}");
+
+        // SYSTEM 查不到活动控制台用户 SID：仅保留 SY+BA，绝不回退 IU，并给出清晰告警。
+        let (sid2, warn2) = resolve_pipe_user_sid_with(
+            Ok(SYSTEM_SID.to_string()),
+            Some(Err("无活动控制台会话".to_string())),
+        );
+        assert!(sid2.is_none());
+        let warning = warn2.expect("SYSTEM 查不到活动用户 SID 必须产生告警");
+        assert!(
+            warning.contains("无法获取活动控制台会话用户 SID")
+                && warning.contains("不回退 Interactive Users"),
+            "warning={warning}"
+        );
+        let pipe_no_sid = build_pipe_sddl(sid2.as_deref());
+        assert_eq!(pipe_no_sid, PIPE_SDDL);
+        assert!(!pipe_no_sid.contains("IU"));
+
+        let (sid3, warn3) = resolve_pipe_user_sid_with(
+            Ok(SYSTEM_SID.to_string()),
+            Some(Ok(String::new())),
+        );
+        assert!(sid3.is_none() && warn3.is_some());
+        let (sid4, warn4) =
+            resolve_pipe_user_sid_with(Ok("S-1-5-21-1-2-3-500".to_string()), None);
+        assert_eq!(sid4.as_deref(), Some("S-1-5-21-1-2-3-500"));
+        assert!(warn4.is_none());
     }
 
     #[test]
@@ -1030,61 +1140,18 @@ mod tests {
     }
 
     #[test]
-    fn auth_token_file_generation_isolated_read_and_cleanup() {
-        let dir = std::env::temp_dir().join(format!(
-            "wbox-pipe-auth-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let t1 = generate_auth_token();
-        let t2 = generate_auth_token();
-        assert_eq!(t1.len(), 64, "令牌应为 32 字节十六进制");
-        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(t1, t2, "每次生成的会话令牌必须随机唯一");
-
-        let pipe = r"\\.\pipe\wbox-rs-auth-unit";
-        let p1 = wbox_core::platform::daemon::auth_token_path(&dir, "inst-a", pipe);
-        let p2 = wbox_core::platform::daemon::auth_token_path(&dir, "inst-b", pipe);
-        assert_ne!(p1, p2, "令牌文件必须按 instance_key 隔离");
-        let guard = AuthTokenFile::create(&dir, "inst-a", pipe, &t1).unwrap();
-        assert_eq!(guard.path(), p1);
-        assert_eq!(
-            wbox_core::platform::daemon::read_auth_token(&dir, "inst-a", pipe).as_deref(),
-            Some(t1.as_str())
-        );
-        assert!(
-            wbox_core::platform::daemon::read_auth_token(&dir, "inst-b", pipe).is_none(),
-            "不同 instance_key 不得读到别人的令牌"
-        );
-        // 受控 ACL：文件必须存在且可被当前用户读；外部用户 ACE 不应出现 Everyone
-        let cfg_path = dir.join("config.json");
-        std::fs::write(&cfg_path, r#"{"instance_key":"inst-a"}"#).unwrap();
-        let mut req = serde_json::json!({"cmd": "config_patch"});
-        attach_auth_from_cfg(&mut req, &cfg_path, pipe);
-        assert_eq!(req["auth"], t1, "受信客户端应按配置目录/实例键自动附带令牌");
-        drop(guard);
-        assert!(!p1.exists(), "守卫 Drop 后必须清理运行期令牌文件");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reply_error_message_preserves_explicit_auth_code() {
+    fn reply_error_message_preserves_explicit_command_code() {
         let reply = serde_json::json!({
             "ok": false,
-            "code": "AUTH_REQUIRED",
-            "error": "该写/控制命令需要守护会话令牌"
+            "code": "E_DENIED",
+            "error": "权限不足，命令被拒绝"
         });
         let msg = reply_error_message(&reply);
-        assert!(msg.starts_with("AUTH_REQUIRED："), "{}", msg);
-        assert!(msg.contains("需要守护会话令牌"), "{}", msg);
+        assert!(msg.starts_with("E_DENIED："), "{}", msg);
+        assert!(msg.contains("权限不足"), "{}", msg);
         let plain = serde_json::json!({"ok": false, "error": "普通失败"});
         assert_eq!(reply_error_message(&plain), "普通失败");
-        let already = serde_json::json!({"ok": false, "code": "AUTH_REQUIRED", "error": "AUTH_REQUIRED：已带码"});
-        assert_eq!(reply_error_message(&already), "AUTH_REQUIRED：已带码");
+        let already = serde_json::json!({"ok": false, "code": "E_DENIED", "error": "E_DENIED：已带码"});
+        assert_eq!(reply_error_message(&already), "E_DENIED：已带码");
     }
 }

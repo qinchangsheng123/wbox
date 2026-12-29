@@ -9,7 +9,7 @@
   --root DIR / WBOX_ROOT                 项目目录
   --cargo FILE / WBOX_CARGO              cargo.exe 路径
   --mingw-bin DIR / WBOX_MINGW_BIN       MinGW bin 目录（提供 dlltool/as/gcc/windres）
-  --gcc FILE / WBOX_MINGW_GCC            显式 MinGW gcc 链接器
+  --gcc FILE / WBOX_MINGW_GCC            显式 MinGW gcc 链接器（缺省先查 PATH，再回退常见安装位）
   --release-dir DIR / WBOX_RELEASE_DIR   产物 DLL 所在目录（默认 target/release 或 CARGO_TARGET_DIR/release）
   --dist-dir DIR / WBOX_DIST_DIR         打包输出目录（默认 <root>/dist/plugins）
   --deploy-dir DIR / WBOX_DEPLOY_DIR     --deploy 目标插件目录（默认 <root>/plugins）
@@ -72,17 +72,22 @@ def resolve_gcc() -> Path:
         if not GCC_OVERRIDE.exists():
             raise SystemExit(f"指定 mingw gcc 不存在: {GCC_OVERRIDE}")
         return GCC_OVERRIDE
-    candidates = [
+    candidates = []
+    for name in ("x86_64-w64-mingw32-gcc.exe", "x86_64-w64-mingw32-gcc"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+            break
+    candidates.extend([
         MINGW_BIN / "x86_64-w64-mingw32-gcc.exe",
         Path("C:/Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"),
-        Path("D:/01-Tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"),
-    ]
+    ])
     gcc = next((p for p in candidates if p.exists()), None)
     if gcc is None:
         raise SystemExit(
             "缺 mingw gcc 链接器，候选都不存在: "
             + ", ".join(str(p) for p in candidates)
-            + "（用 --gcc 或 WBOX_MINGW_GCC 指定）"
+            + "（用 --gcc 或 WBOX_MINGW_GCC 指定，或把 x86_64-w64-mingw32-gcc.exe 加入 PATH）"
         )
     return gcc
 

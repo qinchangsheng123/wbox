@@ -526,10 +526,10 @@ impl CPApp {
             }
             Err(e) => {
                 eprintln!("[gui] 读取插件列表失败: {}", e);
-                let auth_failed = is_auth_error_text(&e);
-                if self.plugins.is_empty() || auth_failed {
+                let explicit_err = is_explicit_panel_error(&e);
+                if self.plugins.is_empty() || explicit_err {
                     self.plugins_error = Some(e.clone());
-                    if auth_failed {
+                    if explicit_err {
                         self.notify(&format!("读取插件列表失败：{}", e));
                     }
                 }
@@ -764,7 +764,7 @@ impl CPApp {
             }
             SettingsSub::Runtime => {
                 let task_missing = *self.task_exists.lock().unwrap_or_else(|e| e.into_inner()) == Some(false);
-                if task_missing { 6 } else { 5 }
+                if task_missing { 7 } else { 6 }
             }
             SettingsSub::About => 5,
         }
@@ -1082,19 +1082,23 @@ fn sanitize_notice(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 鉴权失败（带 AUTH_REQUIRED/AUTH_INVALID 错误码）必须显式展示，不静默吞掉。
-fn is_auth_error_text(msg: &str) -> bool {
-    msg.contains("AUTH_REQUIRED") || msg.contains("AUTH_INVALID")
+/// 权限/命令级拒绝必须显式展示，即使已有缓存列表也不静默吞掉。
+fn is_explicit_panel_error(msg: &str) -> bool {
+    msg.contains("拒绝") || msg.contains("权限") || msg.contains("不足")
 }
 
-/// 提示条展示时长：鉴权/失败类错误延长到 8 秒，避免用户还没看清就消失。
+/// 提示条展示时长：失败/拒绝类错误延长到 8 秒，避免用户还没看清就消失。
 fn notice_ttl(msg: &str) -> Duration {
-    if is_auth_error_text(msg) || msg.contains("失败") {
+    if msg.contains("失败") || msg.contains("拒绝") || msg.contains("错误") {
         Duration::from_secs(8)
     } else {
         Duration::from_secs(3)
     }
 }
+
+/// 允许未签名插件开关的高风险确认文案（开启前必须展示；取消则保持关闭）。
+const UNSIGNED_PLUGINS_RISK_TITLE: &str = "高风险：允许加载未签名插件";
+const UNSIGNED_PLUGINS_RISK_BODY: &str = "高风险操作：开启后将跳过插件 DLL 的 minisign 签名校验：未签名、被篡改或使用其他密钥签名的 DLL 都可能被加载并在本机执行，存在任意代码执行风险。\n\n未签名插件开启后仍受 Zip-Slip/体积条目上限与插件看门狗约束，但不再验证发布者身份。\n\n仅在你完全信任插件来源时临时开启；默认保持关闭（强验签）。\n\n确定要开启吗？";
 
 #[cfg(test)]
 mod tests {
@@ -1266,20 +1270,35 @@ mod tests {
     }
 
     #[test]
-    fn auth_error_helpers_surface_explicit_code_and_extend_ttl() {
-        assert!(is_auth_error_text("设置写入失败：AUTH_REQUIRED：需要会话令牌"));
-        assert!(is_auth_error_text("AUTH_INVALID：令牌无效"));
-        assert!(!is_auth_error_text("普通写入失败"));
+    fn error_notice_helpers_surface_code_and_extend_ttl() {
+        assert!(is_explicit_panel_error("读取插件列表失败：管道打开失败：拒绝访问"));
+        assert!(is_explicit_panel_error("E_DENIED：权限不足"));
+        assert!(!is_explicit_panel_error("守护响应超时"));
+        assert_eq!(notice_ttl("E_DENIED：权限不足，命令被拒绝"), Duration::from_secs(8));
+        assert_eq!(notice_ttl("配置校验错误"), Duration::from_secs(8));
         assert_eq!(
-            notice_ttl("AUTH_REQUIRED：需要会话令牌"),
+            notice_ttl("设置写入失败：权限不足"),
             Duration::from_secs(8),
-            "鉴权错误提示必须延长展示，不得一闪而过"
+            "失败类错误提示必须延长展示，不得一闪而过"
         );
         assert_eq!(notice_ttl("设置写入失败：磁盘只读"), Duration::from_secs(8));
         assert_eq!(notice_ttl("已保存"), Duration::from_secs(3));
-        let clean = sanitize_notice("AUTH_REQUIRED：\n需要会话令牌\t请重试");
-        assert_eq!(clean, "AUTH_REQUIRED： 需要会话令牌 请重试");
-        assert!(clean.starts_with("AUTH_REQUIRED"), "错误码必须保留在提示开头");
+        let clean = sanitize_notice("设置写入失败：\n权限不足\t请重试");
+        assert_eq!(clean, "设置写入失败： 权限不足 请重试");
+    }
+
+    #[test]
+    fn unsigned_plugins_risk_prompt_is_explicit_and_defaults_off() {
+        assert!(UNSIGNED_PLUGINS_RISK_TITLE.contains("高风险"));
+        assert!(UNSIGNED_PLUGINS_RISK_BODY.contains("高风险"));
+        assert!(UNSIGNED_PLUGINS_RISK_BODY.contains("未签名"));
+        assert!(UNSIGNED_PLUGINS_RISK_BODY.contains("minisign"));
+        assert!(UNSIGNED_PLUGINS_RISK_BODY.contains("任意代码执行"));
+        assert!(UNSIGNED_PLUGINS_RISK_BODY.contains("确定"));
+        let cfg = snapshot_with(r#"{}"#, "unsigned-default");
+        assert!(!cfg.get_bool("allow_unsigned_plugins", false), "缺键默认必须关闭");
+        let cfg_on = snapshot_with(r#"{"allow_unsigned_plugins":true}"#, "unsigned-on");
+        assert!(cfg_on.get_bool("allow_unsigned_plugins", false));
     }
 
     #[test]

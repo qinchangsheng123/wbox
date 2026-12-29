@@ -271,16 +271,36 @@ mod tests {
     }
 
     #[test]
-    fn install_real_compressed_archive() {
-        let arc = std::path::Path::new(r"C:\Users\YourName\Documents\Qoder\2026-12-02\6807931b\skinpkg\test-skin.wbskin");
-        if !arc.exists() {
-            return;
-        }
-        let base = tmpbase("real");
-        match install(arc, &base) {
-            Ok(s) => assert_eq!(s.id, "test-skin"),
-            Err(e) => panic!("real archive rejected: {}", e),
-        }
+    fn install_deflate_fixture_with_nested_assets() {
+        let base = tmpbase("deflate-fixture");
+        let skin_json = std::fs::read("tests/skin_ok.json").unwrap();
+        let skin_json = String::from_utf8(skin_json)
+            .unwrap()
+            .replace("kuan-green", "test-skin");
+        let note = b"# test-skin fixture\n".repeat(256);
+        let zip = deflate_zip(&[
+            ("skin.json", skin_json.as_bytes()),
+            ("README.md", b"# fixture"),
+            ("assets/note.md", note.as_slice()),
+        ]);
+        let arc = base.join("fixture.wbskin");
+        std::fs::write(&arc, &zip).unwrap();
+        let skin = install(&arc, &base).expect("临时目录 deflate 夹具必须安装成功");
+        assert_eq!(skin.id, "test-skin");
+        assert_eq!(
+            std::fs::read(base.join("skins/test-skin/skin.json")).unwrap(),
+            skin_json.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(base.join("skins/test-skin/README.md")).unwrap(),
+            b"# fixture"
+        );
+        assert_eq!(
+            std::fs::read(base.join("skins/test-skin/assets/note.md")).unwrap(),
+            note
+        );
+        uninstall(&base, "test-skin").unwrap();
+        assert!(!base.join("skins/test-skin").exists(), "卸载后皮肤目录必须删除");
         let _ = std::fs::remove_dir_all(&base);
     }
 

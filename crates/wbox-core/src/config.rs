@@ -454,7 +454,7 @@ fn d_ai_probe() -> f64 {
     2.0
 }
 fn d_ai_signal() -> String {
-    "C:/Users/Default/.workbuddy/scripts/local_ai_request.json".into()
+    "C:/Users/Default/Documents/WBOX/local_ai_request.json".into()
 }
 
 /// 桌面监控 HUD 配置（逐键对齐生产 desktop_hud 段；运行期覆盖 data/hud.json 暂无）
@@ -652,6 +652,7 @@ impl Config {
         serde_json::json!({
             "poll_interval_sec": 2.0,
             "poll_fast_sec": 0.4,
+            "allow_unsigned_plugins": false,
             "exit_grace_sec": c.exit_grace_sec,
             "close_wait_sec": c.afterburner.close_wait_sec,
             "rescan_roots_sec": 300,
@@ -995,6 +996,21 @@ pub fn read_config_extension_u64(path: &Path, key: &str) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v.get(key).and_then(|x| x.as_u64())
+}
+
+/// `config.json` 顶层高风险的未签名插件开关键名（扩展键，不进 Config 结构体布局）。
+pub const ALLOW_UNSIGNED_PLUGINS_KEY: &str = "allow_unsigned_plugins";
+
+/// 只读解析 `allow_unsigned_plugins`：默认 false；仅配置 JSON 合法、无任何 schema 修复项
+/// 且顶层键为显式 JSON 布尔 true 时返回 true；非法类型/保守回退/损坏配置一律 false。
+pub fn allow_unsigned_plugins_from_file(path: &Path) -> bool {
+    match load_config_raw_validated(path) {
+        Ok((root, issues)) if issues.is_empty() => root
+            .get(ALLOW_UNSIGNED_PLUGINS_KEY)
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// 沙箱/常驻实例互斥键：非空时互斥量名加后缀；缺失/坏 JSON/非字符串 → 空串。
@@ -1389,6 +1405,55 @@ mod tests {
         assert!(c2.idle_shutdown.enabled, "显式 enabled=true 必须保留");
         assert!(!c2.idle_shutdown.dry_run, "缺 dry_run 按键缺省值 false");
         assert_eq!(std::fs::read(&p).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_unsigned_plugins_accessor_strict_and_conservative_fallback() {
+        let dir = std::env::temp_dir().join(format!("wbox-cfg-allow-unsigned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        assert!(!allow_unsigned_plugins_from_file(&p), "文件缺失默认 false");
+        assert_eq!(Config::production_defaults()["allow_unsigned_plugins"], false);
+        for bad in [
+            r#"{"allow_unsigned_plugins":"true"}"#,
+            r#"{"allow_unsigned_plugins":1}"#,
+            r#"{"allow_unsigned_plugins":null}"#,
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(!allow_unsigned_plugins_from_file(&p), "非法类型必须 false: {bad}");
+        }
+        std::fs::write(&p, r#"{"allow_unsigned_plugins":true}"#).unwrap();
+        assert!(allow_unsigned_plugins_from_file(&p), "显式 true 且无修复项才允许");
+        // 任意 schema 修复项触发保守回退 → 强制 false
+        std::fs::write(&p, r#"{"allow_unsigned_plugins":true,"afterburner_enabled":"bad"}"#).unwrap();
+        assert!(!allow_unsigned_plugins_from_file(&p), "存在 schema 修复项必须保守回退 false");
+        std::fs::write(&p, "{broken").unwrap();
+        assert!(!allow_unsigned_plugins_from_file(&p), "损坏 JSON 必须 false");
+        // config_patch 写非法类型：落盘值回退 false 并记录 Issue
+        std::fs::write(&p, r#"{"allow_unsigned_plugins":false}"#).unwrap();
+        let out = apply_config_patch(
+            &p,
+            &[(vec!["allow_unsigned_plugins".to_string()], serde_json::json!("true"))],
+            "test",
+        )
+        .unwrap();
+        assert_eq!(out.config["allow_unsigned_plugins"], false);
+        assert!(out.issues.iter().any(|i| i.path == "allow_unsigned_plugins"));
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(disk["allow_unsigned_plugins"], false);
+        // 合法显式 true 可通过受控补丁写回
+        let out2 = apply_config_patch(
+            &p,
+            &[(vec!["allow_unsigned_plugins".to_string()], serde_json::json!(true))],
+            "test",
+        )
+        .unwrap();
+        assert_eq!(out2.config["allow_unsigned_plugins"], true);
+        assert!(out2.issues.is_empty());
+        assert!(allow_unsigned_plugins_from_file(&p));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

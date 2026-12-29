@@ -105,15 +105,13 @@ $GitExe = $null
 try { $GitExe = (Get-Command git -ErrorAction Stop).Source } catch { }
 if (-not $GitExe) {
   foreach ($cand in @(
-    (Join-Path $env:USERPROFILE '.workbuddy\binaries\PortableGit\versions\1.3.0\cmd\git.exe'),
-    (Join-Path $env:USERPROFILE '.workbuddy\binaries\PortableGit\versions\1.3.0\bin\git.exe'),
     (Join-Path $env:ProgramFiles 'Git\cmd\git.exe'),
     (Join-Path ${env:ProgramFiles(x86)} 'Git\cmd\git.exe')
   )) {
     if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) { $GitExe = $cand; break }
   }
 }
-Assert ([bool]$GitExe) "git missing (tried PATH and PortableGit)"
+Assert ([bool]$GitExe) "git missing (tried PATH and Program Files Git)"
 
 $zipCount = @(Get-ChildItem -LiteralPath $Plugins -File -Filter '*.zip').Count
 Assert ($zipCount -eq 8) "expected 8 plugin zips, got $zipCount"

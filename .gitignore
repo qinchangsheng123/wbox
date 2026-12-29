@@ -30,6 +30,11 @@ tools/font-full/
 assets/*.sub.ttf
 # 插件签名私钥：本机签发用，绝不入库（公钥固化在内核）
 tools/minisign.key
+/tools/*.key
+# 发布打包临时产物、崩溃转储与系统垃圾文件不入库
+/dist-release/
+*.dmp
+Thumbs.db
 # v0.8.0 zip 插件运行时（安装位与解压缓存都是本机产物）
 /plugins/
 /dist/

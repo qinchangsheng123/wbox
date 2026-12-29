@@ -587,9 +587,9 @@ mod tests {
     }
 
     #[test]
-    fn load_for_panel_auth_error_includes_code_and_does_not_fallback() {
+    fn load_for_panel_command_error_includes_code_and_does_not_fallback() {
         let dir = std::env::temp_dir().join(format!(
-            "wbox-reg-panel-auth-{}-{}",
+            "wbox-reg-panel-err-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -605,15 +605,15 @@ mod tests {
         );
         let cfg_path = dir.join("config.json");
         std::fs::write(&cfg_path, "{}").unwrap();
-        let pipe = unique_pipe("panel-auth");
+        let pipe = unique_pipe("panel-err");
         crate::pipe::serve_forever_with(&pipe, |_| {}, |_text| {
-            r#"{"ok":false,"code":"AUTH_REQUIRED","error":"该读取需要会话令牌"}"#.to_string()
+            r#"{"ok":false,"code":"E_DENIED","error":"权限不足，拒绝读取插件列表"}"#.to_string()
         });
         std::thread::sleep(std::time::Duration::from_millis(80));
         let err = load_for_panel(&pipe, &dir, &cfg_path)
-            .expect_err("鉴权失败必须显式报错，不得静默回退离线清单");
-        assert!(err.contains("AUTH_REQUIRED"), "{}", err);
-        assert!(err.contains("需要会话令牌"), "{}", err);
+            .expect_err("命令级失败必须显式报错，不得静默回退离线清单");
+        assert!(err.contains("E_DENIED"), "{}", err);
+        assert!(err.contains("权限不足"), "{}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

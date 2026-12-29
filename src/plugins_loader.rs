@@ -225,8 +225,22 @@ fn safe_rel_entry(entry: &str) -> Result<&str, String> {
     Ok(entry)
 }
 
-/// 第一阶段（可并行）：读 plugin.json + 校验路径 + 读入口 DLL 并验 Ed25519 签名
-fn verify_plugin_dir(dir: &Path) -> Result<(String, String, PathBuf), String> {
+/// 未签名放行的审计告警文案（仅在 allow_unsigned_plugins=true 时写入，带明确 [WARN] 前缀）。
+fn unsigned_plugin_warning(id: &str, reason: &str) -> String {
+    format!(
+        "[WARN] allow_unsigned_plugins=true：放行未签名/未通过验签插件 {}（{}）",
+        id, reason
+    )
+}
+
+/// 第一阶段（可并行）：读 plugin.json + 校验路径 + 读入口 DLL 并验 Ed25519 签名。
+/// 默认（allow_unsigned=false）强验签拒绝缺失/非法签名；仅显式 true 时放行并把
+/// 审计告警追加到 warnings（由调用方写入 EventLog/标准错误）。
+fn verify_plugin_dir(
+    dir: &Path,
+    allow_unsigned: bool,
+    warnings: &std::sync::Mutex<Vec<String>>,
+) -> Result<(String, String, PathBuf), String> {
     let manifest = std::fs::read_to_string(dir.join("plugin.json"))
         .map_err(|_| format!("{} 缺 plugin.json", dir.display()))?;
     let v: serde_json::Value =
@@ -250,15 +264,34 @@ fn verify_plugin_dir(dir: &Path) -> Result<(String, String, PathBuf), String> {
     if !dll.exists() {
         return Err(format!("{} 缺入口 DLL {}", id, dll.display()));
     }
-    // v0.9.2: 公钥验签入口 DLL，未签名/被改过的包一律不进 libloading。
+    // v0.9.2: 公钥验签入口 DLL；默认未签名/被改过的包一律不进 libloading。
+    // 高风险开关 allow_unsigned_plugins=true 时放行未签名/验签失败包，但必须留 [WARN] 审计。
     let signature = v
         .get("signature")
         .and_then(|x| x.as_str())
-        .ok_or_else(|| format!("{} 缺 signature 字段，拒载", id))?;
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let dll_bytes = std::fs::read(&dll)
         .map_err(|e| format!("{} 读入口 DLL 失败: {}", id, e))?;
-    crate::plugin_sign::verify_dll(&dll_bytes, signature)
-        .map_err(|e| format!("{} 签名校验失败，拒载: {}", id, e))?;
+    match signature {
+        Some(sig) => {
+            if let Err(e) = crate::plugin_sign::verify_dll(&dll_bytes, sig) {
+                if !allow_unsigned {
+                    return Err(format!("{} 签名校验失败，拒载: {}", id, e));
+                }
+                let reason = format!("签名校验失败: {}", e);
+                warnings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(unsigned_plugin_warning(&id, &reason));
+            }
+        }
+        None if allow_unsigned => warnings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(unsigned_plugin_warning(&id, "缺 signature 字段")),
+        None => return Err(format!("{} 缺 signature 字段，拒载", id)),
+    }
     Ok((id, version, dll))
 }
 
@@ -309,7 +342,7 @@ fn load_verified(
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
 fn load_one(dir: &Path) -> Result<(String, String, Box<dyn Plugin>, libloading::Library), String> {
-    let (id, version, dll) = verify_plugin_dir(dir)?;
+    let (id, version, dll) = verify_plugin_dir(dir, false, &std::sync::Mutex::new(Vec::new()))?;
     let host: HostHandle = std::sync::Arc::new(wbox_core::platform::RealHostApi);
     load_verified(id, version, &dll, host)
 }
@@ -526,7 +559,13 @@ pub fn plugin_confirm_text(zip_path: &Path) -> Result<String, String> {
 }
 
 /// 启动时加载全部插件。任何单个失败只记日志不拦守护（空内核也能起）。
-pub fn load_all(app_dir: &Path, log: &EventLog) -> Loaded {
+/// `allow_unsigned` 由调用方从 config.json 的有效开关读取（默认 false 强验签）。
+pub fn load_all(app_dir: &Path, log: &EventLog, allow_unsigned: bool) -> Loaded {
+    if allow_unsigned {
+        let msg = "[WARN] allow_unsigned_plugins=true：已启用未签名插件加载（高风险）";
+        log.write("plugins", msg);
+        eprintln!("{}", msg);
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|p| p.to_path_buf()))
@@ -552,13 +591,19 @@ pub fn load_all(app_dir: &Path, log: &EventLog) -> Loaded {
     // 并行校验所有 DLL 的 SHA256 + Ed25519 签名，再顺序 LoadLibrary 保证日志与宿主顺序确定
     let mut verified: Vec<Result<(String, String, PathBuf), String>> =
         (0..dirs.len()).map(|_| Err(String::new())).collect();
+    let verify_warnings = std::sync::Mutex::new(Vec::<String>::new());
     std::thread::scope(|s| {
         for (slot, d) in verified.iter_mut().zip(dirs.iter()) {
+            let verify_warnings = &verify_warnings;
             s.spawn(move || {
-                *slot = verify_plugin_dir(d);
+                *slot = verify_plugin_dir(d, allow_unsigned, verify_warnings);
             });
         }
     });
+    for w in verify_warnings.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        log.write("plugins", &w);
+        eprintln!("{}", w);
+    }
     // 同 id 的候选按 zip 文件名升序分组；组内依次尝试，先成功加载者胜出。
     // 若先发现的候选验签通过但加载失败，后面的同 id 候选仍会被尝试。
     let (groups, failures) = group_verified_by_id(verified);
@@ -646,7 +691,8 @@ fn group_verified_by_id(
 /// 安装/升级：zip 校验后落到 plugins/，同 id 旧包先备份到
 /// data\replaced-plugins-<epoch>\ 再移除；写 plugins_reload.flag，守护空闲时
 /// 重建宿主（会话中等待本局结束，不打断限速/弹窗监视）。
-pub fn install_zip(app_dir: &Path, zip_path: &Path) -> Result<String, String> {
+/// `allow_unsigned` 默认 false 保持强验签；显式 true 时放行未签名/验签失败包并写 [WARN] 审计。
+pub fn install_zip(app_dir: &Path, zip_path: &Path, allow_unsigned: bool) -> Result<String, String> {
     if !zip_path.exists()
         || !zip_path
             .extension()
@@ -670,6 +716,7 @@ pub fn install_zip(app_dir: &Path, zip_path: &Path) -> Result<String, String> {
         .join(format!(".probe-{}-{}", stem, std::process::id()));
     let _ = std::fs::remove_dir_all(&probe);
     let mut new_id = String::new();
+    let mut audit_warnings: Vec<String> = Vec::new();
     let check = (|| -> Result<String, String> {
         extract_zip(zip_path, &probe)?;
         let manifest = std::fs::read_to_string(probe.join("plugin.json"))
@@ -686,11 +733,25 @@ pub fn install_zip(app_dir: &Path, zip_path: &Path) -> Result<String, String> {
         let signature = v
             .get("signature")
             .and_then(|x| x.as_str())
-            .ok_or("包内 plugin.json 缺 signature 字段，拒装")?;
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
         let entry_bytes = std::fs::read(probe.join(entry))
             .map_err(|e| format!("读包内 DLL 失败: {}", e))?;
-        crate::plugin_sign::verify_dll(&entry_bytes, signature)
-            .map_err(|e| format!("包内 DLL 签名校验失败: {}", e))?;
+        match signature {
+            Some(sig) => {
+                if let Err(e) = crate::plugin_sign::verify_dll(&entry_bytes, sig) {
+                    if !allow_unsigned {
+                        return Err(format!("包内 DLL 签名校验失败: {}", e));
+                    }
+                    let reason = format!("包内 DLL 签名校验失败: {}", e);
+                    audit_warnings.push(unsigned_plugin_warning(&id, &reason));
+                }
+            }
+            None if allow_unsigned => {
+                audit_warnings.push(unsigned_plugin_warning(&id, "包内 plugin.json 缺 signature 字段"));
+            }
+            None => return Err("包内 plugin.json 缺 signature 字段，拒装".into()),
+        }
         new_id = id.clone();
         Ok(format!("已安装 {} v{}，守护空闲时自动重载生效", id, ver))
     })();
@@ -728,6 +789,13 @@ pub fn install_zip(app_dir: &Path, zip_path: &Path) -> Result<String, String> {
         }
     }
     touch_reload_flag(app_dir)?;
+    if !audit_warnings.is_empty() {
+        let log = EventLog::new(app_dir);
+        for w in &audit_warnings {
+            log.write("plugins", w);
+            eprintln!("{}", w);
+        }
+    }
     Ok(msg)
 }
 
@@ -888,12 +956,12 @@ mod tests {
         // 非 zip
         let notzip = d.join("not.zip");
         std::fs::write(&notzip, b"garbage").unwrap();
-        let err = install_zip(&d, &notzip).unwrap_err();
+        let err = install_zip(&d, &notzip, false).unwrap_err();
         assert!(!err.is_empty());
         // 缺 plugin.json 的 zip
         let z = d.join("bare.zip");
         make_zip(&z, &[("readme.txt", b"hi")]);
-        let err = install_zip(&d, &z).unwrap_err();
+        let err = install_zip(&d, &z, false).unwrap_err();
         assert!(err.contains("plugin.json"), "缺 manifest 必须报错: {}", err);
         // 拷进来的坏包要被清掉
         assert!(!d.join("plugins").join("bare.zip").exists(), "坏包不应留在安装位");
@@ -931,6 +999,64 @@ mod tests {
         .unwrap();
         let err = load_one(&d).err().expect("缺签名必须拒载");
         assert!(err.contains("缺 signature"), "{}", err);
+    }
+
+    #[test]
+    fn unsigned_or_bad_signature_allowed_only_when_switch_on_with_warn() {
+        let no_sig = tdir("unsigned-no-sig");
+        std::fs::write(no_sig.join("fake.dll"), crate::plugin_sign::UNIT_PAYLOAD).unwrap();
+        std::fs::write(
+            no_sig.join("plugin.json"),
+            br#"{"id":"demo","version":"1.0.0","entry":"fake.dll"}"#,
+        )
+        .unwrap();
+        let w = std::sync::Mutex::new(Vec::new());
+        let err = verify_plugin_dir(&no_sig, false, &w)
+            .err()
+            .expect("默认必须拒未签名");
+        assert!(err.contains("缺 signature"), "{}", err);
+        let w = std::sync::Mutex::new(Vec::new());
+        verify_plugin_dir(&no_sig, true, &w).expect("开启开关后放行未签名");
+        let ws = w.into_inner().unwrap();
+        assert_eq!(ws.len(), 1);
+        assert!(
+            ws[0].contains("[WARN]") && ws[0].contains("allow_unsigned_plugins=true"),
+            "{}",
+            ws[0]
+        );
+        assert!(ws[0].contains("demo") && ws[0].contains("缺 signature"), "{}", ws[0]);
+
+        let bad_sig = tdir("unsigned-bad-sig");
+        std::fs::write(bad_sig.join("fake.dll"), b"tampered-payload").unwrap();
+        std::fs::write(
+            bad_sig.join("plugin.json"),
+            manifest_with_signature(crate::plugin_sign::UNIT_SIG),
+        )
+        .unwrap();
+        let w = std::sync::Mutex::new(Vec::new());
+        let err = verify_plugin_dir(&bad_sig, false, &w)
+            .err()
+            .expect("默认必须拒篡改");
+        assert!(err.contains("签名校验失败"), "{}", err);
+        let w = std::sync::Mutex::new(Vec::new());
+        verify_plugin_dir(&bad_sig, true, &w).expect("开启开关后放行验签失败包");
+        let ws = w.into_inner().unwrap();
+        assert!(
+            ws[0].contains("[WARN]") && ws[0].contains("签名校验失败"),
+            "{}",
+            ws[0]
+        );
+
+        let ok_sig = tdir("signed-ok");
+        std::fs::write(ok_sig.join("fake.dll"), crate::plugin_sign::UNIT_PAYLOAD).unwrap();
+        std::fs::write(
+            ok_sig.join("plugin.json"),
+            manifest_with_signature(crate::plugin_sign::UNIT_SIG),
+        )
+        .unwrap();
+        let w = std::sync::Mutex::new(Vec::new());
+        verify_plugin_dir(&ok_sig, false, &w).expect("合法签名应通过");
+        assert!(w.into_inner().unwrap().is_empty());
     }
 
     #[test]
@@ -1054,13 +1180,13 @@ mod tests {
             p
         };
         let z1 = make("1.0.0", "demo-1.0.0.zip");
-        let m1 = install_zip(&d, &z1).unwrap();
+        let m1 = install_zip(&d, &z1, false).unwrap();
         assert!(m1.contains("自动重载"), "{}", m1);
         assert!(d.join("plugins").join("demo-1.0.0.zip").exists());
         assert!(d.join("plugins_reload.flag").exists());
         let _ = std::fs::remove_file(d.join("plugins_reload.flag"));
         let z2 = make("2.0.0", "demo-2.0.0.zip");
-        install_zip(&d, &z2).unwrap();
+        install_zip(&d, &z2, false).unwrap();
         assert!(d.join("plugins").join("demo-2.0.0.zip").exists());
         assert!(!d.join("plugins").join("demo-1.0.0.zip").exists(), "同 id 旧包必须移除");
         assert!(d.join("plugins_reload.flag").exists(), "升级也必须写 reload flag");
@@ -1069,6 +1195,105 @@ mod tests {
                 && e.path().join("demo-1.0.0.zip").exists()
         });
         assert!(replaced, "被替换的旧包应备份到 data\\replaced-plugins-*");
+    }
+
+    #[test]
+    fn install_zip_unsigned_rejected_by_default_and_allowed_with_audit_warn() {
+        let d = tdir("install-unsigned");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let z = src.join("unsigned-1.0.0.zip");
+        make_zip(
+            &z,
+            &[
+                (
+                    "plugin.json",
+                    br#"{"id":"unsigned","version":"1.0.0","entry":"fake.dll"}"#,
+                ),
+                ("fake.dll", b"not-a-real-dll"),
+            ],
+        );
+        let err = install_zip(&d, &z, false).unwrap_err();
+        assert!(err.contains("缺 signature"), "默认必须拒绝未签名包: {}", err);
+        assert!(
+            !d.join("plugins").join("unsigned-1.0.0.zip").exists(),
+            "拒装不得落盘"
+        );
+        let msg = install_zip(&d, &z, true).expect("开启开关后应允许安装未签名包");
+        assert!(msg.contains("已安装"), "{}", msg);
+        assert!(d.join("plugins").join("unsigned-1.0.0.zip").exists());
+        let log = std::fs::read_to_string(d.join("guard_rs.log")).unwrap_or_default();
+        assert!(
+            log.contains("[WARN] allow_unsigned_plugins=true") && log.contains("unsigned"),
+            "{}",
+            log
+        );
+    }
+
+    #[test]
+    fn install_zip_allow_unsigned_still_rejects_zip_slip_and_limits() {
+        let d = tdir("install-unsigned-limits");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let slip = src.join("slip.zip");
+        make_zip(
+            &slip,
+            &[
+                (
+                    "plugin.json",
+                    br#"{"id":"slip","version":"1.0.0","entry":"fake.dll"}"#,
+                ),
+                ("fake.dll", b"x"),
+                ("../escape.txt", b"pwned"),
+            ],
+        );
+        let err = install_zip(&d, &slip, true).unwrap_err();
+        assert!(err.contains("不安全路径"), "即使允许未签名也必须拒 Zip-Slip: {}", err);
+        assert!(!d.join("escape.txt").exists() && !d.join("plugins").join("escape.txt").exists());
+
+        let huge = src.join("huge.zip");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        let err = install_zip(&d, &huge, true).unwrap_err();
+        assert!(err.contains("16MB"), "即使允许未签名也必须拒超体积包: {}", err);
+
+        let many = src.join("many.zip");
+        let names: Vec<String> = (0..=MAX_ZIP_ENTRIES).map(|i| format!("f{}.txt", i)).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+        make_zip(&many, &entries);
+        let err = install_zip(&d, &many, true).unwrap_err();
+        assert!(err.contains("文件数") && err.contains("上限"), "{}", err);
+    }
+
+    #[test]
+    fn load_all_audits_unsigned_plugin_when_enabled_and_rejects_by_default() {
+        let d = tdir("load-all-audit");
+        let plugins = d.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        make_zip(
+            &plugins.join("unsigned-1.0.0.zip"),
+            &[
+                (
+                    "plugin.json",
+                    br#"{"id":"unsigned","version":"1.0.0","entry":"fake.dll"}"#,
+                ),
+                ("fake.dll", b"not-a-real-dll"),
+            ],
+        );
+        let log1 = EventLog::new(&d);
+        let _ = load_all(&d, &log1, false);
+        let text1 = std::fs::read_to_string(d.join("guard_rs.log")).unwrap_or_default();
+        assert!(text1.contains("缺 signature"), "默认强验签必须拒载: {}", text1);
+        let _ = std::fs::remove_file(d.join("guard_rs.log"));
+        let log2 = EventLog::new(&d);
+        let _ = load_all(&d, &log2, true);
+        let text2 = std::fs::read_to_string(d.join("guard_rs.log")).unwrap_or_default();
+        assert!(text2.contains("[WARN] allow_unsigned_plugins=true"), "{}", text2);
+        assert!(
+            !text2.contains("拒载: unsigned 缺 signature"),
+            "开启开关后不应再因缺签名拒载: {}",
+            text2
+        );
     }
 
     #[test]

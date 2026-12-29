@@ -19,8 +19,8 @@
 - `crates/wbox-core/src/host_api.rs`：ABI v3 纯契约面 `HostApi` / `HostHandle` 与平台无关值类型/窗口常量（零 `windows` 依赖、零 `unsafe`）；所有插件系统能力必须经该回调执行。
 - 守护组合根与调度（P5 已从 `src/main.rs` 拆为职责模块，均在 `src/*.rs`，不新增 crate）：
   - `src/main.rs`：入口与子命令分发。
-  - `src/daemon.rs`：守护主循环、500ms 配置热加载、会话状态机、运行期会话令牌生命周期、插件看门狗告警落日志与退出清理。
-  - `src/commands.rs`：命名管道命令分发 `dispatch_daemon_json`、令牌鉴权策略、`plugin_list` 元数据/缓存构造。
+  - `src/daemon.rs`：守护主循环、500ms 配置热加载、会话状态机、插件看门狗告警落日志与退出清理。
+  - `src/commands.rs`：命名管道命令分发 `dispatch_daemon_json`、`plugin_list` 元数据/缓存构造。
   - `src/selfcheck.rs` / `src/cli.rs` / `src/crash_hook.rs`：自检与探测超时、CLI 子命令、C19 崩溃日志钩子。
   `src/main.rs`/`src/daemon.rs` 是组合根，不得把核心规则下沉为业务面板私有逻辑。
 - 核心层辅助文件：`crates/wbox-core/src/lib.rs`（模块入口与兼容 re-export）、`crates/wbox-core/src/win_util.rs`（`wide`、`now_secs`、`atomic_write_bytes` 等共享路径/时间/原子写工具）、`crates/wbox-core/src/snapshots/`（配置迁移与插件状态 insta 快照基线）。
@@ -51,7 +51,7 @@
 职责：展示、窗口交互与只读快照展示；所有配置修改与守护管理命令经命名管道或受控平台桥接发出。
 
 - `src/gui_cpui/**`：`mod.rs`、`icons.rs`、`list.rs`、`settings.rs`、`titlebar.rs`、`widgets.rs`（面板 UI 与设置页）。
-- `src/registry.rs`、`src/store.rs`：只读状态快照解析与命名管道命令适配（`store.rs` 优先管道；仅守护明确未运行时经核心 `config::apply_config_patch` 受控离线写，见 §2.3 第 4 条；`registry.rs::load_for_panel` 在守护离线时只读回退复用命令模块 `crate::commands::build_plugin_metadata`，见 §2.3 第 5 条）。写/控制命令由 `store.rs` 与 `platform/daemon.rs` 自动读取并附带同用户会话令牌（见 §2.3 第 6 条）。
+- `src/registry.rs`、`src/store.rs`：只读状态快照解析与命名管道命令适配（`store.rs` 优先管道；仅守护明确未运行时经核心 `config::apply_config_patch` 受控离线写，见 §2.3 第 4 条；`registry.rs::load_for_panel` 在守护离线时只读回退复用命令模块 `crate::commands::build_plugin_metadata`，见 §2.3 第 5 条）。写/控制命令的访问控制由命名管道 DACL 与 `store.rs` 在线路径承担（见 §2.3 第 6 条）。
 - `src/skin.rs`、`src/skinpack.rs`：皮肤资源解析与皮肤包处理。
 
 面板层禁止：直接写 `config.json`、直接引用 `config_schema`/`windows::`；直接调用 `guardctl`、`plugins_loader`；直接修改核心配置或绕过管道写核心规则状态。离线配置写回只能由 `src/store.rs` 调核心 `wbox_core::config::apply_config_patch`，`src/gui_cpui/**` 仍只调 `store::config_patch`；离线插件清单只读展示只允许走 §2.3 第 5 条的 `registry::load_for_panel`。守护未运行时的唯一启动入口见 §2 受控边界 1。
@@ -69,14 +69,14 @@
   - `wmi_events.rs`：WMI 事件查询（受 `wmi` feature 控制）。
   - `sysinfo.rs`：`sysinfo` 进程快照提供者（受 `sysinfo-procs` feature 控制）。
   - `game_sys.rs`：游戏库默认 `GameLibraryPlatform` 实现（winreg/盘符/文件系统，受 `game-lib` feature 控制）。
-  - `daemon.rs`：命名管道配置客户端（`DaemonTransport`、`NamedPipeTransport`、`config_get_with`/`config_patch_with` 与 named 快捷入口），由宿主 `RealHostApi` 回调转发给插件；同时提供运行期令牌路径/读取/附带工具（`auth_token_path`、`attach_auth_token_from_cwd`）与显式错误码常量（`AUTH_REQUIRED`、`AUTH_INVALID`），`NamedPipeTransport` 对写/控制请求自动附带令牌并保留命令级 `code`。
+  - `daemon.rs`：命名管道配置客户端（`DaemonTransport`、`NamedPipeTransport`、`config_get_with`/`config_patch_with` 与 named 快捷入口），由宿主 `RealHostApi` 回调转发给插件；`NamedPipeTransport` 直接按 JSON 单行协议发送请求并保留命令级 `code`（不再携带应用层 `auth` 令牌字段）。
   - `win_ui.rs`：窗口、GDI、菜单、DPI、消息循环封装。
   - `win_sys.rs`：特权、关机、回收站、COM 初始化、系统时间/CPU/内存、频率、外部命令与记事本打开等封装。
 - 宿主平台文件：
   - `src/platform/mod.rs`：宿主平台门面与唯一离线启动桥接 `start_guard_when_offline()`；以及对话框、管理员检测、图标、资源管理器/URL 打开、日志可写探测、GUI 激活等。
   - `src/platform/state.rs`：宿主状态契约与业务元数据适配（`GUARD_TASK_NAME`、`GUARD_LEGACY_TEST_TASK_NAME`、`pick_guard_task`、`resolve_guard_task`、`PLUGIN_PRIVATE_STATE_FILES`/`plugin_state_files`、`ace_last_clean_ts`、`now_secs_f64`、`read_shutdown_alert`）。
   - `src/platform/task.rs`：计划任务 COM/PowerShell 统一封装（`TaskStatus`、`query_task`、`start_task`、`set_triggers_enabled`、`register_logon_task`、`unregister_task`、`ps_*` 兜底），自包含并同时供宿主与安装器复用。
-- `src/pipe.rs`：命名管道协议与客户端/服务端辅助。服务端采用重叠 I/O + 事件等待的固定工作线程池（无 Peek/休眠轮询，慢客户端不阻塞其它连接，`on_beat` 异步日志线程），保持裸文本 `ping`/`status` 与 JSON 命令 100% 兼容；同时实现随机令牌生成、按 `instance_key + pipe_name` 隔离并收紧 DACL 的 `AuthTokenFile` 守卫与 `reply_error_message` 错误码透传。
+- `src/pipe.rs`：命名管道协议与客户端/服务端辅助。服务端采用重叠 I/O + 事件等待的固定工作线程池（无 Peek/休眠轮询，慢客户端不阻塞其它连接，`on_beat` 异步日志线程），保持裸文本 `ping`/`status` 与 JSON 命令 100% 兼容；首实例必须带 `FILE_FLAG_FIRST_PIPE_INSTANCE` 同步创建，被抢占或创建失败时 fail-closed 写严重日志并拒绝启动，绝不静默降级并存；`PIPE_SDDL` 与当前用户（SYSTEM 下为活动控制台用户）精确 SID 最小读写 ACE 构成访问控制边界，`reply_error_message` 负责命令级错误码透传。
 - `src/tray.rs`：托盘图标与菜单/消息处理。
 - `src/single.rs`：单实例互斥量（支持 `instance_key` 后缀隔离）。
 - `src/guardctl.rs`：参数化的守护控制平台接口（任务查询/启停/自启、写 `stop.flag`、诊断 zip 打包）；任务名与回退策略由宿主 `src/platform/state.rs` 传入，本模块不硬编码业务任务名或插件私有文件名。
@@ -85,8 +85,8 @@
 
 这些文件不参与运行时四层的主链调用，按独立边界维护，但可复用平台层与安全服务：
 
-- `src/installer.rs`：安装/升级/回滚/卸载事务与校验链（目录布局、P1 校验链、`TaskCtl`/`RealTask` 等）；通过 `#[path = "platform/task.rs"] mod task_sched;` 复用任务平台封装，不复制 COM/PowerShell 实现。
-- `src/bin/wbox_installer.rs`：安装器 CLI 入口（`init`/`gen-release`/`add-version`/`verify`/`switch`/`rollback`/`status`/`uninstall`/`task-status` 等）。
+- `src/installer.rs`：安装/升级/回滚/卸载事务与校验链（目录布局、P1 校验链、`TaskCtl`/`RealTask`、`apply_install_acl` 安装目录 ACL 收紧等）；通过 `#[path = "platform/task.rs"] mod task_sched;` 复用任务平台封装，不复制 COM/PowerShell 实现。
+- `src/bin/wbox_installer.rs`：安装器 CLI 入口（`init`/`gen-release`/`add-version`/`verify`/`switch`/`rollback`/`status`/`uninstall`/`task-status` 等）；默认安装根为 `%ProgramFiles%\WBOX`（`/DIR=` 可显式覆盖）。
 - `src/bin/wbox_setup.rs`：SFX 自解压外层（解包、转发参数给 `wbox_installer`）。
 - `src/plugin_sign.rs`：minisign 验签、公钥指纹与清单校验的共享安全服务；插件加载与安装器校验复用，严禁削弱或绕过。
 - `docs/plugin-template/`：第三方插件模板（`Cargo.toml`、`plugin.json`、`README.md`、`src/lib.rs`、`src/hello.rs`），演示 ABI v3 最小插件结构（`default-features = false` + `bind_host`）。
@@ -111,7 +111,7 @@
 - 插件直接写 `config.json`、链接/引用 `wbox_core::platform::*`、直接 `use windows::` 或 `std::os::windows`、源码出现 `unsafe {}` 块、引用 `wbox_core::gates`/`config_schema`/`game_lib`/`linkage`/`plugin_versions` 等核心内部规则模块；插件 Cargo 不得开启任何 `wbox-core` feature。
 - 形成模块循环依赖（包括 `config` 与 `config_schema`、`src/platform` 与核心规则之间）。
 
-### 2.3 保留的 6 处受控边界
+### 2.3 保留的 7 处受控边界
 
 以下边界受物理/ABI 约束保留，后续维护必须严格遵守，不得随意扩散：
 
@@ -119,19 +119,20 @@
 2. ABI v3 `HostApi` 宿主能力回调模型：插件只持有 `HostHandle = Arc<dyn HostApi>`，所有进程/限速/ACE/GPU/管道配置/Win32 UI/系统调用经回调由宿主 `platform::RealHostApi` 执行。插件编译期零链接 `wbox_core::platform::*` 与 `windows`（`wbox-core --no-default-features` 可独立编译即为编译器铁证）；不得恢复平台门面直链或绕过 `HostApi` 新增系统调用。
 3. 宿主诊断/状态适配清单：`src/platform/state.rs`（`PLUGIN_PRIVATE_STATE_FILES` 等）。新增插件私有状态文件必须在此登记后交给诊断打包接口；核心层禁止直接读取插件私有文件。
 4. 守护离线受控配置写通道：`src/store.rs::config_patch` 优先经命名管道发守护 `config_patch`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才回退调用核心 `wbox_core::config::apply_config_patch` 校验修正并原子落盘，同时按固定提示告知面板。在线超时/非法响应/命令级失败/配置损坏/IO 失败一律 fail-closed 报错且不覆盖；`src/gui_cpui/**` 仍只调用 `store::config_patch`，不得直接碰文件 IO 或 `config_schema`。
-5. 守护离线只读插件清单回退：`src/registry.rs::load_for_panel` 优先经命名管道向守护查询 `plugin_list`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才只读调用 `crate::commands::build_plugin_metadata(app_dir, cfg_path)`（与守护 `plugin_list` 同一实现，单源构造 manifest 清单、生产默认值与启用状态）；权限拒绝、管道忙、超时、非法响应、`ok:false`、`AUTH_REQUIRED`/`AUTH_INVALID` 等非离线错误一律 fail-closed 报错不回退。该回退只读不写任何文件，不替代安装/卸载/确认等在线命令；`src/gui_cpui/**` 只调用 `registry::load_for_panel`，不得自行扫 zip 或拼装元数据。
-6. 会话令牌鉴权边界（P3）：守护每次 `run` 启动生成 32 字节随机会话令牌，写入 `<app_dir>/data/auth-token-<instance_key+pipe_name哈希>.token`，文件 DACL 收紧为 SYSTEM/Administrators/当前用户（SYSTEM 守护才追加交互用户只读），退出/RAII Drop 清理。只读探活 `ping`/`status`/`config_get`/`plugin_list`/`guard_task_state` 保持无令牌可用；写/控制高危命令（`config_patch`、`guard_autostart_set`、`guard_stop`、`diag_export`、`plugin_confirm`、`plugin_install`、`plugin_uninstall`）必须携带请求字段 `auth`。受信调用方（面板 `store.rs`、`platform/daemon.rs`、插件经 `HostApi`）自动读取令牌文件附带，零人工弹窗、不改 `HostApi`/ABI；插件源码不读取令牌。令牌缺失返回 `AUTH_REQUIRED`，错误返回 `AUTH_INVALID`，均带中文说明并写守护 EventLog，面板显式展示且绝不触发离线回退。禁止把令牌写入日志或配置。
+5. 守护离线只读插件清单回退：`src/registry.rs::load_for_panel` 优先经命名管道向守护查询 `plugin_list`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才只读调用 `crate::commands::build_plugin_metadata(app_dir, cfg_path)`（与守护 `plugin_list` 同一实现，单源构造 manifest 清单、生产默认值与启用状态）；权限拒绝、管道忙、超时、非法响应、`ok:false` 等非离线错误一律 fail-closed 报错不回退。该回退只读不写任何文件，不替代安装/卸载/确认等在线命令；`src/gui_cpui/**` 只调用 `registry::load_for_panel`，不得自行扫 zip 或拼装元数据。
+6. 命名管道访问控制边界（P3）：`src/pipe.rs` 以 `PIPE_SDDL`（`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)`）+ 当前用户（SYSTEM 运行时为活动控制台会话用户，取不到时仅保留 SYSTEM/Administrators 并告警，绝不放行 Interactive Users）精确 SID 的最小读写 ACE `GRGW` 授权本地受信主体，并配合 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程客户端；管道访问控制与命令分发统一由内核 DACL 承担，不再生成/读取运行期会话令牌文件，请求体不再携带 `auth` 字段。只读探活与写/控制高危命令均只受管道 DACL 约束；权限拒绝/管道忙/在线超时等非离线错误一律 fail-closed，不得触发 `store.rs` 离线写回退；命令级失败仍可带 `code` 并由 `reply_error_message`/`check_ok` 保留错误码前缀。
+7. 安装目录 NTFS ACL 边界（公开分发安全对齐）：默认安装根为 `%ProgramFiles%\WBOX`（保留 `/DIR=` 显式覆盖）；安装/初始化目录后调用 `installer::apply_install_acl` 对 `<install_root>\bin`（含 `wbox-rs.exe`、`plugins/` 与版本目录）应用受保护 DACL：仅 `SYSTEM` 与 `Administrators` 完全控制/写入，`Users`/`Authenticated Users` 只读执行（不授予 Owner/Everyone 写权限，不继承自定义盘宽松父目录 ACL，递归跳过 junction/符号链接）；`<install_root>\data` 与 `config.json` 保留 SYSTEM/Administrators/当前用户读写。ACL 应用失败 fail-closed 返回错误，绝不静默放过。
 
 ## 3. 接口约定
 
 ### 3.1 面板/插件 <-> 守护：命名管道协议
 
-- 协议位置：`src/pipe.rs`；命令分发在 `src/commands.rs::dispatch_daemon_json`（令牌校验与 `plugin_list` 缓存也在该模块）。
+- 协议位置：`src/pipe.rs`；命令分发在 `src/commands.rs::dispatch_daemon_json`（`plugin_list` 缓存也在该模块）。
 - 当前命令：`config_get`、`config_patch`、`guard_task_state`、`guard_autostart_set`、`guard_stop`、`diag_export`、`plugin_list`、`plugin_confirm`、`plugin_install`、`plugin_uninstall`；保留兼容 `ping`（回 `pong`）与 `status`（回运行时快照 JSON）。`plugin_list` 在线经守护返回；守护离线时面板经 `registry::load_for_panel` 走 §2.3 第 5 条只读回退。
 - 帧格式：单行 JSON 请求，请求以 `\n` 或 NUL 结束（兼容旧客户端收到数据后静默判定结束）；服务端响应以 NUL 结束。单请求上限 `MAX_REQUEST_BYTES = 256 * 1024`（256KiB），客户端单响应读取上限 `MAX_CLIENT_RESPONSE_BYTES = 1024 * 1024`（1MiB）。
 - 配置写回：在线修改经守护 `config_patch`，离线回退经 `wbox_core::config::apply_config_patch`（同一 `config_schema::validate` 校验修正 → `win_util::atomic_write_bytes` 原子落盘 → `config_issues.json`）；`gui_cpui` 与插件均不得自行写 `config.json`。
 - 插件侧配置访问：只能通过 `HostApi::daemon_config_get` / `daemon_config_patch`（内部经宿主 `platform::daemon` 命名管道）；守护未连接时返回包含「守护未连接」的错误，禁止回退直写文件。
-- 鉴权：除上述只读命令外，写/控制命令请求体需带 `"auth":"<会话令牌>"`；失败响应 `{"ok":false,"code":"AUTH_REQUIRED|AUTH_INVALID","error":"中文说明"}`。`store::daemon_command`/`config_patch` 与 `platform::daemon::NamedPipeTransport` 自动附带令牌；`crate::pipe::reply_error_message` 与 `platform::daemon::check_ok` 保留错误码前缀；`store::pipe_not_connected` 只识别 `PIPE_OPEN_FAILED`，鉴权失败不得回退离线写。
+- 访问控制：连接级主体边界由 `PIPE_SDDL` + `PIPE_REJECT_REMOTE_CLIENTS` 承担（见 §2.3 第 6 条），命令请求体不再要求 `auth` 令牌字段；命令级失败响应可带 `{"ok":false,"code":"<错误码>","error":"中文说明"}`，`crate::pipe::reply_error_message` 与 `platform::daemon::check_ok` 保留错误码前缀；`store::pipe_not_connected` 只识别 `PIPE_OPEN_FAILED`，非离线错误不得回退离线写。
 - `plugin_list` 缓存：按 `config.json` 大小/mtime + 插件目录 zip 指纹（文件名/大小/mtime 排序）+ `plugins_reload.flag` 存在性缓存响应；配置补丁、插件安装/卸载、热重载标记变化自动失效重建。
 
 ### 3.2 核心 <-> 平台：trait 注入与可脱离 Windows 单测

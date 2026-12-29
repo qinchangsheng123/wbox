@@ -129,6 +129,183 @@ impl Layout {
     }
 }
 
+// ── 安装目录 NTFS ACL 边界 ────────────────────────────────────────────────
+// 自定义盘安装时若继承宽松父目录 ACL，普通用户可替换 bin\wbox-rs.exe 提权。
+// 安装/初始化目录后显式收紧：
+// - `bin/` 及其全部内容：仅 SYSTEM/Administrators 完全控制，Users/Authenticated Users
+//   只读执行（保护 DACL，不继承父目录 ACE，也不授予 Owner/Everyone 写权限）；
+// - `data/` 与 `config.json`：SYSTEM/Administrators/当前用户读写（保留用户配置能力）。
+const ACL_SYSTEM_SID: &str = "S-1-5-18";
+const BIN_DIR_SDDL: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;AU)";
+const BIN_FILE_SDDL: &str =
+    "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;AU)";
+
+fn user_writable_sddl(dir: bool, user_sid: Option<&str>) -> String {
+    let base = if dir {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    } else {
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+    };
+    match user_sid {
+        Some(sid) if dir => format!("{}(A;OICI;FA;;;{})", base, sid),
+        Some(sid) => format!("{}(A;;FA;;;{})", base, sid),
+        None => base.to_string(),
+    }
+}
+
+fn current_user_sid_string() -> Result<String, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken: {}", e))?;
+        let result = (|| -> Result<String, String> {
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
+            }
+            let word_size = std::mem::size_of::<usize>();
+            let mut buf = vec![0usize; (needed as usize + word_size - 1) / word_size];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+            .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut raw = PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut raw)
+                .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
+            let text = raw
+                .to_string()
+                .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
+            let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
+            text
+        })();
+        let _ = CloseHandle(token);
+        result
+    }
+}
+
+/// 对单一路径应用受保护 DACL（D:P），不继承父目录 ACE。
+fn apply_dacl_sddl(path: &Path, sddl_text: &str) -> Result<(), String> {
+    use windows::core::{BOOL, PCWSTR};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let w_sddl: Vec<u16> = sddl_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR::from_raw(w_sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| format!("ACL 安全描述符解析失败（{}）: {}", path.display(), e))?;
+    let mut present = BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted = BOOL(0);
+    let res = match unsafe {
+        GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
+    } {
+        Ok(()) if present.as_bool() && !dacl.is_null() => {
+            let w_path: Vec<u16> = path
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let rc = unsafe {
+                SetNamedSecurityInfoW(
+                    PCWSTR::from_raw(w_path.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(dacl as *const ACL),
+                    None,
+                )
+            };
+            if rc.0 != 0 {
+                Err(format!(
+                    "设置 ACL 失败（{}）: Win32Error={}",
+                    path.display(),
+                    rc.0
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Ok(()) => Err(format!("ACL 安全描述符缺少 DACL（{}）", path.display())),
+        Err(e) => Err(format!("读取 DACL 失败（{}）: {}", path.display(), e)),
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    res
+}
+
+fn apply_dacl_tree(dir: &Path, dir_sddl: &str, file_sddl: &str) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    apply_dacl_sddl(dir, dir_sddl)?;
+    let rd = fs::read_dir(dir).map_err(|e| format!("读目录 {} 失败: {}", dir.display(), e))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let md = fs::symlink_metadata(&p)
+            .map_err(|e| format!("读取 {} 元数据失败: {}", p.display(), e))?;
+        // 不跟随 junction/符号链接，避免把 ACL 应用到重解析点目标或形成递归环。
+        if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            continue;
+        }
+        if md.is_dir() {
+            apply_dacl_tree(&p, dir_sddl, file_sddl)?;
+        } else if md.is_file() {
+            apply_dacl_sddl(&p, file_sddl)?;
+        }
+    }
+    Ok(())
+}
+
+/// 安装/初始化目录后调用：收紧 `bin/` 并保留 `data/`、`config.json` 的当前用户读写（幂等）。
+/// 安全失败即 fail-closed 返回 Err，绝不静默放过未收紧的安装目录。
+pub fn apply_install_acl(l: &Layout) -> Result<(), String> {
+    let bin = l.bin_dir();
+    fs::create_dir_all(&bin).map_err(|e| format!("建目录 {} 失败: {}", bin.display(), e))?;
+    apply_dacl_tree(&bin, BIN_DIR_SDDL, BIN_FILE_SDDL)?;
+    let data = l.data_dir();
+    fs::create_dir_all(&data).map_err(|e| format!("建目录 {} 失败: {}", data.display(), e))?;
+    let sid = current_user_sid_string()?;
+    let user = if sid == ACL_SYSTEM_SID { None } else { Some(sid.as_str()) };
+    let data_dir_sddl = user_writable_sddl(true, user);
+    let data_file_sddl = user_writable_sddl(false, user);
+    apply_dacl_tree(&data, &data_dir_sddl, &data_file_sddl)?;
+    let cfg = l.root.join("config.json");
+    if cfg.is_file() {
+        apply_dacl_sddl(&cfg, &data_file_sddl)?;
+    }
+    Ok(())
+}
+
 /// 计划任务抽象。P0/P1 只有 MockTask；P2 接 COM/PowerShell + stop.flag。
 pub trait TaskCtl: Send {
     /// 优雅停守护（真实实现写 stop.flag 并等退出，超时 90s）
@@ -1433,6 +1610,157 @@ mod tests {
         assert!(d.join("bin").is_dir() && d.join("data").is_dir() && d.join("tasks").is_dir());
         let st2 = init(&l).unwrap();
         assert_eq!(st1.version, st2.version, "重复 init 幂等");
+    }
+
+    fn read_dacl_sddl(path: &Path) -> String {
+        use windows::core::{PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        unsafe {
+            let w: Vec<u16> = path
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let rc = GetNamedSecurityInfoW(
+                PCWSTR::from_raw(w.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                &mut sd,
+            );
+            assert_eq!(rc.0, 0, "GetNamedSecurityInfoW({}) 失败: {}", path.display(), rc.0);
+            let mut raw = PWSTR::null();
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut raw,
+                None,
+            )
+            .expect("DACL 转 SDDL 失败");
+            let text = raw.to_string().expect("SDDL 转 UTF-8 失败");
+            let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            text
+        }
+    }
+
+    fn ace_for<'a>(sddl: &'a str, principal: &str) -> &'a str {
+        let needle = format!(";;;{})", principal);
+        let end = sddl
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{principal} 缺少 ACE: {sddl}"))
+            + needle.len() - 1;
+        let start = sddl[..end].rfind('(').expect("ACE 起始");
+        &sddl[start..=end]
+    }
+
+    fn ace_for_current_user<'a>(sddl: &'a str, sid: &str) -> &'a str {
+        // SDDL 回显可能把本机内置管理员 SID（...-500）缩写成别名 LA。
+        if sddl.contains(&format!(";;;{})", sid)) {
+            ace_for(sddl, sid)
+        } else if sid.ends_with("-500") && sddl.contains(";;;LA)") {
+            ace_for(sddl, "LA")
+        } else {
+            panic!("当前用户 {sid} 缺少 ACE: {sddl}")
+        }
+    }
+
+    #[test]
+    fn apply_install_acl_tightens_bin_and_keeps_user_write_on_data_and_config() {
+        let d = tdir("acl");
+        let l = Layout::new(&d);
+        init(&l).unwrap();
+        fs::create_dir_all(l.version_dir("1.0.0").join("plugins")).unwrap();
+        fs::write(l.exe_of("1.0.0"), b"fake-exe").unwrap();
+        fs::write(l.plugins_of("1.0.0").join("demo.zip"), b"zip").unwrap();
+        fs::write(l.data_dir().join("state.json"), "{}").unwrap();
+        fs::write(d.join("config.json"), "{}").unwrap();
+
+        apply_install_acl(&l).unwrap();
+        let sid = current_user_sid_string().unwrap();
+
+        let bin_dir = read_dacl_sddl(&l.bin_dir());
+        assert!(bin_dir.starts_with("D:P"), "bin 目录必须是受保护 DACL: {bin_dir}");
+        for s in ["SY", "BA", "BU", "AU"] {
+            let _ = ace_for(&bin_dir, s);
+        }
+        for (principal, full) in [("SY", true), ("BA", true), ("BU", false), ("AU", false)] {
+            let ace = ace_for(&bin_dir, principal);
+            assert_eq!(ace.contains("FA"), full, "{principal} ACE={ace}");
+            if !full {
+                assert!(
+                    ace.contains("FRFX") || ace.contains("0x1200a9"),
+                    "{principal} 仅应保留读取执行权限: {ace}"
+                );
+            }
+            assert!(ace.contains("OICI"), "bin 目录 ACE 必须可继承: {ace}");
+        }
+        for forbidden in ["WD", "OW"] {
+            assert!(
+                !bin_dir.contains(&format!(";;;{})", forbidden)),
+                "bin 不得授予 {forbidden}: {bin_dir}"
+            );
+        }
+        for (label, path) in [
+            ("exe", l.exe_of("1.0.0")),
+            ("plugin-zip", l.plugins_of("1.0.0").join("demo.zip")),
+        ] {
+            let sddl = read_dacl_sddl(&path);
+            assert!(sddl.starts_with("D:P"), "{label} 必须是受保护 DACL: {sddl}");
+            assert!(ace_for(&sddl, "SY").contains("FA"), "{label}: {sddl}");
+            assert!(ace_for(&sddl, "BA").contains("FA"), "{label}: {sddl}");
+            assert!(!ace_for(&sddl, "BU").contains("FA"), "{label}: {sddl}");
+            assert!(!ace_for(&sddl, "AU").contains("FA"), "{label}: {sddl}");
+            assert!(!ace_for(&sddl, "BU").contains("FW"), "{label}: {sddl}");
+            assert!(!ace_for(&sddl, "AU").contains("GW"), "{label}: {sddl}");
+            assert!(
+                ace_for(&sddl, "BU").contains("FRFX") || ace_for(&sddl, "BU").contains("0x1200a9"),
+                "{label} BU 应保留读取执行权限: {sddl}"
+            );
+            assert!(!sddl.contains(";;;WD)"), "{label} 不得放行 Everyone: {sddl}");
+        }
+        let exe_sddl_before = read_dacl_sddl(&l.exe_of("1.0.0"));
+        let zip_sddl_before = read_dacl_sddl(&l.plugins_of("1.0.0").join("demo.zip"));
+
+        let data_sddl = read_dacl_sddl(&l.data_dir());
+        assert!(data_sddl.starts_with("D:P"), "data DACL: {data_sddl}");
+        assert!(
+            ace_for_current_user(&data_sddl, &sid).contains("FA"),
+            "data 当前用户须可读写: {data_sddl}"
+        );
+        let data_file_sddl = read_dacl_sddl(&l.data_dir().join("state.json"));
+        assert!(
+            ace_for_current_user(&data_file_sddl, &sid).contains("FA"),
+            "data 子文件当前用户须可读写: {data_file_sddl}"
+        );
+        let cfg_sddl = read_dacl_sddl(&d.join("config.json"));
+        assert!(cfg_sddl.starts_with("D:P"), "config DACL: {cfg_sddl}");
+        assert!(
+            ace_for_current_user(&cfg_sddl, &sid).contains("FA"),
+            "config 当前用户须可读写: {cfg_sddl}"
+        );
+
+        // 幂等：重复应用得到相同 DACL；且 bin 内容仍可读（当前用户/管理员可执行）
+        apply_install_acl(&l).unwrap();
+        assert_eq!(read_dacl_sddl(&l.bin_dir()), bin_dir, "ACL 应用必须幂等");
+        assert_eq!(read_dacl_sddl(&l.exe_of("1.0.0")), exe_sddl_before, "exe ACL 幂等");
+        assert_eq!(
+            read_dacl_sddl(&l.plugins_of("1.0.0").join("demo.zip")),
+            zip_sddl_before,
+            "plugins ACL 幂等"
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 
     // ---- P1 四类用例 ----

@@ -93,7 +93,8 @@ pub(crate) fn cmd_selfcheck() -> Result<(), String> {
     // 9. zip 插件（治理状态）
     let app_dir = std::env::current_dir().unwrap_or_default();
     let log = events::EventLog::new(&app_dir);
-    let loaded = plugins_loader::load_all(&app_dir, &log);
+    let allow_unsigned = config::allow_unsigned_plugins_from_file(&app_dir.join("config.json"));
+    let loaded = plugins_loader::load_all(&app_dir, &log, allow_unsigned);
     let _libs = loaded.libs;
     let mut host = loaded.host;
     host.dispatch_config(&cfg);

@@ -54,7 +54,8 @@ pub(crate) fn cmd_plugin_install(zip: &str) -> Result<(), String> {
         return Err("用法: wbox-rs plugin-install <zip 路径>".into());
     }
     let app_dir = std::env::current_dir().unwrap_or_default();
-    let msg = plugins_loader::install_zip(&app_dir, std::path::Path::new(zip))?;
+    let allow_unsigned = config::allow_unsigned_plugins_from_file(&app_dir.join("config.json"));
+    let msg = plugins_loader::install_zip(&app_dir, std::path::Path::new(zip), allow_unsigned)?;
     println!("[plugin-install] {}", msg);
     Ok(())
 }
@@ -64,7 +65,8 @@ pub(crate) fn cmd_plugin_install(zip: &str) -> Result<(), String> {
 pub(crate) fn cmd_plugins() -> Result<(), String> {
     let app_dir = std::env::current_dir().unwrap_or_default();
     let log = events::EventLog::new(&app_dir);
-    let loaded = plugins_loader::load_all(&app_dir, &log);
+    let allow_unsigned = config::allow_unsigned_plugins_from_file(&app_dir.join("config.json"));
+    let loaded = plugins_loader::load_all(&app_dir, &log, allow_unsigned);
     let _libs = loaded.libs;
     let host = loaded.host;
     println!("已安装插件: {:?}", host.ids());
@@ -91,7 +93,8 @@ pub(crate) fn cmd_plugin(ids_arg: &str) -> Result<(), String> {
     let app_dir = std::env::current_dir().unwrap_or_default();
     let log = events::EventLog::new(&app_dir);
 
-    let loaded = plugins_loader::load_all(&app_dir, &log);
+    let allow_unsigned = config::allow_unsigned_plugins_from_file(&app_dir.join("config.json"));
+    let loaded = plugins_loader::load_all(&app_dir, &log, allow_unsigned);
     let _libs = loaded.libs;
     let mut host = loaded.host;
     host.retain_ids(&ids)?;

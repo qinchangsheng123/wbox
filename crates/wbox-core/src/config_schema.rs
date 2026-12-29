@@ -21,6 +21,8 @@ pub struct Issue {
 #[derive(Clone, Copy)]
 enum Kind {
     Bool,
+    /// 安全关键布尔：只接受 JSON 布尔，字符串/数字等一律不自动转换并回退默认 false。
+    StrictBool,
     Int,
     Float,
     List,
@@ -36,6 +38,7 @@ struct Rule {
 }
 
 const fn bool_r() -> Rule { Rule { kind: Kind::Bool, lo: None, hi: None } }
+const fn strict_bool_r() -> Rule { Rule { kind: Kind::StrictBool, lo: None, hi: None } }
 const fn int_r(lo: f64, hi: f64) -> Rule { Rule { kind: Kind::Int, lo: Some(lo), hi: Some(hi) } }
 const fn float_r(lo: f64, hi: f64) -> Rule { Rule { kind: Kind::Float, lo: Some(lo), hi: Some(hi) } }
 const fn list_r() -> Rule { Rule { kind: Kind::List, lo: None, hi: None } }
@@ -55,6 +58,7 @@ const PROTECT_MUST_HAVE: &[&str] = &["explorer.exe"];
 /// 与官方插件 manifest.settings 声明的字段，保证坏类型不会让 serde 整份配置反序列化失败。
 static RULES: &[(&str, Rule)] = &[
     // ---- 生产 CORE_SPEC ----
+    ("allow_unsigned_plugins", strict_bool_r()),
     ("poll_interval_sec", float_r(0.2, 60.0)),
     ("poll_fast_sec", float_r(0.1, 10.0)),
     ("exit_grace_sec", int_r(0.0, 300.0)),
@@ -237,6 +241,10 @@ fn coerce(value: &Value, rule: &Rule) -> (Option<Value>, Option<String>) {
             }
             _ => (None, Some(format!("需要布尔值，收到 {}", value))),
         },
+        Kind::StrictBool => match value {
+            Value::Bool(b) => (Some(Value::Bool(*b)), None),
+            _ => (None, Some(format!("需要布尔值（不自动转换），收到 {}", value))),
+        },
         Kind::Int | Kind::Float => {
             let n = match as_num(value) {
                 Some(n) => n,
@@ -365,9 +373,12 @@ pub fn validate(root: &mut Value, defaults: &Value) -> Vec<Issue> {
         };
         let (new, why) = coerce(&got, rule);
         let Some(why) = why else { continue };
-        let final_val = new.unwrap_or_else(|| {
+        let mut final_val = new.unwrap_or_else(|| {
             get_path(defaults, path).cloned().unwrap_or(Value::Null)
         });
+        if matches!(rule.kind, Kind::StrictBool) {
+            final_val = Value::Bool(final_val.as_bool().unwrap_or(false));
+        }
         if set_path(root, path, final_val.clone()) {
             issues.push(Issue { path: (*path).to_string(), got, value: final_val, why });
         }
@@ -428,6 +439,7 @@ mod tests {
         json!({
             "desktop_hud": { "position": "top-right" },
             "afterburner_enabled": true,
+            "allow_unsigned_plugins": false,
             "tick_sec": 60,
             "poll_interval_sec": 2.0,
             "icon_style": "red"
@@ -511,5 +523,34 @@ mod tests {
         assert!(issues.iter().any(|i| i.path == "tick_sec"));
         assert!(issues.iter().any(|i| i.path == "poll_interval_sec"));
         assert!(issues.iter().any(|i| i.path == "rtss_processes"));
+    }
+
+    #[test]
+    fn allow_unsigned_plugins_requires_strict_bool_and_falls_back_false() {
+        for bad in [
+            json!("true"),
+            json!("1"),
+            json!(1),
+            json!(0),
+            json!(null),
+            json!({}),
+            json!([]),
+        ] {
+            let mut v = json!({"allow_unsigned_plugins": bad});
+            let issues = validate_t(&mut v);
+            assert_eq!(v["allow_unsigned_plugins"], false, "非法值必须回退 false: {bad}");
+            assert!(
+                issues.iter().any(|i| i.path == "allow_unsigned_plugins"),
+                "非法值必须记录 Issue: {bad} -> {issues:?}"
+            );
+        }
+        let mut ok = json!({"allow_unsigned_plugins": true});
+        let issues = validate_t(&mut ok);
+        assert_eq!(ok["allow_unsigned_plugins"], true);
+        assert!(!issues.iter().any(|i| i.path == "allow_unsigned_plugins"));
+        let mut off = json!({"allow_unsigned_plugins": false});
+        let issues = validate_t(&mut off);
+        assert_eq!(off["allow_unsigned_plugins"], false);
+        assert!(issues.is_empty(), "缺省 false 不应产生 Issue: {issues:?}");
     }
 }

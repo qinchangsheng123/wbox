@@ -3,71 +3,6 @@
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-
-/// 管道请求中附带会话令牌的字段名。
-pub const AUTH_FIELD: &str = "auth";
-/// 鉴权错误码：缺少令牌。
-pub const AUTH_REQUIRED: &str = "AUTH_REQUIRED";
-/// 鉴权错误码：令牌不匹配/已失效。
-pub const AUTH_INVALID: &str = "AUTH_INVALID";
-
-/// 运行期令牌文件名：按 instance_key + pipe_name 双因素哈希隔离，不暴露配置原文。
-pub fn auth_token_file_name(instance_key: &str, pipe_name: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in instance_key
-        .as_bytes()
-        .iter()
-        .chain(b"\0".iter())
-        .chain(pipe_name.as_bytes().iter())
-    {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("auth-token-{:016x}.token", h)
-}
-
-/// 令牌文件路径：固定落在应用目录的 data/ 下，与插件私有状态同受 app_dir 权限约束。
-pub fn auth_token_path(base_dir: &Path, instance_key: &str, pipe_name: &str) -> PathBuf {
-    base_dir
-        .join("data")
-        .join(auth_token_file_name(instance_key, pipe_name))
-}
-
-/// 读取运行期令牌文件；缺失/空文件返回 None（调用方应发送无令牌请求并处理 AUTH_REQUIRED）。
-pub fn read_auth_token(base_dir: &Path, instance_key: &str, pipe_name: &str) -> Option<String> {
-    let text = std::fs::read_to_string(auth_token_path(base_dir, instance_key, pipe_name)).ok()?;
-    let token = text.trim().to_string();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
-}
-
-/// 给请求对象附带令牌（仅当未显式提供且令牌文件可读时）。
-pub fn attach_auth_token(
-    request: &mut Value,
-    base_dir: &Path,
-    instance_key: &str,
-    pipe_name: &str,
-) {
-    if request.get(AUTH_FIELD).is_some() {
-        return;
-    }
-    if let Some(token) = read_auth_token(base_dir, instance_key, pipe_name) {
-        if let Some(obj) = request.as_object_mut() {
-            obj.insert(AUTH_FIELD.to_string(), Value::String(token));
-        }
-    }
-}
-
-/// 供守护进程内运行的插件/HostApi 客户端使用：应用目录取进程当前目录（守护工作目录）。
-pub fn attach_auth_token_from_cwd(request: &mut Value, pipe_name: &str) {
-    let base = std::env::current_dir().unwrap_or_default();
-    let key = crate::config::instance_key_from_file(&base.join("config.json"));
-    attach_auth_token(request, &base, &key, pipe_name);
-}
 
 /// 命令传输抽象：生产实现为命名管道，单测可注入内存 mock。
 pub trait DaemonTransport: Send + Sync {
@@ -79,8 +14,6 @@ pub struct NamedPipeTransport;
 
 impl DaemonTransport for NamedPipeTransport {
     fn request(&self, pipe_name: &str, request: &Value) -> Result<Value, String> {
-        let mut request = request.clone();
-        attach_auth_token_from_cwd(&mut request, pipe_name);
         let mut f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -202,6 +135,10 @@ mod tests {
         assert_eq!(seen[0]["items"][0]["path"][0], "desktop_hud");
         assert_eq!(seen[0]["items"][0]["path"][1], "show_cpu");
         assert_eq!(seen[0]["items"][0]["value"], false);
+        assert!(
+            seen[0].get("auth").is_none(),
+            "写/控制请求不再携带 auth 字段，访问控制由命名管道 DACL 承担"
+        );
     }
 
     #[test]
@@ -224,46 +161,17 @@ mod tests {
     }
 
     #[test]
-    fn auth_error_code_is_preserved_for_callers() {
+    fn command_error_code_is_preserved_for_callers() {
         let mock = MockTransport {
             seen: Mutex::new(Vec::new()),
             reply: json!({
                 "ok": false,
-                "code": AUTH_REQUIRED,
-                "error": "该写/控制命令需要守护会话令牌"
+                "code": "E_DENIED",
+                "error": "权限不足"
             }),
         };
         let err = config_patch_with(&mock, "p", &[(vec!["icon_style"], json!("red"))]).unwrap_err();
-        assert!(err.contains(AUTH_REQUIRED), "{}", err);
-        assert!(err.contains("需要守护会话令牌"), "{}", err);
-    }
-
-    #[test]
-    fn auth_token_path_is_isolated_and_attach_reads_file() {
-        let base = std::env::temp_dir().join(format!(
-            "wbox-core-auth-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(base.join("data")).unwrap();
-        let p1 = auth_token_path(&base, "inst-a", "pipe-a");
-        let p2 = auth_token_path(&base, "inst-b", "pipe-a");
-        let p3 = auth_token_path(&base, "inst-a", "pipe-b");
-        assert_ne!(p1, p2, "不同 instance_key 必须隔离令牌文件");
-        assert_ne!(p1, p3, "不同 pipe_name 必须隔离令牌文件");
-        std::fs::write(&p1, b" token-abc \n").unwrap();
-        assert_eq!(read_auth_token(&base, "inst-a", "pipe-a").as_deref(), Some("token-abc"));
-        assert!(read_auth_token(&base, "inst-b", "pipe-a").is_none());
-        let mut req = json!({"cmd": "config_patch"});
-        attach_auth_token(&mut req, &base, "inst-a", "pipe-a");
-        assert_eq!(req[AUTH_FIELD], "token-abc");
-        // 已有显式令牌不覆盖
-        let mut explicit = json!({"cmd": "config_patch", "auth": "manual"});
-        attach_auth_token(&mut explicit, &base, "inst-a", "pipe-a");
-        assert_eq!(explicit[AUTH_FIELD], "manual");
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(err.contains("E_DENIED"), "{}", err);
+        assert!(err.contains("权限不足"), "{}", err);
     }
 }

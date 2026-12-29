@@ -1,0 +1,156 @@
+name: WBOX-RS Release (Draft)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 1.0.0-rc.18)"
+        required: true
+        default: "1.0.0-rc.18"
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TERM_COLOR: always
+      WBOX_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (x86_64-pc-windows-gnu)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Setup MSYS2 MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test workspace offline
+        run: cargo test --workspace --offline
+
+      - name: Check 8 plugin crates offline
+        run: |
+          $ErrorActionPreference = "Stop"
+          $plugins = @(
+            "plugin-ace", "plugin-afterburner", "plugin-desktop-hud", "plugin-gamepp",
+            "plugin-idle-shutdown", "plugin-local-ai", "plugin-popup", "plugin-shutdown-bin"
+          )
+          foreach ($p in $plugins) {
+            cargo check --offline -p $p
+            if ($LASTEXITCODE -ne 0) { throw "cargo check failed: $p" }
+          }
+
+      - name: Build release binaries offline
+        run: cargo build --release --offline --bins
+
+      - name: Write temporary signing key from Secret
+        env:
+          WBOX_MINISIGN_KEY_B64: ${{ secrets.WBOX_MINISIGN_KEY_B64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WBOX_MINISIGN_KEY_B64)) {
+            throw "Missing repository secret WBOX_MINISIGN_KEY_B64 (base64 of tools/minisign.key content)"
+          }
+          $key = Join-Path $env:RUNNER_TEMP "wbox-minisign.key"
+          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:WBOX_MINISIGN_KEY_B64))
+          "WBOX_TMP_KEY=$key" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package signed official plugin zips
+        env:
+          WBOX_MINGW_GCC: "C:\\msys64\\mingw64\\bin\\x86_64-w64-mingw32-gcc.exe"
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tools/package_plugins.py --root . --dist-dir dist\plugins --key $env:WBOX_TMP_KEY
+          if ($LASTEXITCODE -ne 0) { throw "package_plugins.py failed" }
+
+      - name: Pack signed release bundle
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:WBOX_VERSION
+          pwsh -NoProfile -File tools\release-pack.ps1 `
+            -Version $ver `
+            -ExeRoot target\release `
+            -PluginsDir dist\plugins `
+            -OutRoot dist-release `
+            -KeyPath $env:WBOX_TMP_KEY `
+            -Force
+          if ($LASTEXITCODE -ne 0) { throw "release-pack.ps1 failed" }
+
+      - name: Build Setup.exe and external release zip
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:WBOX_VERSION
+          $bundle = "dist-release\v$ver"
+          $payloadZip = Join-Path $env:RUNNER_TEMP "wbox-payload.zip"
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $payloadZip -Force
+          $setup = "dist-release\WBOX-RS-v$ver-Setup.exe"
+          Copy-Item "target\release\wbox_setup.exe" $setup -Force
+          $stream = [IO.File]::Open($setup, [IO.FileMode]::Append, [IO.FileAccess]::Write)
+          try {
+            $bytes = [IO.File]::ReadAllBytes($payloadZip)
+            $stream.Write($bytes, 0, $bytes.Length)
+          } finally {
+            $stream.Close()
+          }
+          $pkg = "dist-release\pkg"
+          Remove-Item $pkg -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path (Join-Path $pkg 'plugins') -Force | Out-Null
+          Copy-Item $setup (Join-Path $pkg "WBOX-RS-v$ver-Setup.exe")
+          Copy-Item (Join-Path $bundle 'plugins\*.zip') (Join-Path $pkg 'plugins')
+          Copy-Item (Join-Path $bundle 'docs\插件功能说明.txt') (Join-Path $pkg 'plugins\插件功能说明.txt')
+          Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath "dist-release\WBOX-RS-v$ver.zip" -Force
+          Remove-Item $pkg -Recurse -Force
+
+      - name: Generate aggregate SHA256SUMS.txt
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:WBOX_VERSION
+          $root = (Resolve-Path 'dist-release').Path
+          $files = @(
+            "dist-release\WBOX-RS-v$ver-Setup.exe",
+            "dist-release\WBOX-RS-v$ver.zip"
+          )
+          $files += Get-ChildItem "dist-release\v$ver\plugins" -Filter *.zip |
+            Sort-Object Name | ForEach-Object { $_.FullName }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+            $rel = $f.Substring($root.Length + 1).Replace('\', '/')
+            "$h  $rel"
+          }
+          $lines | Set-Content -Path "dist-release\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist-release\SHA256SUMS.txt"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WBOX-RS-v${{ inputs.version }}
+          path: |
+            dist-release/WBOX-RS-v${{ inputs.version }}-Setup.exe
+            dist-release/WBOX-RS-v${{ inputs.version }}.zip
+            dist-release/SHA256SUMS.txt
+            dist-release/v${{ inputs.version }}/
+
+      - name: Cleanup temporary signing key
+        if: always()
+        run: |
+          if ($env:WBOX_TMP_KEY) {
+            Remove-Item -LiteralPath $env:WBOX_TMP_KEY -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem $env:RUNNER_TEMP -Filter 'wbox-payload.zip' -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue

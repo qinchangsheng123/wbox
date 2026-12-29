@@ -1,4 +1,4 @@
-// 守护主循环与配置问题日志，从 main.rs 拆出（P5）；P3/P4 的令牌与看门狗接线也在此。
+// 守护主循环与配置问题日志，从 main.rs 拆出（P5）；P3/P4 的管道与看门狗接线也在此。
 
 use wbox_core::plugin::{SessionEvent, TickEnv};
 use wbox_core::{config, config_schema, events, gates, game_lib, procs, throttle, wmi_events};
@@ -111,28 +111,6 @@ pub(crate) fn cmd_run() -> Result<(), String> {
     };
     stage(1, "config+mutex+pidfile", t_boot, &log);
 
-    // P3：每会话随机令牌，写入按 instance_key/pipe_name 隔离且 ACL 收紧的运行期文件；
-    // Drop 时清理。令牌本身不写任何日志。
-    let auth_token = pipe::generate_auth_token();
-    let _token_guard = match pipe::AuthTokenFile::create(
-        &app_dir_run,
-        &inst_key,
-        &cfg.pipe_name,
-        &auth_token,
-    ) {
-        Ok(g) => {
-            log.write("auth", "会话令牌文件已就绪（同用户受控可读）");
-            Some(g)
-        }
-        Err(e) => {
-            log.write(
-                "auth",
-                &format!("严重：会话令牌文件创建失败，写/控制命令将返回 AUTH_REQUIRED: {}", e),
-            );
-            None
-        }
-    };
-
     let log_beat = log.clone();
     // 运行时快照（设置页「进程事件 / 插件健康」经 status 请求读取）
     let wmi_health = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -164,10 +142,10 @@ pub(crate) fn cmd_run() -> Result<(), String> {
             app_dir_run.clone(),
             cfg_path.to_path_buf(),
             std::sync::Arc::clone(&config_refresh),
-            auth_token.clone(),
         );
         ctx.log = log.clone();
-        pipe::serve_forever_with(
+        let log_pipe_err = log.clone();
+        let pipe_result = pipe::serve_forever_with_error(
             &cfg.pipe_name,
             move |text| {
                 let trimmed = text.trim();
@@ -198,7 +176,14 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                 }
                 "pong".to_string()
             },
+            move |msg| {
+                log_pipe_err.write("pipe", msg);
+                eprintln!("{}", msg);
+            },
         );
+        if let Err(e) = pipe_result {
+            return Err(e);
+        }
     stage(2, "pipe-serve-spawned", t_boot, &log);
     }
 
@@ -269,7 +254,8 @@ pub(crate) fn cmd_run() -> Result<(), String> {
         tray::nudge_async_startup(move |msg| lg.write("tray", &msg));
     }
 
-    let loaded = plugins_loader::load_all(&app_dir_run, &log);
+    let allow_unsigned = config::allow_unsigned_plugins_from_file(cfg_path);
+    let loaded = plugins_loader::load_all(&app_dir_run, &log, allow_unsigned);
     stage(7, "plugins-loaded", t_boot, &log);
     let mut libs = loaded.libs; // 进程生命周期内保活（不 FreeLibrary）
     let mut host = loaded.host;
@@ -359,7 +345,8 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                     host.dispatch_on_exit("reload", &logger);
                 }
                 log_host_notices(&mut host, &log_tick);
-                let reloaded = plugins_loader::load_all(&app_dir_run, &log_tick);
+                let allow_unsigned = config::allow_unsigned_plugins_from_file(cfg_path);
+                let reloaded = plugins_loader::load_all(&app_dir_run, &log_tick, allow_unsigned);
                 // 旧、新 DLL 全部保活到本进程结束：插件可能起线程/窗口，不能 FreeLibrary
                 libs.extend(reloaded.libs);
                 host = reloaded.host;

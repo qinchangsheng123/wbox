@@ -106,12 +106,10 @@ pub fn daemon_command(pipe_name: &str, request: Value, action: &str) -> Result<V
 /// 与 daemon_command 相同，但显式指定配置文件路径（用于测试与固定应用目录调用）。
 pub(crate) fn daemon_command_with_cfg(
     pipe_name: &str,
-    mut request: Value,
-    cfg_path: &Path,
+    request: Value,
+    _cfg_path: &Path,
     action: &str,
 ) -> Result<Value, String> {
-    // 受信 GUI/脚本调用通路：自动附带同用户运行期会话令牌（只读命令服务端不强制）。
-    crate::pipe::attach_auth_from_cfg(&mut request, cfg_path, pipe_name);
     let reply = crate::pipe::client_json(pipe_name, &request)
         .map_err(|e| map_pipe_error(&e, action))?;
     if reply.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -150,8 +148,7 @@ pub fn config_patch(
         .iter()
         .map(|(path, value)| json!({"path": *path, "value": value}))
         .collect();
-    let mut request = json!({"cmd": "config_patch", "items": payload});
-    crate::pipe::attach_auth_from_cfg(&mut request, cfg_path, pipe_name);
+    let request = json!({"cmd": "config_patch", "items": payload});
     match crate::pipe::client_json(pipe_name, &request) {
         Ok(reply) => {
             if reply.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -426,56 +423,47 @@ mod tests {
     }
 
     #[test]
-    fn config_patch_auth_failure_includes_code_and_never_falls_back_offline() {
-        let pipe = unique_pipe("auth-fail");
+    fn config_patch_command_error_with_code_never_falls_back_offline() {
+        let pipe = unique_pipe("cmd-fail");
         crate::pipe::serve_forever_with(&pipe, |_| {}, |_text| {
-            r#"{"ok":false,"code":"AUTH_REQUIRED","error":"该写/控制命令需要守护会话令牌"}"#
-                .to_string()
+            r#"{"ok":false,"code":"E_DENIED","error":"权限不足，命令被拒绝"}"#.to_string()
         });
-        let dir = temp_cfg_dir("auth-fail");
+        let dir = temp_cfg_dir("cmd-fail");
         let cfg_path = dir.join("config.json");
         let original = r#"{"ui_theme":"dark"}"#;
         std::fs::write(&cfg_path, original).unwrap();
         let err = config_patch(&pipe, &cfg_path, &[(&["ui_theme"], json!("light"))]).unwrap_err();
-        assert!(err.contains("AUTH_REQUIRED"), "鉴权失败必须带显式错误码: {}", err);
-        assert!(err.contains("需要守护会话令牌"), "{}", err);
+        assert!(err.contains("E_DENIED"), "命令级失败必须带显式错误码: {}", err);
+        assert!(err.contains("权限不足"), "{}", err);
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             original,
-            "AUTH_REQUIRED 绝不能触发离线写回退覆盖配置"
+            "命令级失败绝不能触发离线写回退覆盖配置"
         );
         assert!(!dir.join("config_issues.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn config_patch_and_daemon_command_attach_runtime_token() {
-        let dir = temp_cfg_dir("auth-attach");
+    fn config_patch_and_daemon_command_send_no_auth_field() {
+        let dir = temp_cfg_dir("no-auth-field");
         let cfg_path = dir.join("config.json");
-        std::fs::write(&cfg_path, r#"{"instance_key":"inst-auth","ui_theme":"dark"}"#).unwrap();
-        let pipe = unique_pipe("auth-attach");
-        let token = "token-abc-123";
-        let guard = crate::pipe::AuthTokenFile::create(&dir, "inst-auth", &pipe, token)
-            .expect("令牌文件应创建成功");
+        std::fs::write(&cfg_path, r#"{"ui_theme":"dark"}"#).unwrap();
+        let pipe = unique_pipe("no-auth-field");
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let seen_srv = std::sync::Arc::clone(&seen);
         crate::pipe::serve_forever_with(&pipe, |_| {}, move |text| {
             let req: Value = serde_json::from_str(text).unwrap_or(Value::Null);
             seen_srv.lock().unwrap().push(req.clone());
-            if req["auth"] == token {
-                r#"{"ok":true,"config":{"ui_theme":"light"},"issues":[]}"#.to_string()
-            } else {
-                r#"{"ok":false,"code":"AUTH_REQUIRED","error":"缺少令牌"}"#.to_string()
-            }
+            r#"{"ok":true,"config":{"ui_theme":"light"},"issues":[]}"#.to_string()
         });
         let outcome =
             config_patch(&pipe, &cfg_path, &[(&["ui_theme"], json!("light"))]).unwrap();
         assert_eq!(outcome.mode, ConfigPatchMode::AppliedOnline);
-        assert_eq!(
-            seen.lock().unwrap()[0]["auth"], token,
-            "config_patch 必须自动附带运行期令牌"
+        assert!(
+            seen.lock().unwrap()[0].get("auth").is_none(),
+            "请求体不再携带已移除的 auth 字段"
         );
-        // daemon_command 显式 cfg_path 路径同样自动附带
         let reply = daemon_command_with_cfg(
             &pipe,
             json!({"cmd": "guard_task_state"}),
@@ -484,23 +472,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply["ok"], true);
-        assert_eq!(
-            seen.lock().unwrap()[1]["auth"], token,
-            "daemon_command 必须自动附带运行期令牌"
-        );
-        drop(guard);
         assert!(
-            !wbox_core::platform::daemon::auth_token_path(&dir, "inst-auth", &pipe).exists(),
-            "令牌文件退出/Drop 后必须清理"
+            seen.lock().unwrap()[1].get("auth").is_none(),
+            "daemon_command 请求体不携带 auth 字段"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn daemon_command_auth_error_is_visible_with_code() {
-        let pipe = unique_pipe("auth-cmd");
+    fn daemon_command_error_is_visible_with_code() {
+        let pipe = unique_pipe("cmd-code");
         crate::pipe::serve_forever_with(&pipe, |_| {}, |_text| {
-            r#"{"ok":false,"code":"AUTH_INVALID","error":"令牌无效或已过期"}"#.to_string()
+            r#"{"ok":false,"code":"E_DENIED","error":"权限不足"}"#.to_string()
         });
         let err = crate::store::daemon_command(
             &pipe,
@@ -508,7 +491,7 @@ mod tests {
             "停止守护",
         )
         .unwrap_err();
-        assert!(err.contains("AUTH_INVALID"), "{}", err);
-        assert!(err.contains("令牌无效"), "{}", err);
+        assert!(err.contains("E_DENIED"), "{}", err);
+        assert!(err.contains("权限不足"), "{}", err);
     }
 }

@@ -266,7 +266,7 @@ fn set_config_icon_style(target: &Path, style: IconStyle) -> Result<(), String> 
 
 fn default_root() -> PathBuf {
     let base = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    PathBuf::from(base).join("WBOX-RS")
+    PathBuf::from(base).join("WBOX")
 }
 
 fn copy_dir_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
@@ -632,6 +632,8 @@ fn setup_install(o: &SetupOpts) -> Result<String, String> {
         None
     };
     installer::init(&l)?;
+    // 安全边界：默认/自定义安装根均显式收紧 bin/ ACL，data/ 与 config.json 保留当前用户读写。
+    installer::apply_install_acl(&l)?;
     if l.version_dir(&man.version).is_dir() {
         installer::verify_installed_version(&l, &man.version)?;
     } else {
@@ -680,6 +682,8 @@ fn setup_install(o: &SetupOpts) -> Result<String, String> {
             }
         }
     }
+    // add-version 落盘后再统一收紧一次，保证新版本 exe/plugins 的显式 DACL 到位。
+    installer::apply_install_acl(&l)?;
     create_shortcuts(&target).map_err(|e| format!("创建快捷方式失败：{}", e))?;
 
     let mut launched = false;
@@ -922,6 +926,7 @@ fn run(l: &Layout, cmd: &str, rest: &[String]) -> Result<String, String> {
     match cmd {
         "init" => {
             let st = installer::init(l)?;
+            installer::apply_install_acl(l)?;
             Ok(format!("init ok: {}", serde_json::to_string(&st).unwrap()))
         }
         "add-version" => {
@@ -1061,6 +1066,13 @@ mod setup_tests {
         assert_eq!(o.task.as_deref(), Some("MyTask"));
         assert!(!o.no_task);
         assert!(!o.uninstall);
+    }
+
+    #[test]
+    fn default_root_is_programfiles_wbox() {
+        let expected_base =
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        assert_eq!(default_root(), PathBuf::from(expected_base).join("WBOX"));
     }
 
     #[test]

@@ -21,7 +21,7 @@ WBOX（僚机）的纯 Rust 重写版：Windows x64、纯 Rust DLL 插件、mini
 
 - 守护进程：游戏会话联动、ACE 防护、插件宿主与热重载、托盘、诊断。
 - 设置面板：CPUI 风格设置窗口、插件安装/开关、配色与皮肤。
-- 安装器：版本目录、校验链、计划任务与快捷方式；`wbox_setup` 自解压安装入口。
+- 安装器：版本目录、校验链、计划任务与快捷方式；`wbox_setup` 自解压安装入口（默认安装根 `%ProgramFiles%\WBOX`，支持 `/DIR=` 显式指定；安装时收紧 `bin/` NTFS ACL）。
 - 8 个官方插件（源码在本仓库 `crates/plugin-*`，已签名 zip 包和下载见独立插件库）：
   - `ace` 1.1.3、`afterburner` 1.1.3、`desktop_hud` 1.2.11、`gamepp` 1.1.3
   - `idle_shutdown` 1.4.1、`local_ai` 1.0.3、`popup` 1.1.3、`shutdown_bin` 1.1.5
@@ -43,7 +43,7 @@ wbox-rs.exe events             # WMI ProcessStartTrace 6 秒冒烟
 离线依赖固化在 `vendor/`，`.cargo/config.toml` 指向 vendored sources。
 
 ```powershell
-$env:PATH = 'C:\msys64\mingw64\bin;C:\Users\YourName\.cargo\bin;' + (Join-Path $PWD 'tools\mingw-bin') + ';' + $env:PATH
+$env:PATH = 'C:\msys64\mingw64\bin;' + (Join-Path $env:USERPROFILE '.cargo\bin') + ';' + (Join-Path $PWD 'tools\mingw-bin') + ';' + $env:PATH
 $env:RUSTFLAGS = '-C linker=C:/msys64/mingw64/bin/x86_64-w64-mingw32-gcc.exe'
 $env:CARGO_TARGET_DIR = (Join-Path $PWD 'target\build')
 
@@ -52,6 +52,33 @@ cargo build --release --offline
 ```
 
 模板与插件必须使用同一把 `wbox_core` 和同一 Rust 工具链/目标编译。
+
+## 插件签名与公开发布说明
+
+### 签名校验（默认强制）
+
+- 当前版本**默认仅加载官方 minisign 签名插件包**：`wbox_core` 内置发布公钥，`plugin.json.signature` 必须是入口 DLL 原始字节的 minisign 签名；未签名、缺少 `signature` 字段、被篡改或使用其他密钥签名的 zip/DLL 在加载与安装时一律拒载/拒装，不会进入 `libloading`。
+- 高风险可选开关：`config.json` 顶层布尔键 `allow_unsigned_plugins`（默认 `false`）。仅当显式设为 `true` 时，宿主/安装器才放行未签名或验签失败的插件，并在日志写入 `[WARN] allow_unsigned_plugins=true ...` 审计告警；可在设置面板「运行与健康」中开启（开启前必须确认高风险提示，取消则保持关闭）。
+- 开启该开关**不会**关闭 Zip-Slip 路径校验、包体积/条目数/解压总量上限、插件看门狗隔离与配置 schema 校验，但不再验证插件发布者身份；仅在你完全信任插件来源时临时开启，用后请关闭。默认推荐保持 `false`。
+- 安装器/官方发布仍使用 `release.json` 清单、exe/插件 SHA-256 与 minisign 全链校验（`wbox_installer verify`），不受该开发态高风险开关影响。
+
+### Windows SmartScreen 提示与文件核验
+
+- 本项目未购买商业 Authenticode 代码签名证书，直接下载的 `WBOX-RS-v<版本>-Setup.exe` 首次运行可能触发 Windows SmartScreen 提示（“Windows 已保护你的电脑”）。这是无商业证书时的常见提示，并非签名校验失败的替代判断。
+- 请只从官方发布页下载，并用随发布产出的 `SHA256SUMS.txt` 核对文件（PowerShell）：
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\WBOX-RS-v1.0.0-rc.18-Setup.exe
+Get-FileHash -Algorithm SHA256 .\WBOX-RS-v1.0.0-rc.18.zip
+Get-Content .\SHA256SUMS.txt
+```
+
+- 确认 `Get-FileHash` 输出的哈希与 `SHA256SUMS.txt` 中对应文件一致后，再选择“仍要运行”；若不一致请删除文件并重新从官方渠道下载，不要关闭系统安全防护。
+
+### 自动发布工作流（草案）
+
+- `.github/workflows/release.yml` 为 `workflow_dispatch` 手动触发草案：串联离线测试、8 插件离线 `cargo check`、release 构建、通过仓库 Secret `WBOX_MINISIGN_KEY_B64` 写入临时签名私钥、`tools/package_plugins.py` 签 8 个插件 zip、`tools/release-pack.ps1` 生成 bundle、打包外部 zip 与 `Setup.exe`，并输出覆盖发布文件的 `SHA256SUMS.txt`；`if: always()` 清理临时私钥。
+- 私钥只从 GitHub Secret 注入临时文件，绝不入库或回写仓库；`tools/minisign.key` 被 `.gitignore` 忽略且零追踪。
 
 ## 目录
 
@@ -82,4 +109,4 @@ wbox_core::export_plugin!(hello::build);
 - 规范与字段：[docs/PLUGIN-SPEC.md](docs/PLUGIN-SPEC.md)
 - 图文指南：[docs/插件开发指南.html](docs/插件开发指南.html)
 - 最小模板：[docs/plugin-template/](docs/plugin-template/README.md)
-- 包格式：zip 根目录 `plugin.json` + 入口 DLL；`signature` 是 DLL 原始字节的 minisign 文本，由 WBOX 发布密钥签发。
+- 包格式：zip 根目录 `plugin.json` + 入口 DLL；`signature` 是 DLL 原始字节的 minisign 文本，由 WBOX 发布密钥签发（默认强制；`allow_unsigned_plugins` 高风险开关见上）。

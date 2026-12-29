@@ -167,7 +167,7 @@ expression: cfg.to_json()
     "idle_timeout_sec": 120,
     "startup_timeout_sec": 120,
     "probe_interval_sec": 2.0,
-    "signal_path": "C:/Users/Default/.workbuddy/scripts/local_ai_request.json"
+    "signal_path": "C:/Users/Default/Documents/WBOX/local_ai_request.json"
   },
   "desktop_hud": {
     "enabled": true,

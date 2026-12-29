@@ -46,6 +46,7 @@ enum SAction {
     InstallPanel,
     UninstallPanel(String),
     ToggleAutostart(bool),
+    ToggleUnsignedPlugins(bool),
     SetBool(&'static str, bool),
     OpenDataDir,
     OpenLogs,
@@ -253,7 +254,7 @@ impl CPApp {
                 self.row_action(ui, sc, &mut y, "安装面板…", ".wbpanel 仅数据型", None, SAction::InstallPanel, false, true);
             }
 
-            // —— 三级 C：运行与健康（5~6 行，无滚动） ——
+            // —— 三级 C：运行与健康（6~7 行，无滚动） ——
             SettingsSub::Runtime => {
                 let (g_online, g_has, g_wmi, g_degraded, g_on, g_total) = {
                     let g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,6 +267,9 @@ impl CPApp {
                     else { "全部正常".to_string() };
                 let health_col = if g_online && g_has && g_degraded { Some(sc.pal.danger()) } else { None };
                 self.row_text(ui, sc, &mut y, "插件健康", &health, health_col, false, true);
+                let allow_unsigned = self.cfg.get_bool("allow_unsigned_plugins", false);
+                self.row_switch(ui, sc, &mut y, "允许未签名插件（高风险）", allow_unsigned,
+                    SAction::ToggleUnsignedPlugins(!allow_unsigned), true);
                 self.row_text(ui, sc, &mut y, "当前权限",
                     if self.env_admin { "管理员模式" } else { "标准模式" },
                     Some(if self.env_admin { sc.pal.on() } else { sc.pal.text2() }), false, true);
@@ -360,6 +364,20 @@ impl CPApp {
                         busy.store(false, std::sync::atomic::Ordering::SeqCst);
                         if let Some(w) = WAKER.get() { w.wake(); }
                     });
+                }
+            }
+            SAction::ToggleUnsignedPlugins(false) => {
+                if self.set_bool("allow_unsigned_plugins", false) {
+                    self.notify("已关闭未签名插件加载，强验签已恢复");
+                }
+            }
+            SAction::ToggleUnsignedPlugins(true) => {
+                if crate::platform::confirm_dialog(UNSIGNED_PLUGINS_RISK_TITLE, UNSIGNED_PLUGINS_RISK_BODY) {
+                    if self.set_bool("allow_unsigned_plugins", true) {
+                        self.notify("已开启未签名插件加载（高风险）；重启守护或重载插件后生效");
+                    }
+                } else {
+                    self.notify("已取消，保持强验签（allow_unsigned_plugins=false）");
                 }
             }
             SAction::SetBool(key, v) => { let _ = self.set_bool(key, v); }

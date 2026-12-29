@@ -1,6 +1,7 @@
 {
   "_说明": "WBOX-rs 测试版配置。键名与生产 app/config.json 一致，Rust 守护内部做兼容映射。",
   "ab_relaunch_sec": 30,
+  "allow_unsigned_plugins": false,
   "ace_age_sec": 300,
   "ace_cleanup": {
     "ace_dirs": [
@@ -114,7 +115,7 @@
     "n_gpu_layers": 999,
     "port": 8080,
     "probe_interval_sec": 2.0,
-    "signal_path": "C:/Users/Default/.workbuddy/scripts/local_ai_request.json",
+    "signal_path": "C:/Users/Default/Documents/WBOX/local_ai_request.json",
     "startup_timeout_sec": 120
   },
   "local_ai_enabled": true,
