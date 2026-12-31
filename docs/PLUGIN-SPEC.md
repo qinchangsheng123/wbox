@@ -1,6 +1,6 @@
 # WBOX-RS 插件规范（Rust DLL / minisign）
 
-适用版本：WBOX-RS 1.0.0-rc.18+（内核 ABI 3）。本规范只描述 **纯 Rust 插件**。
+适用版本：WBOX-RS 1.0.0-rc.19+（内核 ABI 3）。本规范只描述 **纯 Rust 插件**。
 Python 插件、Python 面板和普通用户模式不在本产品的支持范围内。
 
 ## 1. 包格式

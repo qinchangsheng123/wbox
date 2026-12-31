@@ -1,7 +1,7 @@
 {
   "id": "shutdown_bin",
   "name": "关机清回收站",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "api": 1,
   "icon": "trash",
   "order": 60,

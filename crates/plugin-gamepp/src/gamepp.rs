@@ -8,7 +8,7 @@ use wbox_plugin_linkage::{Linkage, LinkageSpec};
 pub fn build() -> Box<dyn Plugin> {
     Box::new(Linkage::new(LinkageSpec {
         id: "gamepp",
-        version: "1.1.3",
+        version: "1.1.4",
         names: &["gamepp.exe", "gamepplite.exe", "gamepplauncher.exe"],
         manage_family: true,
     }))

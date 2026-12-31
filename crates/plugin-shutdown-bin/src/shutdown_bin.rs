@@ -765,7 +765,7 @@ impl Plugin for ShutdownBinPlugin {
         "shutdown_bin"
     }
     fn version(&self) -> &'static str {
-        "1.1.5"
+        "1.1.6"
     }
     fn enabled(&self) -> bool {
         self.cfg.enabled

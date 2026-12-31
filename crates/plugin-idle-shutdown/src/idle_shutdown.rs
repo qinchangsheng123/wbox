@@ -816,7 +816,7 @@ impl Plugin for IdleShutdown {
         "idle_shutdown"
     }
     fn version(&self) -> &'static str {
-        "1.4.1"
+        "1.4.2"
     }
 
     fn enabled(&self) -> bool {

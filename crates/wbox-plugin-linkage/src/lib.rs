@@ -460,7 +460,7 @@ mod tests {
     fn on_exit_clears_owned_and_close_stage() {
         let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
-            version: "1.1.3",
+            version: "1.1.4",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -492,7 +492,7 @@ mod tests {
     fn default_conf_is_sane() {
         let lk = Linkage::new(LinkageSpec {
             id: "afterburner",
-            version: "1.1.3",
+            version: "1.1.4",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -511,7 +511,7 @@ mod tests {
     fn hot_disable_clears_pending_timers() {
         let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
-            version: "1.1.3",
+            version: "1.1.4",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -534,7 +534,7 @@ mod tests {
     fn resume_cancels_wm_close_sent_and_end_clears_relaunch() {
         let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
-            version: "1.1.3",
+            version: "1.1.4",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });

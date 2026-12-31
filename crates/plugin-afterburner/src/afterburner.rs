@@ -7,7 +7,7 @@ use wbox_plugin_linkage::{Linkage, LinkageSpec};
 pub fn build() -> Box<dyn Plugin> {
     Box::new(Linkage::new(LinkageSpec {
         id: "afterburner",
-        version: "1.1.3",
+        version: "1.1.4",
         names: &["msiafterburner.exe"],
         manage_family: true,
     }))

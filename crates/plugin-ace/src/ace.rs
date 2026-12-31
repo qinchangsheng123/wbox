@@ -735,7 +735,7 @@ impl Plugin for AcePlugin {
         "ace"
     }
     fn version(&self) -> &'static str {
-        "1.1.3"
+        "1.1.4"
     }
     fn enabled(&self) -> bool {
         self.ac.enabled || self.th.enabled

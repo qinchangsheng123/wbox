@@ -392,7 +392,7 @@ impl Plugin for LocalAiPlugin {
         "local_ai"
     }
     fn version(&self) -> &'static str {
-        "1.0.3"
+        "1.0.4"
     }
     fn enabled(&self) -> bool {
         self.inner

@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "wbox-rs"
-version = "1.0.0-rc.18"
+version = "1.0.0-rc.19"
 dependencies = [
  "cpui",
  "embed-resource",

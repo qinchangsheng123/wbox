@@ -1,7 +1,7 @@
-WBOX-RS v1.0.0-rc.18 插件功能说明
+WBOX-RS v1.0.0-rc.19 插件功能说明
 ==================================
 
-适用版本：WBOX-RS v1.0.0-rc.18（插件 ABI v3）
+适用版本：WBOX-RS v1.0.0-rc.19（插件 ABI v3）
 官方插件库：https://github.com/qinchangsheng123/wbox-plugins
 
 安装方法
