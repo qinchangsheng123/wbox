@@ -10,29 +10,6 @@ pub mod task;
 /// 守护可能写入的核心日志文件名（面板只经 platform 探测，不直接拼路径）。
 pub const CORE_LOG_FILE: &str = "guard_rs.log";
 
-struct StaGuard(bool);
-impl StaGuard {
-    fn new() -> Self {
-        let ok = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            )
-            .is_ok()
-        };
-        StaGuard(ok)
-    }
-}
-impl Drop for StaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
 /// 守护未运行时的“启动守护”物理边界：未运行的守护无法经命名管道处理启动请求，
 /// 因此面板只能通过这一个平台入口拉起计划任务（内部复用 guardctl::start_guard）。
 pub fn start_guard_when_offline() -> Result<String, String> {
@@ -273,7 +250,7 @@ pub fn pick_plugin_zip() -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
     };
-    let _sta = StaGuard::new();
+    let _sta = wbox_core::platform::win_sys::init_com_sta();
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -305,7 +282,7 @@ pub fn pick_panel_archive() -> Option<PathBuf> {
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     };
-    let _sta = StaGuard::new();
+    let _sta = wbox_core::platform::win_sys::init_com_sta();
     let filter = wide("面板包 (*.wbpanel;*.zip)\0*.wbpanel;*.zip\0所有文件\0*.*\0");
     let title = wide("安装面板");
     let mut file = [0u16; 2048];
@@ -384,11 +361,7 @@ pub fn open_folder(path: &Path) -> Result<(), String> {
 
 /// 用记事本打开文本文件。
 pub fn edit_text_file(path: &Path) -> Result<(), String> {
-    std::process::Command::new("notepad")
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    wbox_core::platform::win_sys::open_in_notepad(path)
 }
 
 /// 拉起同程序的面板子进程（托盘“打开设置”等入口用）。

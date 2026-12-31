@@ -148,90 +148,28 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// 手写 zip（STORED / DEFLATE 可选）供安装测试
+    /// 用 zip crate 构造测试包（STORED / DEFLATE 可选）
     fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let triples: Vec<(&str, &[u8], Vec<u8>)> = files.iter().map(|(n, d)| (*n, *d, d.to_vec())).collect();
-        zip_with(&triples, 0)
+        zip_with(files, zip::CompressionMethod::Stored)
     }
 
     fn deflate_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        zip_with(files, zip::CompressionMethod::Deflated)
+    }
+
+    fn zip_with(files: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
         use std::io::Write;
-        let triples: Vec<(&str, &[u8], Vec<u8>)> = files.iter().map(|(n, d)| {
-            let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(d).unwrap();
-            (*n, *d, enc.finish().unwrap())
-        }).collect();
-        zip_with(&triples, 8)
-    }
-
-    fn zip_with(files: &[(&str, &[u8], Vec<u8>)], method: u16) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-        let mut offset = 0u32;
-        for (name, uncomp, comp) in files {
-            let nb = name.as_bytes();
-            let crc = crc32(uncomp);
-            let mut h = Vec::new();
-            h.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
-            h.extend_from_slice(&20u16.to_le_bytes());
-            h.extend_from_slice(&0u16.to_le_bytes());
-            h.extend_from_slice(&method.to_le_bytes());
-            h.extend_from_slice(&0u16.to_le_bytes());
-            h.extend_from_slice(&0u16.to_le_bytes());
-            h.extend_from_slice(&crc.to_le_bytes());
-            h.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            h.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
-            h.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            h.extend_from_slice(&0u16.to_le_bytes());
-            h.extend_from_slice(nb);
-            h.extend_from_slice(comp);
-            let local_len = h.len() as u32;
-            out.extend_from_slice(&h);
-            let mut c = Vec::new();
-            c.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
-            c.extend_from_slice(&20u16.to_le_bytes());
-            c.extend_from_slice(&20u16.to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&method.to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&crc.to_le_bytes());
-            c.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            c.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
-            c.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&0u16.to_le_bytes());
-            c.extend_from_slice(&0u32.to_le_bytes());
-            c.extend_from_slice(&offset.to_le_bytes());
-            c.extend_from_slice(nb);
-            central.extend_from_slice(&c);
-            offset += local_len;
-        }
-        let cd_off = out.len() as u32;
-        let cd_size = central.len() as u32;
-        out.extend_from_slice(&central);
-        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
-
-    fn crc32(data: &[u8]) -> u32 {
-        let mut crc: u32 = 0xFFFF_FFFF;
-        for &b in data {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+            for (name, data) in files {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
             }
+            zw.finish().unwrap();
         }
-        crc ^ 0xFFFF_FFFF
+        buf.into_inner()
     }
 
     fn tmpbase(tag: &str) -> PathBuf {

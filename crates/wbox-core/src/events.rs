@@ -61,7 +61,8 @@ impl EventLog {
         Some(bytes)
     }
 
-    pub fn max_bytes(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn max_bytes(&self) -> u64 {
         self.max_bytes.load(Ordering::Relaxed)
     }
 

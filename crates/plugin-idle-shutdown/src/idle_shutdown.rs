@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 use wbox_core::config::IdleShutdownConf;
 use wbox_core::host_api::{HostApi, HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
@@ -334,12 +334,7 @@ fn activity_window_secs(poll_sec: u64, threshold_secs: u64) -> u64 {
     poll_sec.saturating_mul(3).max(90).min(threshold_secs)
 }
 
-/// 启用 SeShutdownPrivilege（v0.9.14，P10 根因修复）。
-fn enable_shutdown_privilege(host: &dyn HostApi) -> Result<(), String> {
-    host.enable_privilege("SeShutdownPrivilege")
-}
-
-/// 时间窗判定（纯函数，可测）。start==end 表示全天。
+/// 时间窗判定（纯函数，可测）。
 pub fn in_window(window: &str, hour: u32, minute: u32) -> bool {
     let (start, end): (u32, u32) = match window {
         "night" => (0, 8 * 60),
@@ -347,9 +342,6 @@ pub fn in_window(window: &str, hour: u32, minute: u32) -> bool {
         "always" => return true,
         _ => return false,
     };
-    if start == end {
-        return true;
-    }
     let now = hour * 60 + minute;
     now >= start && now < end
 }
@@ -384,11 +376,6 @@ pub fn decide(
         Some(s) if s >= threshold_secs => Decision::Shutdown,
         _ => Decision::Waiting,
     }
-}
-
-/// 进程内核+用户时间（100ns 单位），OpenProcess(0x1000) 低权限查询
-fn process_times(pid: u32, host: &dyn HostApi) -> Option<(u64, u64)> {
-    host.process_times(pid)
 }
 
 fn cpu_count() -> f64 {
@@ -522,10 +509,7 @@ impl IdleShutdown {
     }
 
     fn write_alert(&self, env: &TickEnv, count: u32) {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = wbox_core::win_util::now_secs();
         let body = format!("{{\"ts\":{},\"count\":{}}}", ts, count);
         let _ = self
             .host
@@ -665,7 +649,7 @@ impl IdleShutdown {
 
         let mut cur_times: HashMap<u32, (u64, u64)> = HashMap::with_capacity(all_pids.len());
         for pid in &all_pids {
-            if let Some(t) = process_times(*pid, host.as_ref()) {
+            if let Some(t) = host.process_times(*pid) {
                 cur_times.insert(*pid, t);
             }
         }
@@ -785,13 +769,15 @@ impl IdleShutdown {
         self.host.local_hm()
     }
 
-    #[allow(dead_code)]
-    fn idle_secs_from_ticks(now_ms: u32, last_ms: u32) -> u64 {
-        now_ms.wrapping_sub(last_ms) as u64 / 1000
-    }
-
     fn idle_secs(&self) -> u64 {
         self.host.input_idle_secs().unwrap_or(0)
+    }
+
+    fn cancel_pending_shutdown(&mut self) {
+        let _ = self.host.abort_shutdown();
+        self.shutdown_pending = false;
+        self.armed = false;
+        self.quiet_since = None;
     }
 
     fn cancel_flag_exists(&self, env: &TickEnv) -> bool {
@@ -804,7 +790,7 @@ impl IdleShutdown {
             env.log.write("idle_shutdown", "观察模式：只记录，不发起关机");
             return true;
         }
-        let priv_msg = match enable_shutdown_privilege(host.as_ref()) {
+        let priv_msg = match host.enable_privilege("SeShutdownPrivilege") {
             Ok(()) => "已启用".to_string(),
             Err(e) => format!("启用失败({})", e),
         };
@@ -850,10 +836,7 @@ impl Plugin for IdleShutdown {
         self.pipe_name = cfg.pipe_name.clone();
         self.watches_dirty = true;
         if !self.conf.enabled && self.shutdown_pending {
-            let _ = self.host.abort_shutdown();
-            self.shutdown_pending = false;
-            self.armed = false;
-            self.quiet_since = None;
+            self.cancel_pending_shutdown();
         }
     }
 
@@ -861,20 +844,14 @@ impl Plugin for IdleShutdown {
 
     fn on_exit(&mut self, _reason: &str, log: &dyn Fn(&str)) {
         if self.shutdown_pending {
-            let _ = self.host.abort_shutdown();
-            self.shutdown_pending = false;
-            self.armed = false;
-            self.quiet_since = None;
+            self.cancel_pending_shutdown();
             log("守护退出，已撤销排队中的关机计划");
         }
     }
 
     fn on_tick(&mut self, env: &mut TickEnv) {
         if self.shutdown_pending && self.cancel_flag_exists(env) {
-            let _ = self.host.abort_shutdown();
-            self.shutdown_pending = false;
-            self.armed = false;
-            self.quiet_since = None;
+            self.cancel_pending_shutdown();
             env.log.write(
                 "idle_shutdown",
                 &format!("已取消关机（{}），撤销系统关机计划", self.conf.shutdown_reason),
@@ -1186,15 +1163,6 @@ mod tests {
                 > 0,
             "取消关机必须经 HostApi 回调"
         );
-    }
-
-    #[test]
-    fn idle_secs_wraparound_handles_49_day_rollover() {
-        assert_eq!(
-            IdleShutdown::idle_secs_from_ticks(5_000, u32::MAX - 4_999),
-            10
-        );
-        assert_eq!(IdleShutdown::idle_secs_from_ticks(12_000, 2_000), 10);
     }
 
     #[test]

@@ -41,10 +41,11 @@
   - `crates/plugin-local-ai`（id `local_ai`）
   - `crates/plugin-popup`（id `popup`）
   - `crates/plugin-shutdown-bin`（id `shutdown_bin`）
+- `crates/wbox-plugin-linkage`：插件层内部共享联动引擎（供 `plugin-afterburner` 与 `plugin-gamepp` 复用会话/重开/家族清理状态机；不含 `plugin.json`，打包脚本自动跳过；同样遵循 `default-features = false`、零 `windows`、零 `unsafe` 约束）。
 - `crates/wbox-core/src/abi.rs`：ABI v3 契约（`ABI_VERSION = 3`、`export_plugin!` 三导出符号 `wbox_abi_version` / `wbox_plugin_new` / `wbox_plugin_drop`；旧 ABI v2 由加载器明确拒绝）。
 - `crates/wbox-core/src/plugin.rs`：`Plugin` trait（含 `bind_host(HostHandle)`）、`TickEnv`、`SessionEvent`、`PluginHost` 分发治理与 `PluginStat` 状态统计。每个插件实例托管到专用工作线程，通过 mpsc + `recv_timeout` 施加看门狗超时（见 §3.4）。
 
-插件层允许依赖：ABI v3 契约面 `wbox_core::{abi, plugin, config, events, procs, host_api}`；`Cargo.toml` 固定 `wbox-core = { path = "../wbox-core", default-features = false }`。插件层禁止：`wbox_core::platform::*`、直接 `use windows::` 或 `std::os::windows`、源码中的 `unsafe {}` 块、直接读写 `config.json`、引用核心内部规则模块（`gates`、`config_schema`、`game_lib`、`linkage`/`plugin_versions` 等）、引入未受控的根路径平台别名。宿主加载器在 `on_config`/`on_tick` 前注入 `Arc::new(RealHostApi)`。
+插件层允许依赖：ABI v3 契约面 `wbox_core::{abi, plugin, config, events, procs, host_api, win_util}`（`win_util` 仅限纯 `std` 时间/锁工具；插件写盘仍必须经 `HostApi::atomic_write_bytes`，不得直写文件）；`Cargo.toml` 固定 `wbox-core = { path = "../wbox-core", default-features = false }`。插件层禁止：`wbox_core::platform::*`、直接 `use windows::` 或 `std::os::windows`、源码中的 `unsafe {}` 块、直接读写 `config.json`、引用核心内部规则模块（`gates`、`config_schema`、`game_lib`、`linkage`/`plugin_versions` 等）、引入未受控的根路径平台别名。宿主加载器在 `on_config`/`on_tick` 前注入 `Arc::new(RealHostApi)`。
 
 ### 1.3 面板层
 
@@ -69,9 +70,9 @@
   - `wmi_events.rs`：WMI 事件查询（受 `wmi` feature 控制）。
   - `sysinfo.rs`：`sysinfo` 进程快照提供者（受 `sysinfo-procs` feature 控制）。
   - `game_sys.rs`：游戏库默认 `GameLibraryPlatform` 实现（winreg/盘符/文件系统，受 `game-lib` feature 控制）。
-  - `daemon.rs`：命名管道配置客户端（`DaemonTransport`、`NamedPipeTransport`、`config_get_with`/`config_patch_with` 与 named 快捷入口），由宿主 `RealHostApi` 回调转发给插件；`NamedPipeTransport` 直接按 JSON 单行协议发送请求并保留命令级 `code`（不再携带应用层 `auth` 令牌字段）。
+  - `daemon.rs`：命名管道配置客户端（`DaemonTransport`、`NamedPipeTransport`），由宿主 `RealHostApi` 回调转发给插件；`NamedPipeTransport` 直接按 JSON 单行协议发送请求（不再携带应用层 `auth` 令牌字段），命令级错误码 `code` 由 `host_api::check_daemon_ok` 统一保留。
   - `win_ui.rs`：窗口、GDI、菜单、DPI、消息循环封装。
-  - `win_sys.rs`：特权、关机、回收站、COM 初始化、系统时间/CPU/内存、频率、外部命令与记事本打开等封装。
+  - `win_sys.rs`：特权、关机、回收站、COM 初始化、系统时间/CPU/内存、频率、外部命令、记事本打开以及统一用户 SID 封装（`token_user_sid_string` / `current_user_sid_string_checked` / `current_user_sid_string`，按 `usize` 对齐缓冲并经 `ConvertSidToStringSidW` 解析，供 `src/pipe.rs` 与 `src/installer.rs` 复用）。
 - 宿主平台文件：
   - `src/platform/mod.rs`：宿主平台门面与唯一离线启动桥接 `start_guard_when_offline()`；以及对话框、管理员检测、图标、资源管理器/URL 打开、日志可写探测、GUI 激活等。
   - `src/platform/state.rs`：宿主状态契约与业务元数据适配（`GUARD_TASK_NAME`、`GUARD_LEGACY_TEST_TASK_NAME`、`pick_guard_task`、`resolve_guard_task`、`PLUGIN_PRIVATE_STATE_FILES`/`plugin_state_files`、`ace_last_clean_ts`、`now_secs_f64`、`read_shutdown_alert`）。
@@ -99,9 +100,9 @@
 | --- | --- | --- |
 | 面板层（`src/gui_cpui/**`、`registry.rs`、`store.rs`、`skin*.rs`） | 命名管道协议（`pipe.rs`/`store.rs`）、宿主平台门面（`src/platform/mod.rs`） | 只读快照展示；配置/任务/插件操作经管道命令或平台门面 |
 | 核心层（`crates/wbox-core/src/{gates,config,config_schema,procs,game_lib,events}.rs`、`src/main.rs`） | 平台层 trait/适配（`crates/wbox-core/src/platform/**`、`src/platform/**`）、`win_util.rs` | 规则与调度不直接调用 Win32/WMI/注册表 |
-| 插件层（`crates/plugin-*`、`plugins_loader.rs`） | ABI v3 契约面（`wbox_core::{abi,plugin,config,events,procs,host_api}`）；宿主 `plugins_loader.rs` 额外可引用 `wbox_core::platform::RealHostApi` | 编译器强制插件零链接 `wbox_core::platform::*` 与 `windows`；不访问核心内部规则模块 |
+| 插件层（`crates/plugin-*`、`crates/wbox-plugin-linkage`、`plugins_loader.rs`） | ABI v3 契约面（`wbox_core::{abi,plugin,config,events,procs,host_api,win_util}`）；宿主 `plugins_loader.rs` 额外可引用 `wbox_core::platform::RealHostApi` | 编译器强制插件零链接 `wbox_core::platform::*` 与 `windows`；`win_util` 仅复用纯 `std` 时间/锁工具，写盘走 `HostApi` |
 | `config` | `config_schema`（单向） | `Config::parse_text_checked`/`apply_config_patch` 调 `config_schema::validate`；`config_schema` 不依赖 `config` |
-| 独立工具链（`installer.rs`、`src/bin/wbox_*`） | `src/platform/task.rs`、`src/plugin_sign.rs`、`wbox_core::win_util` | 安装/验签复用平台任务封装与安全服务 |
+| 独立工具链（`installer.rs`、`src/bin/wbox_*`） | `src/platform/task.rs`、`src/plugin_sign.rs`、`wbox_core::win_util`、`wbox_core::platform::win_sys::current_user_sid_string_checked` | 安装/验签复用平台任务、SID 封装与安全服务 |
 
 ### 2.2 严格禁止
 
@@ -120,7 +121,7 @@
 3. 宿主诊断/状态适配清单：`src/platform/state.rs`（`PLUGIN_PRIVATE_STATE_FILES` 等）。新增插件私有状态文件必须在此登记后交给诊断打包接口；核心层禁止直接读取插件私有文件。
 4. 守护离线受控配置写通道：`src/store.rs::config_patch` 优先经命名管道发守护 `config_patch`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才回退调用核心 `wbox_core::config::apply_config_patch` 校验修正并原子落盘，同时按固定提示告知面板。在线超时/非法响应/命令级失败/配置损坏/IO 失败一律 fail-closed 报错且不覆盖；`src/gui_cpui/**` 仍只调用 `store::config_patch`，不得直接碰文件 IO 或 `config_schema`。
 5. 守护离线只读插件清单回退：`src/registry.rs::load_for_panel` 优先经命名管道向守护查询 `plugin_list`；仅当管道明确返回“管道打开失败（守护未运行/管道未连接）”时，才只读调用 `crate::commands::build_plugin_metadata(app_dir, cfg_path)`（与守护 `plugin_list` 同一实现，单源构造 manifest 清单、生产默认值与启用状态）；权限拒绝、管道忙、超时、非法响应、`ok:false` 等非离线错误一律 fail-closed 报错不回退。该回退只读不写任何文件，不替代安装/卸载/确认等在线命令；`src/gui_cpui/**` 只调用 `registry::load_for_panel`，不得自行扫 zip 或拼装元数据。
-6. 命名管道访问控制边界（P3）：`src/pipe.rs` 以 `PIPE_SDDL`（`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)`）+ 当前用户（SYSTEM 运行时为活动控制台会话用户，取不到时仅保留 SYSTEM/Administrators 并告警，绝不放行 Interactive Users）精确 SID 的最小读写 ACE `GRGW` 授权本地受信主体，并配合 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程客户端；管道访问控制与命令分发统一由内核 DACL 承担，不再生成/读取运行期会话令牌文件，请求体不再携带 `auth` 字段。只读探活与写/控制高危命令均只受管道 DACL 约束；权限拒绝/管道忙/在线超时等非离线错误一律 fail-closed，不得触发 `store.rs` 离线写回退；命令级失败仍可带 `code` 并由 `reply_error_message`/`check_ok` 保留错误码前缀。
+6. 命名管道访问控制边界（P3）：`src/pipe.rs` 以 `PIPE_SDDL`（`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)`）+ 当前用户（SYSTEM 运行时为活动控制台会话用户，取不到时仅保留 SYSTEM/Administrators 并告警，绝不放行 Interactive Users）精确 SID 的最小读写 ACE `GRGW` 授权本地受信主体，并配合 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程客户端；管道访问控制与命令分发统一由内核 DACL 承担，不再生成/读取运行期会话令牌文件，请求体不再携带 `auth` 字段。只读探活与写/控制高危命令均只受管道 DACL 约束；权限拒绝/管道忙/在线超时等非离线错误一律 fail-closed，不得触发 `store.rs` 离线写回退；命令级失败仍可带 `code` 并由 `reply_error_message`/`check_daemon_ok` 保留错误码前缀。
 7. 安装目录 NTFS ACL 边界（公开分发安全对齐）：默认安装根为 `%ProgramFiles%\WBOX`（保留 `/DIR=` 显式覆盖）；安装/初始化目录后调用 `installer::apply_install_acl` 对 `<install_root>\bin`（含 `wbox-rs.exe`、`plugins/` 与版本目录）应用受保护 DACL：仅 `SYSTEM` 与 `Administrators` 完全控制/写入，`Users`/`Authenticated Users` 只读执行（不授予 Owner/Everyone 写权限，不继承自定义盘宽松父目录 ACL，递归跳过 junction/符号链接）；`<install_root>\data` 与 `config.json` 保留 SYSTEM/Administrators/当前用户读写。ACL 应用失败 fail-closed 返回错误，绝不静默放过。
 
 ## 3. 接口约定
@@ -132,7 +133,7 @@
 - 帧格式：单行 JSON 请求，请求以 `\n` 或 NUL 结束（兼容旧客户端收到数据后静默判定结束）；服务端响应以 NUL 结束。单请求上限 `MAX_REQUEST_BYTES = 256 * 1024`（256KiB），客户端单响应读取上限 `MAX_CLIENT_RESPONSE_BYTES = 1024 * 1024`（1MiB）。
 - 配置写回：在线修改经守护 `config_patch`，离线回退经 `wbox_core::config::apply_config_patch`（同一 `config_schema::validate` 校验修正 → `win_util::atomic_write_bytes` 原子落盘 → `config_issues.json`）；`gui_cpui` 与插件均不得自行写 `config.json`。
 - 插件侧配置访问：只能通过 `HostApi::daemon_config_get` / `daemon_config_patch`（内部经宿主 `platform::daemon` 命名管道）；守护未连接时返回包含「守护未连接」的错误，禁止回退直写文件。
-- 访问控制：连接级主体边界由 `PIPE_SDDL` + `PIPE_REJECT_REMOTE_CLIENTS` 承担（见 §2.3 第 6 条），命令请求体不再要求 `auth` 令牌字段；命令级失败响应可带 `{"ok":false,"code":"<错误码>","error":"中文说明"}`，`crate::pipe::reply_error_message` 与 `platform::daemon::check_ok` 保留错误码前缀；`store::pipe_not_connected` 只识别 `PIPE_OPEN_FAILED`，非离线错误不得回退离线写。
+- 访问控制：连接级主体边界由 `PIPE_SDDL` + `PIPE_REJECT_REMOTE_CLIENTS` 承担（见 §2.3 第 6 条），命令请求体不再要求 `auth` 令牌字段；命令级失败响应可带 `{"ok":false,"code":"<错误码>","error":"中文说明"}`，`crate::pipe::reply_error_message` 与 `host_api::check_daemon_ok` 保留错误码前缀；`store::pipe_not_connected` 只识别 `PIPE_OPEN_FAILED`，非离线错误不得回退离线写。
 - `plugin_list` 缓存：按 `config.json` 大小/mtime + 插件目录 zip 指纹（文件名/大小/mtime 排序）+ `plugins_reload.flag` 存在性缓存响应；配置补丁、插件安装/卸载、热重载标记变化自动失效重建。
 
 ### 3.2 核心 <-> 平台：trait 注入与可脱离 Windows 单测

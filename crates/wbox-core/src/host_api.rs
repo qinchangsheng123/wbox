@@ -177,8 +177,15 @@ fn check_daemon_ok(reply: Value) -> Result<Value, String> {
         let msg = reply
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or("守护命令执行失败");
-        return Err(msg.to_string());
+            .unwrap_or("守护命令执行失败")
+            .to_string();
+        let msg = match reply.get("code").and_then(Value::as_str) {
+            Some(code) if !code.is_empty() && !msg.starts_with(code) => {
+                format!("{}：{}", code, msg)
+            }
+            _ => msg,
+        };
+        return Err(msg);
     }
     Ok(reply)
 }
@@ -562,5 +569,29 @@ impl HostApi for NullHost {
         _items: &[(Vec<String>, Value)],
     ) -> Result<Value, String> {
         Err("守护未连接".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_daemon_ok_preserves_error_code_without_duplicating() {
+        let err = check_daemon_ok(serde_json::json!({
+            "ok": false,
+            "code": "E_DENIED",
+            "error": "权限不足"
+        }))
+        .unwrap_err();
+        assert_eq!(err, "E_DENIED：权限不足");
+
+        let err2 = check_daemon_ok(serde_json::json!({
+            "ok": false,
+            "code": "E_DENIED",
+            "error": "E_DENIED：权限不足"
+        }))
+        .unwrap_err();
+        assert_eq!(err2, "E_DENIED：权限不足");
     }
 }

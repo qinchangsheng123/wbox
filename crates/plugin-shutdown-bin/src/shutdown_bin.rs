@@ -21,10 +21,7 @@ use wbox_core::config::{Config, ShutdownBinConf};
 use wbox_core::host_api as wui;
 use wbox_core::host_api::{HostApi, HostComGuard, HostHandle, NullHost};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
-
-fn lock_or<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use wbox_core::win_util::{lock_or, now_secs_f64};
 
 const QUERY_WAIT_SEC: u64 = 4;
 const MAX_SAFE_WAIT_SEC: u32 = 20;
@@ -107,22 +104,6 @@ fn classify_clean_ok(before_items: Option<i64>, hr: u32) -> bool {
     hr == 0 || (before_items == Some(0) && (hr == HR_ALREADY_EMPTY || hr == 1))
 }
 
-fn query_recycle_bin(host: &dyn HostApi) -> Option<(i64, i64)> {
-    host.query_recycle_bin()
-}
-
-fn empty_recycle_bin(host: &dyn HostApi) -> u32 {
-    host.empty_recycle_bin()
-}
-
-fn current_user_sid_string(host: &dyn HostApi) -> Option<String> {
-    host.current_user_sid_string()
-}
-
-fn list_fixed_recycle_dirs(host: &dyn HostApi, sid: &str) -> Vec<PathBuf> {
-    host.fixed_recycle_dirs_for_sid(sid)
-}
-
 fn to_extended_path(p: &Path) -> PathBuf {
     let raw = p.as_os_str().to_string_lossy();
     if raw.starts_with(r"\\?\") {
@@ -136,10 +117,6 @@ fn to_extended_path(p: &Path) -> PathBuf {
         return PathBuf::from(format!(r"\\?\{}", raw));
     }
     p.to_path_buf()
-}
-
-fn remove_path_retry(host: &dyn HostApi, path: &Path, is_dir: bool) -> std::io::Result<()> {
-    host.remove_path_retry(path, is_dir)
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -218,7 +195,7 @@ fn delete_tree_budgeted(
     };
     let is_attr_dir = (attrs & FILE_ATTR_DIR) != 0;
     if is_attr_dir && (attrs & FILE_ATTR_REPARSE) != 0 {
-        return match remove_path_retry(host, root, true) {
+        return match host.remove_path_retry(root, true) {
             Ok(()) => {
                 *dirs += 1;
                 Ok(true)
@@ -228,7 +205,7 @@ fn delete_tree_budgeted(
         };
     }
     if !is_attr_dir {
-        return match remove_path_retry(host, root, false) {
+        return match host.remove_path_retry(root, false) {
             Ok(()) => {
                 *files += 1;
                 Ok(true)
@@ -247,7 +224,7 @@ fn delete_tree_budgeted(
             return Ok(false);
         }
         if visited {
-            match remove_path_retry(host, &dir, true) {
+            match host.remove_path_retry(&dir, true) {
                 Ok(()) => *dirs += 1,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(_) => had_err = true,
@@ -282,13 +259,13 @@ fn delete_tree_budgeted(
             if child_is_attr_dir && (cattrs & FILE_ATTR_REPARSE) == 0 {
                 stack.push((child, false));
             } else if child_is_attr_dir {
-                match remove_path_retry(host, &child, true) {
+                match host.remove_path_retry(&child, true) {
                     Ok(()) => *dirs += 1,
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(_) => had_err = true,
                 }
             } else {
-                match remove_path_retry(host, &child, false) {
+                match host.remove_path_retry(&child, false) {
                     Ok(()) => *files += 1,
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(_) => had_err = true,
@@ -364,7 +341,7 @@ fn clean_bin_dirs_budgeted(
                     }
                     if unit_ok {
                         if let Some(i_path) = i_opt {
-                            match remove_path_retry(host, &i_path, false) {
+                            match host.remove_path_retry(&i_path, false) {
                                 Ok(()) => local_files += 1,
                                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                                 Err(_) => unit_ok = false,
@@ -405,7 +382,7 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
     }
     let _com: Box<dyn HostComGuard> = host.init_com_sta();
     let t0 = Instant::now();
-    let before = query_recycle_bin(host.as_ref());
+    let before = host.query_recycle_bin();
 
     let overall_dl = *lock_or(&shared.shutdown_deadline);
     let wait_sec = effective_wait_sec(lock_or(&shared.cfg).max_wait_sec);
@@ -418,8 +395,8 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
     let mut report = DirectCleanReport::default();
     let mut used_direct = false;
 
-    if let Some(sid) = current_user_sid_string(host.as_ref()) {
-        let dirs = list_fixed_recycle_dirs(host.as_ref(), &sid);
+    if let Some(sid) = host.current_user_sid_string() {
+        let dirs = host.fixed_recycle_dirs_for_sid(&sid);
         if !dirs.is_empty() {
             used_direct = true;
             report = clean_bin_dirs_budgeted(
@@ -434,16 +411,16 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
                 && !report.cancelled
                 && Instant::now() < clean_deadline
             {
-                let refresh_hr = empty_recycle_bin(host.as_ref());
+                let refresh_hr = host.empty_recycle_bin();
                 if refresh_hr != 0 && refresh_hr != HR_ALREADY_EMPTY && refresh_hr != 1 {
                     hr = refresh_hr;
                 }
             }
         } else if before.map(|(n, _)| n).unwrap_or(0) > 0 {
-            hr = empty_recycle_bin(host.as_ref());
+            hr = host.empty_recycle_bin();
         }
     } else {
-        hr = empty_recycle_bin(host.as_ref());
+        hr = host.empty_recycle_bin();
     }
 
     if shared.epoch.load(Ordering::SeqCst) != epoch {
@@ -499,10 +476,7 @@ fn clean_worker(shared: Arc<Shared>, epoch: u64, logoff: bool) {
     }
 
     let rec = serde_json::json!({
-        "at": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0),
+        "at": now_secs_f64(),
         "ok": ok,
         "partial": partial,
         "hr": hr,
@@ -625,7 +599,7 @@ extern "system" fn wndproc(
                 let logoff = (lparam as u32 & wui::ENDSESSION_LOGOFF) != 0;
                 let cfg = lock_or(&shared.cfg).clone();
                 if cfg.enabled && !logoff {
-                    if let Some((0, _)) = query_recycle_bin(host.as_ref()) {
+                    if let Some((0, _)) = host.query_recycle_bin() {
                         *lock_or(&shared.clean_started) = true;
                         finish_clean(&shared);
                         shared.log("回收站已空，直接放行关机");
@@ -823,7 +797,6 @@ impl Plugin for ShutdownBinPlugin {
 
     fn on_tick(&mut self, env: &mut TickEnv) {
         if self.cfg.enabled && self.watcher.is_none() {
-            let _ = env.now.elapsed();
             let shared = Arc::new(Shared {
                 cfg: Mutex::new(self.cfg.clone()),
                 hwnd: Mutex::new(None),
@@ -966,7 +939,7 @@ mod tests {
 
     #[test]
     fn current_user_sid_formats_valid_windows_sid() {
-        let sid = current_user_sid_string(&MockHost).expect("MockHost 必须返回用户 SID");
+        let sid = MockHost.current_user_sid_string().expect("MockHost 必须返回用户 SID");
         assert!(sid.starts_with("S-1-"), "unexpected sid: {}", sid);
         assert!(sid[4..].split('-').all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit())));
     }

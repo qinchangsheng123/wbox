@@ -11,7 +11,6 @@
 // 游戏会话中等待本局结束（idle）后重载；重启守护进程同样会按当前 plugins/ 重新加载。
 
 use crate::events::EventLog;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Read;
@@ -103,10 +102,7 @@ impl Drop for DllPlugin {
 
 fn file_sha256(path: &Path) -> String {
     let data = std::fs::read(path).unwrap_or_default();
-    let mut h = Sha256::new();
-    h.update(&data);
-    let out = h.finalize();
-    out.iter().map(|b| format!("{:02x}", b)).collect::<String>()[..16].to_string()
+    crate::plugin_sign::sha256_hex(&data)[..16].to_string()
 }
 
 /// 把 plugins/ 下全部 zip 解到 cache/（内容变了才重解）。
@@ -296,7 +292,6 @@ fn verify_plugin_dir(
 }
 
 /// 加载已验签的插件 DLL → (id, version, Box<dyn Plugin>, Library)
-#[allow(clippy::type_complexity)]
 fn check_abi_version(id: &str, dll_version: u32) -> Result<(), String> {
     if dll_version != wbox_core::abi::ABI_VERSION {
         return Err(format!(
@@ -310,6 +305,7 @@ fn check_abi_version(id: &str, dll_version: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 fn load_verified(
     id: String,
     version: String,
@@ -444,13 +440,6 @@ pub fn plugin_list_fingerprint(app_dir: &Path) -> String {
     format!("reload={};{}", reload, parts.join("|"))
 }
 
-fn epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn touch_reload_flag(app_dir: &Path) -> Result<(), String> {
     std::fs::write(app_dir.join("plugins_reload.flag"), "reload")
         .map_err(|e| format!("写 plugins_reload.flag 失败: {}", e))
@@ -481,7 +470,7 @@ pub fn uninstall_plugin(app_dir: &Path, id: &str) -> Result<String, String> {
     if targets.is_empty() {
         return Err(format!("未找到已安装插件: {}", id));
     }
-    let backup_root = app_dir.join("data").join(format!("removed-plugins-{}", epoch_secs()));
+    let backup_root = app_dir.join("data").join(format!("removed-plugins-{}", wbox_core::win_util::now_secs()));
     std::fs::create_dir_all(&backup_root).map_err(|e| format!("创建备份目录失败: {}", e))?;
     let mut removed = 0usize;
     for (zip, stem) in &targets {
@@ -542,10 +531,7 @@ pub fn plugin_confirm_text(zip_path: &Path) -> Result<String, String> {
         "否"
     };
     let bytes = std::fs::read(zip_path).unwrap_or_default();
-    let mut h = Sha256::new();
-    h.update(&bytes);
-    let digest = h.finalize();
-    let sha = digest.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+    let sha = crate::plugin_sign::sha256_hex(&bytes);
     let file_count = std::fs::File::open(zip_path)
         .ok()
         .and_then(|f| zip::ZipArchive::new(f).ok())
@@ -566,11 +552,7 @@ pub fn load_all(app_dir: &Path, log: &EventLog, allow_unsigned: bool) -> Loaded 
         log.write("plugins", msg);
         eprintln!("{}", msg);
     }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| app_dir.to_path_buf());
-    let plugins_dir = resolve_plugins_dir(app_dir, &exe_dir);
+    let plugins_dir = plugins_dir_for(app_dir);
     let mut host = PluginHost::with_plugins(Vec::new());
     let mut libs = Vec::new();
     let real_host: HostHandle = std::sync::Arc::new(wbox_core::platform::RealHostApi);
@@ -778,7 +760,7 @@ pub fn install_zip(app_dir: &Path, zip_path: &Path, allow_unsigned: bool) -> Res
         }
     }
     if !old.is_empty() {
-        let backup_root = app_dir.join("data").join(format!("replaced-plugins-{}", epoch_secs()));
+        let backup_root = app_dir.join("data").join(format!("replaced-plugins-{}", wbox_core::win_util::now_secs()));
         std::fs::create_dir_all(&backup_root).map_err(|e| format!("创建备份目录失败: {}", e))?;
         for p in &old {
             let backup = backup_root.join(p.file_name().unwrap_or_default());

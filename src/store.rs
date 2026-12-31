@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 /// 读整个文件为 Value；失败（不存在/坏 JSON）返回空对象（GUI 首次启动也能开）
-pub fn read(path: &Path) -> Value {
+fn read(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -100,16 +100,6 @@ pub(crate) fn pipe_not_connected(err: &str) -> bool {
 
 /// 通用命名管道命令适配：传输失败转为面板可读中文错误；命令级 `ok:false` 转为 Err。
 pub fn daemon_command(pipe_name: &str, request: Value, action: &str) -> Result<Value, String> {
-    daemon_command_with_cfg(pipe_name, request, Path::new("config.json"), action)
-}
-
-/// 与 daemon_command 相同，但显式指定配置文件路径（用于测试与固定应用目录调用）。
-pub(crate) fn daemon_command_with_cfg(
-    pipe_name: &str,
-    request: Value,
-    _cfg_path: &Path,
-    action: &str,
-) -> Result<Value, String> {
     let reply = crate::pipe::client_json(pipe_name, &request)
         .map_err(|e| map_pipe_error(&e, action))?;
     if reply.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -464,10 +454,9 @@ mod tests {
             seen.lock().unwrap()[0].get("auth").is_none(),
             "请求体不再携带已移除的 auth 字段"
         );
-        let reply = daemon_command_with_cfg(
+        let reply = daemon_command(
             &pipe,
             json!({"cmd": "guard_task_state"}),
-            &cfg_path,
             "查询自启",
         )
         .unwrap();

@@ -10,9 +10,9 @@
 use wbox_core::config::PopupConf;
 use wbox_core::host_api::{HostHandle, NullHost, WindowInfo};
 use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
+use wbox_core::win_util::now_secs;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 进程树里可能混进来的系统进程，一律不碰（宁可漏杀，不可误杀）
 const NEVER_KILL: &[&str] = &[
@@ -36,13 +36,6 @@ const SHELL_NOISE_CLASSES: &[&str] = &[
 const DEFAULT_PATH_HINTS: &str = "\\clientbrowser2\\";
 /// 结束失败日志节流窗口（秒）
 const KILL_FAIL_LOG_SEC: u64 = 60;
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn exe_name_of(path: &str) -> String {
     path.replace('/', "\\")
@@ -157,7 +150,6 @@ pub struct PopupGuard {
     pub cfg: PopupConf,
     rules: Rules,
     armed: bool,
-    armed_at: u64,
     until: u64,
     baseline: HashSet<isize>,
     handled: HashSet<isize>,
@@ -181,7 +173,6 @@ impl PopupGuard {
             cfg,
             rules,
             armed: false,
-            armed_at: 0,
             until: 0,
             baseline: HashSet::new(),
             handled: HashSet::new(),
@@ -220,13 +211,12 @@ impl PopupGuard {
     }
 
     /// 游戏全部退出时调用：先清一轮进程，再拍窗口基线开始监视
-    pub fn arm(&mut self, procs: &HashMap<u32, String>, game_alive: bool, log: &dyn Fn(&str)) {
+    pub fn arm(&mut self, game_alive: bool, log: &dyn Fn(&str)) {
         if !self.cfg.enabled {
             return;
         }
         self.armed = true;
-        self.armed_at = now_secs();
-        self.until = self.armed_at + self.cfg.watch_sec;
+        self.until = now_secs() + self.cfg.watch_sec;
         self.handled.clear();
         self.logged.clear();
         self.closed = 0;
@@ -238,7 +228,7 @@ impl PopupGuard {
 
         // 关键顺序：先清宿主进程再拍基线，否则复活的同名窗口会被基线放走
         if !game_alive {
-            self.sweep("游戏退出", procs, game_alive, log);
+            self.sweep("游戏退出", game_alive, log);
         }
         let host = self.host.clone();
         self.baseline = host.proc_enum_windows_info(true).iter().map(|w| w.hwnd).collect();
@@ -251,20 +241,13 @@ impl PopupGuard {
     }
 
     /// 结束宿主进程树（exe 名 + 路径片段双命中的根，后序先子后父）
-    pub fn sweep(
-        &mut self,
-        why: &str,
-        _procs: &HashMap<u32, String>,
-        game_alive: bool,
-        log: &dyn Fn(&str),
-    ) -> usize {
-        self.sweep_inner(why, _procs, game_alive, false, log)
+    pub fn sweep(&mut self, why: &str, game_alive: bool, log: &dyn Fn(&str)) -> usize {
+        self.sweep_inner(why, game_alive, false, log)
     }
 
     fn sweep_inner(
         &mut self,
         why: &str,
-        _procs: &HashMap<u32, String>,
         game_alive: bool,
         quiet_empty: bool,
         log: &dyn Fn(&str),
@@ -301,9 +284,7 @@ impl PopupGuard {
             if path.is_empty() || !self.rules.hint_hit(&path) {
                 continue;
             }
-            if self.rules.target(exe, &path) {
-                hits.push((*pid, exe.clone(), path));
-            }
+            hits.push((*pid, exe.clone(), path));
         }
 
         // 只处理树根：CEF 子进程跟着根走
@@ -509,7 +490,7 @@ impl PopupGuard {
         self.last_scan = now;
 
         // 窗口层兜底：宿主被重新拉起时再清一次进程（仅静默未发现，命中查杀正常写日志）
-        self.sweep_inner("监视期", procs, game_alive, true, log);
+        self.sweep_inner("监视期", game_alive, true, log);
 
         let host = self.host.clone();
         let wins = host.proc_enum_windows_info(true);
@@ -639,7 +620,6 @@ impl Plugin for PopupPlugin {
         if !g.cfg.enabled {
             return;
         }
-        let procs = snapshot_map(env);
         match ev {
             SessionEvent::Start => {
                 g.begin_session();
@@ -652,7 +632,7 @@ impl Plugin for PopupPlugin {
                 let game_alive = env.session_active;
                 let app = env.log.clone();
                 let log = move |s: &str| app.write("popup", s);
-                g.arm(&procs, game_alive, &log);
+                g.arm(game_alive, &log);
             }
         }
     }
@@ -801,7 +781,7 @@ mod tests {
             terminated: std::sync::Mutex::new(Vec::new()),
         });
         g.set_host(mock.clone());
-        let n = g.sweep("单测", &HashMap::new(), false, &|_| {});
+        let n = g.sweep("单测", false, &|_| {});
         assert_eq!(n, 1, "命中规则后应结束宿主进程树");
         assert_eq!(
             *mock.terminated.lock().unwrap(),

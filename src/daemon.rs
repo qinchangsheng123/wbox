@@ -138,12 +138,11 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                 })
                 .to_string()
             };
-        let mut ctx = DaemonCtx::new(
+        let ctx = DaemonCtx::new(
             app_dir_run.clone(),
             cfg_path.to_path_buf(),
             std::sync::Arc::clone(&config_refresh),
         );
-        ctx.log = log.clone();
         let log_pipe_err = log.clone();
         let pipe_result = pipe::serve_forever_with_error(
             &cfg.pipe_name,
@@ -578,10 +577,7 @@ pub(crate) fn cmd_run() -> Result<(), String> {
                 crate::platform::state::now_secs_f64(),
                 cfg.ace_cleanup.cooldown_sec,
             );
-            let now_epoch = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now_epoch = wbox_core::win_util::now_secs();
             let ace_age_sec = snap
                 .entries
                 .iter()

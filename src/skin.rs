@@ -140,10 +140,8 @@ fn over(fg: &str, bg: (u8, u8, u8)) -> Result<Color32, String> {
 fn flatten(raw: &serde_json::Map<String, serde_json::Value>, dark: bool) -> Result<HashMap<String, Color32>, String> {
     let stage = if dark { STAGE_DARK } else { STAGE_LIGHT };
     let glass_s = raw.get("glass").and_then(|v| v.as_str()).ok_or("缺少 glass")?;
-    let (r, g, b, _) = parse_color(glass_s)?;
     let base = over(glass_s, stage)?;
     let base_rgb = (base.r(), base.g(), base.b());
-    let _ = (r, g, b);
     let mut out = HashMap::new();
     for (key, val) in raw {
         if DESIGN_ONLY.contains(&key.as_str()) {

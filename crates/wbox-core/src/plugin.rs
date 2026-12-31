@@ -14,7 +14,7 @@ use crate::events::EventLog;
 use crate::procs::{ProcEntry, ProcSnapshot};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// 钩子告警线（生产 HOOK_SLOW_SEC = 5.0）
 pub const HOOK_SLOW_SEC: f64 = 5.0;
@@ -30,12 +30,7 @@ pub const HOOK_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(2);
 /// 退出阶段所有插件 on_exit 共享的总预算：卡死插件不能把守护退出拖死。
 pub const ON_EXIT_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 
-fn now_epoch() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+use crate::win_util::now_secs_f64 as now_epoch;
 
 /// 会话迁移事件（对齐 WBOX on_session_start / on_session_end）
 /// Start = idle→active（新开局）；Resume = 宽限期内闪断重进（沿用会话，
@@ -377,10 +372,6 @@ impl PluginHost {
                 st.version = ver.to_string();
             }
         }
-    }
-
-    pub fn stats(&self) -> &[PluginStat] {
-        &self.stats
     }
 
     /// (启用数, 总数, degraded 数, 累计错误数)——状态管道与设置页
@@ -778,9 +769,7 @@ impl PluginHost {
             "engine": "rust-cdylib/zip",
             "plugins": plugins,
         });
-        let tmp = dir.join("plugins_state.json.tmp");
-        if std::fs::write(&tmp, doc.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if crate::win_util::atomic_write_bytes(&path, doc.to_string().as_bytes()).is_ok() {
             *self.last_state_json.lock().unwrap_or_else(|e| e.into_inner()) = key;
         }
     }

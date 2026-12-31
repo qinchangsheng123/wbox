@@ -54,10 +54,7 @@ pub fn ace_last_clean_ts(app_dir: &Path) -> Option<f64> {
 
 /// 当前 epoch 秒（f64），供冷却规则计算注入。
 pub fn now_secs_f64() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    wbox_core::win_util::now_secs_f64()
 }
 
 /// P10/v0.9.14：读 idle_shutdown 关机失败告警（shutdown_alert.tmp）。
@@ -71,10 +68,7 @@ pub fn read_shutdown_alert(path: &Path) -> (bool, u64) {
     };
     let ts = v["ts"].as_u64().unwrap_or(0);
     let count = v["count"].as_u64().unwrap_or(1);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = wbox_core::win_util::now_secs();
     if now.saturating_sub(ts) < 3600 {
         (true, count.max(1))
     } else {

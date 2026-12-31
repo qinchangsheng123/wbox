@@ -28,9 +28,9 @@ pub fn pubkey_fingerprint() -> String {
     sha256_hex(PLUGIN_PUBKEY_B64.as_bytes())
 }
 
-/// 同上：root bin 编译时由 pubkey_fingerprint 使用，wbox_installer 亦复用。
+/// 同上：root bin 由 pubkey_fingerprint 与 plugins_loader 复用，wbox_installer 亦复用。
 #[allow(dead_code)]
-fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(data);
     let mut s = String::with_capacity(64);

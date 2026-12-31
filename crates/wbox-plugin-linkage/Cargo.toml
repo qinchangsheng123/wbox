@@ -1,0 +1,9 @@
+[package]
+name = "wbox-plugin-linkage"
+version = "0.8.0"
+edition = "2021"
+description = "WBOX 插件层内部共享联动引擎（afterburner / gamepp 共用，零平台依赖）"
+license = "MIT"
+
+[dependencies]
+wbox-core = { path = "../wbox-core", default-features = false }

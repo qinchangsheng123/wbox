@@ -31,37 +31,6 @@ fn from_win_rect(r: windows::Win32::Foundation::RECT) -> Rect {
     }
 }
 
-// ---------------- 常量（以原始数值暴露给插件，避免插件依赖 windows 类型） ----------------
-
-pub const WM_ERASEBKGND: u32 = windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND;
-pub const WM_PAINT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
-pub const WM_TIMER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_TIMER;
-pub const WM_NCHITTEST: u32 = windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST;
-pub const WM_EXITSIZEMOVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
-pub const WM_NCRBUTTONUP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_NCRBUTTONUP;
-pub const WM_CONTEXTMENU: u32 = windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
-pub const WM_COMMAND: u32 = windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
-pub const WM_CLOSE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
-pub const WM_DESTROY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_DESTROY;
-pub const WM_QUERYENDSESSION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_QUERYENDSESSION;
-pub const WM_ENDSESSION: u32 = windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
-pub const ENDSESSION_LOGOFF: u32 = windows::Win32::UI::WindowsAndMessaging::ENDSESSION_LOGOFF;
-pub const HTCAPTION: isize = windows::Win32::UI::WindowsAndMessaging::HTCAPTION as isize;
-
-pub const WS_CHILD: u32 = windows::Win32::UI::WindowsAndMessaging::WS_CHILD.0;
-pub const WS_POPUP: u32 = windows::Win32::UI::WindowsAndMessaging::WS_POPUP.0;
-pub const WS_EX_LAYERED: u32 = windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0;
-pub const WS_EX_TOOLWINDOW: u32 = windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0;
-pub const WS_EX_TOPMOST: u32 = windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0;
-pub const WS_EX_TRANSPARENT: u32 = windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT.0;
-
-pub const SWP_NOACTIVATE: u32 = windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE.0;
-pub const SWP_FRAMECHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED.0;
-pub const SWP_SHOWWINDOW: u32 = windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW.0;
-
-pub const INSERT_TOPMOST: isize = -1;
-pub const INSERT_BOTTOM: isize = -2;
-
 pub type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
 // ---------------- 窗口类 / 窗口生命周期 ----------------
@@ -72,10 +41,6 @@ pub struct WindowClass {
 }
 
 impl WindowClass {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
     pub fn unregister(&self) {
         if self.hinstance == 0 {
             return;
@@ -334,7 +299,7 @@ pub fn dpi_for_window(h: Hwnd) -> u32 {
     }
 }
 
-pub fn applied_dpi() -> u32 {
+fn applied_dpi() -> u32 {
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     unsafe {
         let sub_w = wide("Control Panel\\Desktop\\WindowMetrics");

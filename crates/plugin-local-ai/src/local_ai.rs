@@ -36,7 +36,6 @@ pub struct Inner {
     pub state: Mutex<St>,
     pub child: Mutex<Option<Box<dyn HostChild>>>,
     pub busy: AtomicBool,
-    pub healthy: AtomicBool,
     pub probing: AtomicBool,
     pub probe_fail: AtomicU32,
     pub last_probe: Mutex<Option<Instant>>,
@@ -47,9 +46,7 @@ pub struct Inner {
     pub host: HostHandle,
 }
 
-fn lock_or<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use wbox_core::win_util::{lock_or, now_secs_f64 as now_f};
 
 impl Inner {
     fn set_state(&self, s: St) {
@@ -88,13 +85,6 @@ pub struct LocalAiPlugin {
     inner: Option<Arc<Inner>>,
     pending_cfg: Option<LocalAiConf>,
     host: HostHandle,
-}
-
-fn now_f() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
 }
 
 fn derive_alias(model_path: &str) -> Option<String> {
@@ -388,11 +378,9 @@ fn do_probe(inner: Arc<Inner>) {
                 })
                 .unwrap_or(false);
             inner.busy.store(busy, Ordering::SeqCst);
-            inner.healthy.store(true, Ordering::SeqCst);
             inner.probe_fail.store(0, Ordering::SeqCst);
         }
         Err(_) => {
-            inner.healthy.store(false, Ordering::SeqCst);
             inner.busy.store(false, Ordering::SeqCst);
             inner.probe_fail.fetch_add(1, Ordering::SeqCst);
         }
@@ -450,7 +438,6 @@ impl Plugin for LocalAiPlugin {
                 state: Mutex::new(St::Idle),
                 child: Mutex::new(None),
                 busy: AtomicBool::new(false),
-                healthy: AtomicBool::new(false),
                 probing: AtomicBool::new(false),
                 probe_fail: AtomicU32::new(0),
                 last_probe: Mutex::new(None),
@@ -520,8 +507,7 @@ impl Plugin for LocalAiPlugin {
         if state == St::Ready {
             let exited_code = lock_or(&me.child)
                 .as_mut()
-                .and_then(|c| c.try_wait().ok().flatten())
-                .map(|code| code);
+                .and_then(|c| c.try_wait().ok().flatten());
             if let Some(code) = exited_code {
                 terminate_own(me, true);
                 me.set_state(St::Idle);
@@ -562,7 +548,6 @@ impl Plugin for LocalAiPlugin {
         } else {
             *idle_since = None;
         }
-        let _ = env.app_dir;
     }
 }
 
@@ -626,7 +611,6 @@ mod tests {
             state: Mutex::new(St::External),
             child: Mutex::new(None),
             busy: AtomicBool::new(false),
-            healthy: AtomicBool::new(true),
             probing: AtomicBool::new(false),
             probe_fail: AtomicU32::new(0),
             last_probe: Mutex::new(None),
@@ -693,7 +677,6 @@ mod tests {
             state: Mutex::new(St::Error),
             child: Mutex::new(None),
             busy: AtomicBool::new(false),
-            healthy: AtomicBool::new(false),
             probing: AtomicBool::new(false),
             probe_fail: AtomicU32::new(0),
             last_probe: Mutex::new(None),

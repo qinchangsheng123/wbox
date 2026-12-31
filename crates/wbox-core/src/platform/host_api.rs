@@ -244,9 +244,6 @@ impl HostApiTrait for RealHostApi {
         }
     }
 
-    fn atomic_write_bytes(&self, path: &Path, data: &[u8]) -> Result<(), String> {
-        win_sys::atomic_write_bytes(path, data)
-    }
     fn enable_privilege(&self, name: &str) -> Result<(), String> {
         win_sys::enable_privilege(name)
     }

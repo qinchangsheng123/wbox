@@ -24,7 +24,7 @@ fn row_ptr(ui: &Ui<'_>, sc: &SPage<'_>, y: f32) -> Option<(f32, f32)> {
 }
 
 fn hit(ptr: Option<(f32, f32)>, r: Rect) -> bool {
-    ptr.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    ptr.is_some_and(|(x, y)| rect_hit(r, x, y))
 }
 
 /// 分段控件命中矩形：从右缘向左依次排布（纯几何，便于无窗口单测）。
@@ -74,13 +74,11 @@ impl CPApp {
                 .children_with_response(|ui| {
                     self.render_settings_body(ui, &sc, sub);
                 });
-            self.scroll_origin = (0.0, title_h);
             self.scroll_off = ui.scroll_offset(&area);
         } else {
             ui.column().w(win_w).h(avail_h).gap(0).bg(pal.bg()).children(|ui| {
                 self.render_settings_body(ui, &sc, sub);
             });
-            self.scroll_origin = (0.0, title_h);
             self.scroll_off = 0.0;
         }
 
@@ -109,9 +107,6 @@ impl CPApp {
         }
         if let Some((_, t)) = &self.confirm_skin_uninstall {
             if t.elapsed() > Duration::from_secs(3) { self.confirm_skin_uninstall = None; }
-        }
-        if let Some((_, t)) = &self.confirm_plugin_uninstall {
-            if t.elapsed() > Duration::from_secs(3) { self.confirm_plugin_uninstall = None; }
         }
     }
 
@@ -243,7 +238,7 @@ impl CPApp {
                         panel_opts.iter().map(|(v, t)| (v.as_str(), t.as_str())).collect();
                     self.row_segment(ui, sc, &mut y, "当前面板", "ui_panel", &cur, &panel_refs, true);
                 } else {
-                    self.row_text(ui, sc, &mut y, "当前面板", "默认面板", None, false, true);
+                    self.row_text(ui, sc, &mut y, "当前面板", "默认面板", None, true);
                 }
                 for e in &panels {
                     let confirming = self.confirm_skin_uninstall.as_ref()
@@ -261,35 +256,35 @@ impl CPApp {
                     (g.online, g.has_status, g.wmi_ok, g.degraded, g.plugins_on, g.plugins_total)
                 };
                 let ev_text = if !g_online { "未运行" } else if g_has { if g_wmi { "事件驱动" } else { "轮询兜底" } } else { "事件驱动" };
-                self.row_text(ui, sc, &mut y, "进程事件", ev_text, None, false, true);
+                self.row_text(ui, sc, &mut y, "进程事件", ev_text, None, true);
                 let health = if !g_online { "未运行".to_string() }
                     else if g_has { format!("{} 启用 / {} 总计", g_on, g_total) }
                     else { "全部正常".to_string() };
                 let health_col = if g_online && g_has && g_degraded { Some(sc.pal.danger()) } else { None };
-                self.row_text(ui, sc, &mut y, "插件健康", &health, health_col, false, true);
+                self.row_text(ui, sc, &mut y, "插件健康", &health, health_col, true);
                 let allow_unsigned = self.cfg.get_bool("allow_unsigned_plugins", false);
                 self.row_switch(ui, sc, &mut y, "允许未签名插件（高风险）", allow_unsigned,
                     SAction::ToggleUnsignedPlugins(!allow_unsigned), true);
                 self.row_text(ui, sc, &mut y, "当前权限",
                     if self.env_admin { "管理员模式" } else { "标准模式" },
-                    Some(if self.env_admin { sc.pal.on() } else { sc.pal.text2() }), false, true);
+                    Some(if self.env_admin { sc.pal.on() } else { sc.pal.text2() }), true);
                 let dir_label = if self.base.to_string_lossy().to_lowercase().contains("appdata") { "用户目录" } else { "程序目录" };
                 self.row_action(ui, sc, &mut y, "数据目录", dir_label, None, SAction::OpenDataDir, true, true);
                 let task_missing = *self.task_exists.lock().unwrap_or_else(|e| e.into_inner()) == Some(false);
                 // C31：异步节流缓存探测，render_settings 主线程零同步磁盘打开
                 let log_ok = self.log_writable_cached();
                 self.row_text(ui, sc, &mut y, "日志写入", if log_ok { "正常" } else { "写入失败" },
-                    Some(if log_ok { sc.pal.on() } else { sc.pal.danger() }), false, task_missing);
+                    Some(if log_ok { sc.pal.on() } else { sc.pal.danger() }), task_missing);
                 if task_missing {
-                    self.row_text(ui, sc, &mut y, "自启失效原因", "计划任务未创建", Some(sc.pal.danger()), false, false);
+                    self.row_text(ui, sc, &mut y, "自启失效原因", "计划任务未创建", Some(sc.pal.danger()), false);
                 }
             }
 
             // —— 三级 D：日志与关于（5 行，无滚动） ——
             SettingsSub::About => {
                 self.row_text(ui, sc, &mut y, "WBOX",
-                    &format!("{}（Rust 实验版）", BUILD_VERSION), None, false, true);
-                self.row_text(ui, sc, &mut y, "运行参数", "检测 2s · 日志留 30 天", None, false, true);
+                    &format!("{}（Rust 实验版）", BUILD_VERSION), None, true);
+                self.row_text(ui, sc, &mut y, "运行参数", "检测 2s · 日志留 30 天", None, true);
                 self.row_action(ui, sc, &mut y, "打开日志目录", crate::platform::CORE_LOG_FILE, None, SAction::OpenLogs, true, true);
                 self.row_action(ui, sc, &mut y, "编辑配置文件", "config.json", None, SAction::EditConfig, true, true);
                 self.row_action(ui, sc, &mut y, "导出诊断", "打包日志与配置", None, SAction::ExportDiag, false, true);
@@ -415,16 +410,15 @@ impl CPApp {
         }
     }
 
-    /// 文本行：label 左、value 右、内缩发丝线（末行 sep=false）。clickable 时整行点击。
+    /// 文本行：label 左、value 右、内缩发丝线（末行 sep=false）。
     fn row_text(&mut self, ui: &mut Ui<'_>, sc: &SPage<'_>, y: &mut f32,
-                label: &str, value: &str, accent: Option<Color>, clickable: bool, sep: bool) {
+                label: &str, value: &str, accent: Option<Color>, sep: bool) {
         let s = sc.s;
         let h = sc.row_h + 1.0;
         let cy = sc.row_h / 2.0;
         let vw = ui.font_system().measure(f_prop(12.5 * s), value);
-        let ptr = row_ptr(ui, sc, *y);
         let vcol = accent.unwrap_or_else(|| sc.pal.text2());
-        let resp = ui.canvas(sc.win_w, h).paint(|p| {
+        ui.canvas(sc.win_w, h).paint(|p| {
             let (w, _) = p.size();
             p.text(f_prop(12.5 * s), (sc.pad_x, cy + sc.off125), label, sc.pal.text());
             p.text(f_prop(12.5 * s), (w - sc.pad_x - vw, cy + sc.off125), value, vcol);
@@ -432,12 +426,6 @@ impl CPApp {
                 p.line((sc.pad_x, sc.row_h - 0.5), (w - sc.pad_x, sc.row_h - 0.5), 1.0, sc.pal.hair());
             }
         });
-        if clickable {
-            let full = Rect::new(0.0, 0.0, sc.win_w, h);
-            if resp.clicked() && hit(ptr, full) {
-                self.run_action(SAction::OpenDataDir);
-            }
-        }
         *y += h;
     }
 
@@ -542,7 +530,7 @@ impl CPApp {
         let resp = ui.canvas(sc.win_w, h).paint(|p| {
             let (w, _) = p.size();
             let full = Rect::new(0.0, 0.0, w, sc.row_h);
-            if ptr.is_some_and(|(x, py)| x >= full.x && x < full.x + full.w && py >= full.y && py < full.y + full.h) {
+            if hit(ptr, full) {
                 p.rect(full, sc.pal.row_bg());
             }
             p.text(f_prop(12.5 * s), (sc.pad_x, cy + sc.off125), label, sc.pal.text());
@@ -628,22 +616,7 @@ impl CPApp {
                             if now_online == want_online {
                                 let status_str = status_reply.ok();
                                 let mut g = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
-                                g.online = now_online;
-                                g.last_check = Some(Instant::now());
-                                match status_str.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
-                                    Some(v) => {
-                                        let (wmi_ok, degraded, plugins_on, plugins_total) = parse_guard_status(&v);
-                                        g.has_status = true;
-                                        g.wmi_ok = wmi_ok;
-                                        g.degraded = degraded;
-                                        g.plugins_on = plugins_on;
-                                        g.plugins_total = plugins_total;
-                                    }
-                                    None if !now_online => {
-                                        g.has_status = false;
-                                    }
-                                    None => {}
-                                }
+                                g.apply_status_reply(now_online, status_str.as_deref(), false);
                                 break;
                             }
                         }

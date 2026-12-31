@@ -112,6 +112,10 @@ pub(super) fn draw_switch(p: &mut cpui::Painter<'_>, pal: &Pal<'_>, r: Rect, on:
     p.rect(Rect::new(x, r.y + pad, knob, knob), if on { pal.on_knob() } else { pal.knob() });
 }
 
+pub(super) fn rect_hit(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
 pub(super) fn stroke_1px(p: &mut cpui::Painter<'_>, r: Rect, col: Color) {
     p.rect(Rect::new(r.x, r.y, r.w, 1.0), col);
     p.rect(Rect::new(r.x, r.y + r.h - 1.0, r.w, 1.0), col);

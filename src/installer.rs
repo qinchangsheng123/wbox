@@ -28,12 +28,14 @@
 //! 非目标（后续阶段）：故障注入（P3）、卸载器（P4）。
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use wbox_core::win_util::{atomic_write_bytes, now_secs, wide};
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 // P2-2：与 guardctl 共用同一套计划任务 COM/PowerShell 实现
 #[path = "platform/task.rs"]
@@ -154,49 +156,6 @@ fn user_writable_sddl(dir: bool, user_sid: Option<&str>) -> String {
     }
 }
 
-fn current_user_sid_string() -> Result<String, String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{
-        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-            .map_err(|e| format!("OpenProcessToken: {}", e))?;
-        let result = (|| -> Result<String, String> {
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
-            }
-            let word_size = std::mem::size_of::<usize>();
-            let mut buf = vec![0usize; (needed as usize + word_size - 1) / word_size];
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast()),
-                needed,
-                &mut needed,
-            )
-            .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut raw = PWSTR::null();
-            ConvertSidToStringSidW(user.User.Sid, &mut raw)
-                .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
-            let text = raw
-                .to_string()
-                .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
-            let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
-            text
-        })();
-        let _ = CloseHandle(token);
-        result
-    }
-}
-
 /// 对单一路径应用受保护 DACL（D:P），不继承父目录 ACE。
 fn apply_dacl_sddl(path: &Path, sddl_text: &str) -> Result<(), String> {
     use windows::core::{BOOL, PCWSTR};
@@ -209,7 +168,7 @@ fn apply_dacl_sddl(path: &Path, sddl_text: &str) -> Result<(), String> {
         GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
-    let w_sddl: Vec<u16> = sddl_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_sddl = wide(sddl_text);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -227,12 +186,7 @@ fn apply_dacl_sddl(path: &Path, sddl_text: &str) -> Result<(), String> {
         GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
     } {
         Ok(()) if present.as_bool() && !dacl.is_null() => {
-            let w_path: Vec<u16> = path
-                .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let w_path = wide(&path.as_os_str().to_string_lossy());
             let rc = unsafe {
                 SetNamedSecurityInfoW(
                     PCWSTR::from_raw(w_path.as_ptr()),
@@ -265,7 +219,6 @@ fn apply_dacl_sddl(path: &Path, sddl_text: &str) -> Result<(), String> {
 
 fn apply_dacl_tree(dir: &Path, dir_sddl: &str, file_sddl: &str) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     apply_dacl_sddl(dir, dir_sddl)?;
     let rd = fs::read_dir(dir).map_err(|e| format!("读目录 {} 失败: {}", dir.display(), e))?;
     for entry in rd {
@@ -294,7 +247,7 @@ pub fn apply_install_acl(l: &Layout) -> Result<(), String> {
     apply_dacl_tree(&bin, BIN_DIR_SDDL, BIN_FILE_SDDL)?;
     let data = l.data_dir();
     fs::create_dir_all(&data).map_err(|e| format!("建目录 {} 失败: {}", data.display(), e))?;
-    let sid = current_user_sid_string()?;
+    let sid = wbox_core::platform::win_sys::current_user_sid_string_checked()?;
     let user = if sid == ACL_SYSTEM_SID { None } else { Some(sid.as_str()) };
     let data_dir_sddl = user_writable_sddl(true, user);
     let data_file_sddl = user_writable_sddl(false, user);
@@ -438,10 +391,6 @@ pub fn register_task_com(
 
 const UNINSTALL_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WBOX-RS";
 
-fn wide_reg(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// 写入「设置 → 应用」卸载项（HKLM，管理员）。失败返回错误，由 Setup 决定提示。
 pub fn write_uninstall_entry(
     root: &Path,
@@ -454,7 +403,7 @@ pub fn write_uninstall_entry(
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE,
         REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
-    let sub = wide_reg(UNINSTALL_SUBKEY);
+    let sub = wide(UNINSTALL_SUBKEY);
     let mut hkey = HKEY::default();
     let rc = unsafe {
         RegCreateKeyExW(
@@ -493,8 +442,8 @@ pub fn write_uninstall_entry(
     ];
     let mut res = Ok(());
     for (name, value) in sz_values {
-        let n = wide_reg(name);
-        let v = wide_reg(&value);
+        let n = wide(name);
+        let v = wide(&value);
         let bytes = unsafe {
             std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2)
         };
@@ -514,7 +463,7 @@ pub fn write_uninstall_entry(
     }
     if res.is_ok() {
         for name in ["NoModify", "NoRepair"] {
-            let n = wide_reg(name);
+            let n = wide(name);
             let dword = 1u32.to_le_bytes();
             let r = unsafe {
                 RegSetValueExW(
@@ -541,19 +490,13 @@ pub fn write_uninstall_entry(
 pub fn remove_uninstall_entry() -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_LOCAL_MACHINE};
-    let sub = wide_reg(UNINSTALL_SUBKEY);
+    let sub = wide(UNINSTALL_SUBKEY);
     let rc = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR::from_raw(sub.as_ptr())) };
     if rc.0 == 0 || rc.0 == 2 {
         Ok(())
     } else {
         Err(format!("删除注册表卸载项失败：Win32 error {}", rc.0))
     }
-}
-
-/// P4：注销计划任务（COM DeleteTask）。任务不存在（0x80070002）视为
-/// 已注销，幂等成功；其余 COM 错误如实上抛。仅卸载器收尾使用。
-pub fn unregister_task_com(name: &str) -> Result<(), String> {
-    task_sched::unregister_task(name)
 }
 
 /// 等守护优雅退出：写 stop.flag 后轮询，守护退出路径会删 flag（main.rs），
@@ -732,9 +675,9 @@ impl TaskCtl for RealTask {
     fn start(&self) -> Result<(), String> {
         start_task_com(&self.task_name)
     }
-    /// P4：注销任务。不存在 = 已注销（unregister_task_com 内幂等）。
+    /// P4：注销任务。不存在 = 已注销（task_sched::unregister_task 内幂等）。
     fn unregister(&self) -> Result<(), String> {
-        unregister_task_com(&self.task_name)
+        task_sched::unregister_task(&self.task_name)
     }
     /// §6 验证链（顺序强制）：任务 Running（COM 只读）→ 管道 ping（单次
     /// ≤3s）→ 日志 n/n 且无拒载。整体在 verify_timeout 窗口内轮询（500ms
@@ -756,7 +699,8 @@ impl TaskCtl for RealTask {
 }
 
 impl RealTask {
-    fn verify_once(&self) -> Result<(), String> {        let (st, _en) = query_task_state(&self.task_name)
+    fn verify_once(&self) -> Result<(), String> {
+        let (st, _en) = query_task_state(&self.task_name)
             .map_err(|e| format!("任务状态查询失败: {}", e))?;
         if st != TaskState::Running {
             return Err(format!("任务状态 {}，非 Running", st.as_str()));
@@ -770,8 +714,30 @@ impl RealTask {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+fn validate_version(ver: &str) -> Result<(), String> {
+    if ver.is_empty()
+        || !ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err(format!("非法版本号 {:?}", ver));
+    }
+    Ok(())
+}
+
+fn list_zip_paths(dir: &Path, missing_label: &str) -> Result<Vec<PathBuf>, String> {
+    let mut names: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("读 {} 失败: {}", missing_label, e))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+        })
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 /// 路径是否指向同一个已存在文件（Windows 自拷贝会报 os error 32）
@@ -787,18 +753,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let d = Sha256::digest(data);
-    let mut s = String::with_capacity(64);
-    for b in d {
-        s.push_str(&format!("{:02x}", b));
-    }
-    s
-}
-
 fn sha256_file(p: &Path) -> Result<String, String> {
     let data = fs::read(p).map_err(|e| format!("读 {} 失败: {}", p.display(), e))?;
-    Ok(sha256_hex(&data))
+    Ok(crate::plugin_sign::sha256_hex(&data))
 }
 
 pub fn read_state(l: &Layout) -> Result<AppState, String> {
@@ -807,12 +764,11 @@ pub fn read_state(l: &Layout) -> Result<AppState, String> {
     serde_json::from_str(&s).map_err(|e| format!("state.json 解析失败: {}", e))
 }
 
-/// 原子写：tmp + rename，避免半份 state.json。
+/// 原子写：复用核心 `atomic_write_bytes`，避免半份 state.json。
 pub fn write_state(l: &Layout, st: &AppState) -> Result<(), String> {
-    let tmp = l.root.join("state.json.tmp");
     let s = serde_json::to_string_pretty(st).map_err(|e| e.to_string())?;
-    fs::write(&tmp, s).map_err(|e| format!("写 state.json 失败: {}", e))?;
-    fs::rename(&tmp, l.state_path()).map_err(|e| format!("提交 state.json 失败: {}", e))
+    atomic_write_bytes(&l.state_path(), s.as_bytes())
+        .map_err(|e| format!("提交 state.json 失败: {}", e))
 }
 
 /// 初始化目录骨架与 state.json；已初始化则幂等返回现有状态。
@@ -827,7 +783,7 @@ pub fn init(l: &Layout) -> Result<AppState, String> {
         version: "none".into(),
         stage: Stage::Stable,
         prev_version: String::new(),
-        installed_at: now(),
+        installed_at: now_secs(),
         last_error: None,
     };
     write_state(l, &st)?;
@@ -884,13 +840,7 @@ pub fn gen_release(
     plugins_src: &Path,
     out_dir: &Path,
 ) -> Result<(PathBuf, usize), String> {
-    if version.is_empty()
-        || !version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-    {
-        return Err(format!("非法版本号 {:?}", version));
-    }
+    validate_version(version)?;
     if !exe_src.is_file() {
         return Err(format!("exe 源不存在: {}", exe_src.display()));
     }
@@ -904,17 +854,7 @@ pub fn gen_release(
         }
         let pout = out_dir.join("plugins");
         fs::create_dir_all(&pout).map_err(|e| e.to_string())?;
-        let mut names: Vec<PathBuf> = fs::read_dir(plugins_src)
-            .map_err(|e| format!("读插件源 {} 失败: {}", plugins_src.display(), e))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("zip"))
-                    .unwrap_or(false)
-            })
-            .collect();
-        names.sort();
+        let names = list_zip_paths(plugins_src, &format!("插件源 {}", plugins_src.display()))?;
         if names.is_empty() {
             return Err(format!("插件源无 zip（{}）", plugins_src.display()));
         }
@@ -992,12 +932,10 @@ fn verify_bundle_inner(bundle: &Path, allow_extras: bool) -> Result<(ReleaseMani
     }
     // 4) zip 集合与清单一致（bundle 严格 bidirectional fail-closed；已装目录允许用户自装额外插件）
     let pdir = bundle.join("plugins");
-    let mut files: Vec<String> = fs::read_dir(&pdir)
-        .map_err(|e| format!("读 {} 失败: {}", pdir.display(), e))?
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|n| n.to_lowercase().ends_with(".zip"))
+    let files: Vec<String> = list_zip_paths(&pdir, &pdir.display().to_string())?
+        .into_iter()
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
         .collect();
-    files.sort();
     if files.is_empty() {
         return Err(format!("bundle 无插件包（{}）", pdir.display()));
     }
@@ -1022,7 +960,7 @@ fn verify_bundle_inner(bundle: &Path, allow_extras: bool) -> Result<(ReleaseMani
     for e in &listed {
         let zp = pdir.join(&e.file);
         let bytes = fs::read(&zp).map_err(|err| format!("读 {} 失败: {}", zp.display(), err))?;
-        let sha = sha256_hex(&bytes);
+        let sha = crate::plugin_sign::sha256_hex(&bytes);
         if sha != e.sha256 {
             return Err(format!("{} sha256 不符: 实际 {} != 清单 {}", e.file, sha, e.sha256));
         }
@@ -1065,13 +1003,7 @@ pub fn verify_installed_version(l: &Layout, ver: &str) -> Result<usize, String> 
 /// 顺序强制：sha256 → minisign 全链先过，然后才落盘。
 /// 版本目录在 switch 之前是惰性的，不影响 current 与 state.version。
 pub fn add_version(l: &Layout, ver: &str, bundle: &Path) -> Result<(PathBuf, usize), String> {
-    if ver.is_empty()
-        || !ver
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-    {
-        return Err(format!("非法版本号 {:?}", ver));
-    }
+    validate_version(ver)?;
     let vdir = l.version_dir(ver);
     if vdir.exists() {
         return Err(format!("版本 {} 已存在（{}）", ver, vdir.display()));
@@ -1083,12 +1015,8 @@ pub fn add_version(l: &Layout, ver: &str, bundle: &Path) -> Result<(PathBuf, usi
             .map_err(|e| format!("拷贝 exe 失败: {}", e))?;
         fs::copy(bundle.join(MANIFEST_NAME), l.manifest_of(ver))
             .map_err(|e| format!("拷贝 release.json 失败: {}", e))?;
-        let mut names: Vec<PathBuf> = fs::read_dir(bundle.join("plugins"))
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().map(|x| x == "zip").unwrap_or(false))
-            .collect();
-        names.sort();
+        let pdir = bundle.join("plugins");
+        let names = list_zip_paths(&pdir, &pdir.display().to_string())?;
         for src in &names {
             let name = src.file_name().unwrap_or_default().to_os_string();
             fs::copy(src, l.plugins_of(ver).join(&name))
@@ -1274,35 +1202,25 @@ pub fn switch_current(l: &Layout, ver: &str, task: &dyn TaskCtl) -> Result<AppSt
             }
         }
     };
-    if let Err(e) = task.start() {
-        let mut msg = format!("start 失败: {}", e);
-        let rolled_back = rollback_after_start(&mut msg);
-        if rolled_back {
-            // 旧版本已重新接管并启动成功：状态恢复为 Committed，失败原因保留在 last_error。
-            st.stage = Stage::Committed;
-            st.last_error = Some(msg.clone());
-            write_state_note(l, &st, "rolled_back");
-            return Err(msg);
+    for (label, step) in [("start 失败", task.start()), ("verify 失败", task.verify_running())] {
+        if let Err(e) = step {
+            let mut msg = format!("{}: {}", label, e);
+            if rollback_after_start(&mut msg) {
+                // 旧版本已重新接管并启动成功：状态恢复为 Committed，失败原因保留在 last_error。
+                st.stage = Stage::Committed;
+                st.last_error = Some(msg.clone());
+                write_state_note(l, &st, "rolled_back");
+                return Err(msg);
+            }
+            return Err(fail(l, &mut st, msg));
         }
-        return Err(fail(l, &mut st, msg));
-    }
-    if let Err(e) = task.verify_running() {
-        let mut msg = format!("verify 失败: {}", e);
-        let rolled_back = rollback_after_start(&mut msg);
-        if rolled_back {
-            st.stage = Stage::Committed;
-            st.last_error = Some(msg.clone());
-            write_state_note(l, &st, "rolled_back");
-            return Err(msg);
-        }
-        return Err(fail(l, &mut st, msg));
     }
     // Committed
     let is_real_transition = !prev.is_empty() && prev != "none" && prev != ver;
     st.prev_version = prev;
     st.version = ver.to_string();
     st.stage = Stage::Committed;
-    st.installed_at = now();
+    st.installed_at = now_secs();
     st.last_error = None;
     write_state(l, &st).map_err(|e| format!("提交 committed 状态失败: {}", e))?;
     // P2/C37：仅在真实跨版本切换提交后按白名单回收更早的历史 bin\v*（固定保留 current + prev 共 2 代）
@@ -1319,7 +1237,6 @@ pub fn switch_current(l: &Layout, ver: &str, task: &dyn TaskCtl) -> Result<AppSt
 /// 绝不删除 `current` 指针或其他重解析点（junction/symlink）。返回已删除的目录名列表。
 pub fn prune_old_versions(l: &Layout, st: &AppState) -> Vec<String> {
     use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     if st.stage != Stage::Committed || st.version.is_empty() || st.version == "none" {
         return Vec::new();
@@ -1454,7 +1371,7 @@ pub fn uninstall(l: &Layout, task: &dyn TaskCtl, opts: &UninstallOpts) -> Result
         version: "none".into(),
         stage: Stage::Stable,
         prev_version: "none".into(),
-        installed_at: now(),
+        installed_at: now_secs(),
         last_error: None,
     });
 
@@ -1621,12 +1538,7 @@ mod tests {
         };
         use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
         unsafe {
-            let w: Vec<u16> = path
-                .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let w = wide(&path.as_os_str().to_string_lossy());
             let mut sd = PSECURITY_DESCRIPTOR::default();
             let rc = GetNamedSecurityInfoW(
                 PCWSTR::from_raw(w.as_ptr()),
@@ -1688,7 +1600,7 @@ mod tests {
         fs::write(d.join("config.json"), "{}").unwrap();
 
         apply_install_acl(&l).unwrap();
-        let sid = current_user_sid_string().unwrap();
+        let sid = wbox_core::platform::win_sys::current_user_sid_string_checked().unwrap();
 
         let bin_dir = read_dacl_sddl(&l.bin_dir());
         assert!(bin_dir.starts_with("D:P"), "bin 目录必须是受保护 DACL: {bin_dir}");
@@ -2292,7 +2204,7 @@ mod tests {
             version: "1.0.0-rc.5".into(),
             prev_version: "1.0.0-rc.4".into(),
             stage: Stage::Committed,
-            installed_at: now(),
+            installed_at: now_secs(),
             last_error: None,
         };
         let removed = prune_old_versions(&l, &st);
@@ -2318,7 +2230,7 @@ mod tests {
             version: "1.0.0-rc.5".into(), // 目录不存在
             prev_version: "0.9.18".into(),
             stage: Stage::Committed,
-            installed_at: now(),
+            installed_at: now_secs(),
             last_error: None,
         };
         assert!(prune_old_versions(&l, &st_missing).is_empty());
@@ -2329,7 +2241,7 @@ mod tests {
             version: "none".into(),
             prev_version: String::new(),
             stage: Stage::Stable,
-            installed_at: now(),
+            installed_at: now_secs(),
             last_error: None,
         };
         assert!(prune_old_versions(&l, &st_none).is_empty());
@@ -2354,7 +2266,7 @@ mod tests {
             version: "1.0.0-rc.5".into(),
             prev_version: "1.0.0-rc.4".into(),
             stage: Stage::Committed,
-            installed_at: now(),
+            installed_at: now_secs(),
             last_error: None,
         };
         assert!(prune_old_versions(&l, &st).is_empty());
@@ -2378,7 +2290,7 @@ mod tests {
             version: "1.0.0-rc.5".into(),
             prev_version: "0.9.17".into(),
             stage: Stage::Failed,
-            installed_at: now(),
+            installed_at: now_secs(),
             last_error: Some("mock fail".into()),
         };
         assert!(prune_old_versions(&l, &st_failed).is_empty());

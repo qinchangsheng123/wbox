@@ -75,11 +75,6 @@ pub fn created_sec(pid: u32) -> Option<u64> {
     }
 }
 
-/// 给某 pid 的全部窗口发 WM_CLOSE，返回发送数
-pub fn close_windows_of_pid(pid: u32) -> usize {
-    close_windows_of_pids(&[pid])
-}
-
 /// 单次 EnumWindows 批量给一组 pid 的窗口发 WM_CLOSE，避免家族清理多次全桌枚举
 pub fn close_windows_of_pids(pids: &[u32]) -> usize {
     if pids.is_empty() {

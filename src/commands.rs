@@ -1,7 +1,7 @@
 // 守护侧命名管道命令分发与插件元数据组合根（从 main.rs 拆出，P5）。
 // plugin_list 缓存也在本模块集中实现；写/控制命令的访问控制由命名管道 DACL 统一承担。
 
-use wbox_core::{config, config_schema, events};
+use wbox_core::{config, config_schema};
 use crate::{guardctl, plugins_loader, registry};
 
 /// 守护侧命名管道命令上下文（入口与面板通过命令交互的共享状态）。
@@ -9,8 +9,6 @@ pub(crate) struct DaemonCtx {
     pub(crate) app_dir: std::path::PathBuf,
     pub(crate) cfg_path: std::path::PathBuf,
     pub(crate) config_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// 守护日志：命令级安全事件写 EventLog。
-    pub(crate) log: events::EventLog,
     /// plugin_list 响应缓存：按 config.json mtime/len + 插件目录指纹 + reload flag 失效。
     pub(crate) plugin_cache: std::sync::Arc<std::sync::Mutex<PluginListCache>>,
 }
@@ -21,12 +19,10 @@ impl DaemonCtx {
         cfg_path: std::path::PathBuf,
         config_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        let log = events::EventLog::new(&app_dir);
         DaemonCtx {
             app_dir,
             cfg_path,
             config_refresh,
-            log,
             plugin_cache: std::sync::Arc::new(std::sync::Mutex::new(PluginListCache::default())),
         }
     }
@@ -36,7 +32,9 @@ impl DaemonCtx {
 pub(crate) struct PluginListCache {
     key: String,
     reply: Option<serde_json::Value>,
+    #[cfg(test)]
     pub(crate) hits: u64,
+    #[cfg(test)]
     pub(crate) misses: u64,
 }
 
@@ -125,7 +123,7 @@ pub(crate) fn build_plugin_metadata(
 }
 
 /// plugin_list 缓存键：配置 mtime/len + 插件目录指纹（zip 元数据 + reload flag 状态）。
-pub(crate) fn plugin_list_cache_key(app_dir: &std::path::Path, cfg_path: &std::path::Path) -> String {
+fn plugin_list_cache_key(app_dir: &std::path::Path, cfg_path: &std::path::Path) -> String {
     use std::time::UNIX_EPOCH;
     let cfg_stamp = std::fs::metadata(cfg_path)
         .ok()
@@ -154,7 +152,10 @@ fn plugin_list_cached(ctx: &DaemonCtx) -> Result<serde_json::Value, String> {
         .unwrap_or_else(|e| e.into_inner());
     if cache.key == key {
         if let Some(reply) = cache.reply.clone() {
-            cache.hits += 1;
+            #[cfg(test)]
+            {
+                cache.hits += 1;
+            }
             return Ok(reply);
         }
     }
@@ -162,7 +163,10 @@ fn plugin_list_cached(ctx: &DaemonCtx) -> Result<serde_json::Value, String> {
     let reply = serde_json::json!({"ok": true, "plugins": plugins});
     cache.key = key;
     cache.reply = Some(reply.clone());
-    cache.misses += 1;
+    #[cfg(test)]
+    {
+        cache.misses += 1;
+    }
     Ok(reply)
 }
 

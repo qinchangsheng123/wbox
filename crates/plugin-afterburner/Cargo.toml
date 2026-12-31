@@ -11,3 +11,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wbox-core = { path = "../wbox-core", default-features = false }
+wbox-plugin-linkage = { path = "../wbox-plugin-linkage" }

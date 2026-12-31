@@ -28,9 +28,7 @@ use std::time::{Duration, Instant};
 const WM_APP_SAMPLE: u32 = 0x8000 + 1;
 const WM_APP_REFRESH: u32 = 0x8000 + 2;
 
-fn lock_or<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use wbox_core::win_util::lock_or;
 
 // 对齐生产 hud_overlay.py 的颜色常量（Color = 0x00BBGGRR）
 const BG: Color = 0x0014_1418;  // RGB(24,20,20)
@@ -42,27 +40,12 @@ const HIGH: Color = 0x0050_50E6; // 红 RGB(230,80,80)
 /// HUD 面板几何（对齐生产 hud_overlay._relayout）：
 /// 内边距 = 8*scale、行高 = 字号*1.45、字号 = config.font_size*scale，
 /// 宽度按实际文本量出来，不再是固定 240。
-fn hud_dpi(host: &dyn HostApi, hwnd: Hwnd) -> u32 {
-    host.dpi_for_window(hwnd)
-}
-
-/// 找壁纸层 WorkerW（生产 hud_overlay._find_desktop_workerw 同法）：
-/// Progman 收到 0x052C 后会在图标层后生成空 WorkerW；找不到回退 Progman。
-fn find_desktop_workerw(host: &dyn HostApi) -> Option<Hwnd> {
-    host.find_desktop_workerw()
-}
-
 fn hud_metrics(host: &dyn HostApi, cfg: &DesktopHudConf, hwnd: Hwnd) -> (i32, i32, i32, f32) {
-    let scale = (hud_dpi(host, hwnd) as f32 / 96.0).max(1.0);
+    let scale = (host.dpi_for_window(hwnd) as f32 / 96.0).max(1.0);
     let font_px = ((cfg.font_size.max(9) as f32) * scale).round() as i32;
     let pad = (8.0 * scale).round().max(6.0) as i32;
     let line_h = (font_px as f32 * 1.45).round() as i32;
     (pad, line_h, font_px, scale)
-}
-
-/// 用已选好字体的现有 HDC 量一段文本像素宽（零 GetDC/ReleaseDC 开销）
-fn measure_text_dc(host: &dyn HostApi, hdc: Hdc, text: &str) -> i32 {
-    host.measure_text_dc(hdc, text)
 }
 
 #[derive(Clone, Default)]
@@ -81,22 +64,6 @@ struct Metrics {
     /// 内存 已用/总量（字节）
     ram_used: Option<u64>,
     ram_total: Option<u64>,
-}
-
-fn screen_cpu(host: &dyn HostApi, prev_idle: &mut (u64, u64, u64)) -> f64 {
-    host.screen_cpu(prev_idle)
-}
-
-fn ram_usage(host: &dyn HostApi) -> (f64, Option<u64>, Option<u64>) {
-    host.ram_usage()
-}
-
-/// GPU 占用/显存（DXGI 显存 + PDH GPU 占用，AMD/N 卡通用，宿主经 HostApi GPU 回调实现）
-/// 返回 (占用%, 显存%, 显存已用字节, 显存总量字节)
-fn query_gpu(
-    sampler: &mut dyn HostGpuSampler,
-) -> (Option<f64>, Option<f64>, Option<u64>, Option<u64>) {
-    sampler.sample()
 }
 
 fn color_for(pct: f64, warn: u32, high: u32) -> Color {
@@ -501,12 +468,12 @@ impl HudState {
         let cfg = self.effective();
         let cpu = {
             let mut prev = lock_or(&self.cpu_prev);
-            screen_cpu(host, &mut prev)
+            host.screen_cpu(&mut prev)
         };
-        let (ram, ram_used, ram_total) = ram_usage(host);
+        let (ram, ram_used, ram_total) = host.ram_usage();
         let (gpu, vram, vram_used, vram_total) = {
             let mut sampler = lock_or(&self.gpu);
-            query_gpu(&mut **sampler)
+            sampler.sample()
         };
         let mut cpu_freq = None;
         if cfg.show_cpu_freq {
@@ -601,19 +568,15 @@ impl HudState {
         // v0.7.6：先自证线程 DPI 上下文（per-monitor aware），再计算工作区与尺寸。
         let prev_ctx = host.set_thread_dpi_awareness();
         let (sm_w, sm_h) = host.screen_size();
-        let (pad, line_h, fpx, scale) = hud_metrics(host, &cfg, hwnd);
-        self.ensure_font(fpx);
-        let font = *lock_or(&self.font);
-        let cells = hud_cells(host, hwnd, font, &self.build_lines(&cfg), pad);
-        let w = (cells.total + pad * 2).max(80);
-        let h = line_h * cells.rows as i32 + pad * 2;
-        let work = monitor_work_area(host, hwnd);
+        let (_, _, _, scale) = hud_metrics(host, &cfg, hwnd);
+        let (w, h) = self.desired_size(hwnd, &cfg);
+        let work = host.monitor_work_area(hwnd);
         let margin = ((cfg.margin.max(0) as f32) * scale).round() as i32;
         let ax = work.left;
         let ay = work.top;
         let vw = work.right - work.left;
         let vh = work.bottom - work.top;
-        let dpi = hud_dpi(host, hwnd);
+        let dpi = host.dpi_for_window(hwnd);
         let (mut x, mut y) = if cfg.position == "custom" {
             let p = lock_or(&self.prefs);
             let px = p.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -640,7 +603,7 @@ impl HudState {
         let is_child = (style_bits & wui::WS_CHILD) != 0;
         if cfg.desktop_only {
             if is_child {
-                if let Some(parent) = find_desktop_workerw(host) {
+                if let Some(parent) = host.find_desktop_workerw() {
                     if host.get_parent(hwnd) != Some(parent) {
                         host.set_parent(hwnd, Some(parent));
                     }
@@ -669,8 +632,7 @@ impl HudState {
                     );
                 }
             } else {
-                if let Some(cur) = host.get_parent(hwnd) {
-                    let _ = cur;
+                if host.get_parent(hwnd).is_some() {
                     host.set_parent(hwnd, None);
                 }
                 let ex_bits = host.window_ex_style(hwnd);
@@ -692,8 +654,7 @@ impl HudState {
                 let new_style = (style_bits & !wui::WS_CHILD) | wui::WS_POPUP;
                 host.set_window_style(hwnd, new_style);
             }
-            if let Some(cur) = host.get_parent(hwnd) {
-                let _ = cur;
+            if host.get_parent(hwnd).is_some() {
                 host.set_parent(hwnd, None);
             }
             let _ = host.set_window_pos(
@@ -808,14 +769,14 @@ fn hud_cells_dc(
     lines: &[(&'static str, String, Option<String>, Option<f64>)],
     pad: i32,
 ) -> HudCells {
-    let label_w = measure_text_dc(host, hdc, "VRAM ").max(pad);
-    let gap = measure_text_dc(host, hdc, "  ");
+    let label_w = host.measure_text_dc(hdc, "VRAM ").max(pad);
+    let gap = host.measure_text_dc(hdc, "  ");
     let mut pct_w = 0;
     let mut extra_w = 0;
     for (_, pct, extra, _) in lines {
-        pct_w = pct_w.max(measure_text_dc(host, hdc, pct));
+        pct_w = pct_w.max(host.measure_text_dc(hdc, pct));
         if let Some(e) = extra {
-            extra_w = extra_w.max(measure_text_dc(host, hdc, e));
+            extra_w = extra_w.max(host.measure_text_dc(hdc, e));
         }
     }
     let total = label_w + pct_w + gap + extra_w;
@@ -842,10 +803,6 @@ fn hud_cells(
     }
     host.release_dc(hwnd, hdc);
     cells
-}
-
-fn monitor_work_area(host: &dyn HostApi, hwnd: Hwnd) -> wui::Rect {
-    host.monitor_work_area(hwnd)
 }
 
 fn draw(hwnd: Hwnd, state: &Arc<HudState>) {
@@ -889,10 +846,10 @@ fn draw(hwnd: Hwnd, state: &Arc<HudState>) {
             None => FG,
         };
         host.set_text_color(hdc, col);
-        let pw = measure_text_dc(host, hdc, &pct);
+        let pw = host.measure_text_dc(hdc, &pct);
         let _ = host.text_out(hdc, x_pct_right - pw, y, &pct);
         if let Some(e) = extra {
-            let ew_px = measure_text_dc(host, hdc, &e);
+            let ew_px = host.measure_text_dc(hdc, &e);
             let x = x_extra_right - ew_px;
             let _ = host.text_out(hdc, x, y, &e);
         }
@@ -1003,11 +960,6 @@ extern "system" fn hud_wndproc(
                 draw(hwnd, &state);
                 0
             }
-            wui::WM_TIMER => {
-                state.sample();
-                host.invalidate_rect(hwnd);
-                0
-            }
             wui::WM_NCHITTEST => {
                 if state.effective().click_through {
                     host.def_window_proc(hwnd, msg, wparam, lparam)
@@ -1085,7 +1037,7 @@ fn watcher_main(state: Arc<HudState>) {
     };
     let cfg = state.effective();
     let layer_parent = if cfg.desktop_only {
-        find_desktop_workerw(host.as_ref())
+        host.find_desktop_workerw()
     } else {
         None
     };
@@ -1102,8 +1054,7 @@ fn watcher_main(state: Arc<HudState>) {
     if cfg.click_through {
         ex |= wui::WS_EX_TRANSPARENT;
     }
-    let (pad, line_h, fpx, _scale) = hud_metrics(host.as_ref(), &cfg, 0);
-    let _ = (pad, line_h);
+    let (_pad, line_h, fpx, _scale) = hud_metrics(host.as_ref(), &cfg, 0);
     let child_mode = layer_parent.is_some();
     let create = |ex: u32, style: u32, parent: Option<Hwnd>| {
         host.create_window(&class, "WBOX-rs HUD", ex, style, parent, 160, line_h + 24)
@@ -1122,11 +1073,10 @@ fn watcher_main(state: Arc<HudState>) {
             if !child_mode {
                 return;
             }
-            let ex2 = ex;
-            match create(ex2, wui::WS_POPUP, None) {
+            match create(ex, wui::WS_POPUP, None) {
                 Ok(h) => {
                     state.log("HUD 子窗创建失败，已回退顶层 + HWND_BOTTOM（顶层分层保持半透明）");
-                    (h, ex2)
+                    (h, ex)
                 }
                 Err(e2) => {
                     state.log(&format!("HUD 顶层回退仍失败: {}（线程退出）", e2));
@@ -1149,7 +1099,7 @@ fn watcher_main(state: Arc<HudState>) {
         alpha,
         la_res,
         ex_used,
-        hud_dpi(host.as_ref(), hwnd),
+        host.dpi_for_window(hwnd),
         fpx
     ));
     state.sample();
@@ -1360,11 +1310,7 @@ impl DesktopHudPlugin {
         let was_hidden = state.hidden.swap(in_game, Ordering::SeqCst);
         if was_hidden != in_game {
             if in_game {
-                if cfg.pause_in_game {
-                    state.log("桌面监控暂停采样（游戏会话）");
-                } else {
-                    state.log("桌面监控隐藏（游戏会话，采样继续）");
-                }
+                state.log("桌面监控暂停采样（游戏会话）");
             } else {
                 state.log("桌面监控恢复采样（游戏会话结束）");
             }
@@ -1404,8 +1350,6 @@ impl Plugin for DesktopHudPlugin {
                     s.log(&format!("刷新面板显式键失败（守护未连接，保留原值）: {}", e));
                 }
             }
-        }
-        if let Some(s) = self.state.as_ref() {
             *lock_or(&s.cfg) = cfg.desktop_hud.clone();
             s.invalidate_effective();
             // R10/P-B2：热禁用 desktop_hud 时落盘偏好并优雅关闭 HUD 窗口（自动结束窗口线程与采样线程、释放句柄）
@@ -1440,12 +1384,7 @@ impl Plugin for DesktopHudPlugin {
     fn on_session(&mut self, ev: SessionEvent, env: &mut TickEnv) {
         let Some(s) = self.state.as_ref() else { return };
         match ev {
-            SessionEvent::Start => {
-                self.session_pause.start();
-                s.in_game.store(true, Ordering::SeqCst);
-                Self::apply_game_state(s);
-            }
-            SessionEvent::Resume => {
+            SessionEvent::Start | SessionEvent::Resume => {
                 // 宽限期内闪断重进：游戏态不变，按当前状态同步可见性
                 self.session_pause.start();
                 s.in_game.store(true, Ordering::SeqCst);

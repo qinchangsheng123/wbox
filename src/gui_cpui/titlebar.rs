@@ -102,7 +102,7 @@ impl CPApp {
                     eprintln!("[dbg] title paint ran, canvas {w}x{h}");
                 }
             }
-            let over = |r: Rect| ptr.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+            let over = |r: Rect| ptr.is_some_and(|(x, y)| rect_hit(r, x, y));
 
             p.rect(Rect::new(0.0, 0.0, w, h), pal.title_bg());
             p.line((0.0, h - 0.5), (w, h - 0.5), 1.0, pal.hair());
@@ -175,66 +175,54 @@ impl CPApp {
         }
         // 交互：拖动区 = 标题栏按钮之外的空白（C31：设置页纳入返回键 back_r，防止点「←」触发系统拖拽循环）
         let in_btn = |x: f32, y: f32| {
-            let hit = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+            let hit = |r: Rect| rect_hit(r, x, y);
             [min_r, max_r, close_r].iter().any(|&r| hit(r))
                 || (!settings && (hit(plus_r) || hit(set_r)))
                 || (settings && hit(back_r))
         };
-        let ptr_now = ui.pointer();
-        if let Some((x, y)) = ptr_now {
+        let toggle_max = |ui: &mut Ui<'_>, maximized: &mut bool, actual_win_w: &mut f32| {
+            *maximized = !*maximized;
+            ui.set_window_maximized(*maximized);
+            if !*maximized {
+                *actual_win_w = WIN_W * s;
+            }
+            ui.request_repaint();
+        };
+        if let Some((x, y)) = ptr {
             if resp.pressed() && !in_btn(x, y) {
                 ui.drag_window();
             }
             if resp.double_clicked() && !in_btn(x, y) {
-                maximized = !maximized;
-                ui.set_window_maximized(maximized);
-                if !maximized {
-                    self.actual_win_w = WIN_W * s;
-                }
-                ui.request_repaint();
+                toggle_max(ui, &mut maximized, &mut self.actual_win_w);
             }
-        }
-        if let Some((x, y)) = ui.pointer() {
             if resp.clicked() {
-            let hit = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-            if hit(min_r) {
-                ui.minimize_window();
-            } else if hit(max_r) {
-                maximized = !maximized;
-                ui.set_window_maximized(maximized);
-                if !maximized {
-                    self.actual_win_w = WIN_W * s;
-                }
-                ui.request_repaint();
-            } else if hit(close_r) {
-                // R9/B1：CPUI 0.2.0 的 ui.close_window() 绕过 close_requested() 直接销毁窗口，
-                // 必须与 WM_CLOSE 走同一套 close_action(&self.cfg) 判定（start_in_tray=true 时隐藏到托盘）
-                self.cfg.refresh();
-                match close_action(&self.cfg) {
-                    CloseAction::HideToTray => {
-                        self.hide_next = true;
-                        if let Some(w) = WAKER.get() {
-                            w.wake();
-                        }
+                let hit = |r: Rect| rect_hit(r, x, y);
+                if hit(min_r) {
+                    ui.minimize_window();
+                } else if hit(max_r) {
+                    toggle_max(ui, &mut maximized, &mut self.actual_win_w);
+                } else if hit(close_r) {
+                    // R9/B1：CPUI 0.2.0 的 ui.close_window() 绕过 close_requested() 直接销毁窗口，
+                    // 必须与 WM_CLOSE 走同一套 close_action(&self.cfg) 判定（start_in_tray=true 时隐藏到托盘）
+                    if self.handle_window_close() {
+                        ui.close_window();
                     }
-                    CloseAction::Exit => ui.close_window(),
+                } else if let Some(sub) = sub_opt.filter(|_| hit(back_r)) {
+                    self.page = sub.back_page();
+                    self.expanded = None;
+                    self.confirm_skin_uninstall = None;
+                } else if !settings && hit(set_r) {
+                    self.page = Page::Settings(SettingsSub::Home);
+                } else if !settings && hit(plus_r) {
+                    // ＋：生产是安装插件——v0.8.0 对齐：原生文件对话框选 zip，
+                    // 拷入 plugins/ 并解压验证，坏包当场报错；守护空闲时按热重载标记生效
+                    self.choose_install_plugin();
                 }
-            } else if let Some(sub) = sub_opt.filter(|_| hit(back_r)) {
-                self.page = sub.back_page();
-                self.expanded = None;
-                self.confirm_skin_uninstall = None;
-            } else if !settings && hit(set_r) {
-                self.page = Page::Settings(SettingsSub::Home);
-            } else if !settings && hit(plus_r) {
-                // ＋：生产是安装插件——v0.8.0 对齐：原生文件对话框选 zip，
-                // 拷入 plugins/ 并解压验证，坏包当场报错；守护空闲时按热重载标记生效
-                self.choose_install_plugin();
-            }
             }
         }
         // C16：标题栏按钮 ToolTip（插件列表 / 设置页两类）
         if let Some((x, y)) = ptr {
-            let hit = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+            let hit = |r: Rect| rect_hit(r, x, y);
             let tip = title_tooltip_text(
                 sub_opt.filter(|_| hit(back_r)).map(|sub| sub.back_tip()),
                 !settings && hit(plus_r),

@@ -9,14 +9,7 @@ use wbox_core::plugin::{Plugin, SessionEvent, TickEnv};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn now_f() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
+use wbox_core::win_util::now_secs_f64 as now_f;
 
 /// 同一 pid 连续限速失败多少次后熔断（对齐 RustWTM「失败不无限重试」的治理思路）
 pub const MAX_THROTTLE_FAILS: u32 = 3;
@@ -238,6 +231,7 @@ pub struct AcePlugin {
     /// 观察名单（清理 + 限速 + 更新组件，小写）
     watch: HashSet<String>,
     targets: HashSet<String>,
+    ace_procs_set: HashSet<String>,
     blockers_set: HashSet<String>,
     update_set: HashSet<String>,
     /// ace_state.json 是否已加载（首次 tick 时从磁盘恢复冷却基准）
@@ -255,7 +249,7 @@ pub struct AcePlugin {
     host: HostHandle,
 }
 
-        pub fn build() -> Box<dyn Plugin> {
+pub fn build() -> Box<dyn Plugin> {
     Box::new(AcePlugin {
             ac: wbox_core::config::AceCleanupConf::default(),
             th: wbox_core::config::AceThrottleConf::default(),
@@ -276,6 +270,7 @@ pub struct AcePlugin {
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::new(),
+            ace_procs_set: HashSet::new(),
             blockers_set: HashSet::new(),
             update_set: HashSet::new(),
             state_loaded: false,
@@ -291,7 +286,7 @@ pub struct AcePlugin {
 
 impl AcePlugin {
     fn rebuild_caches(&mut self) {
-        let mut watch: HashSet<String> = self
+        let watch: HashSet<String> = self
             .ac
             .ace_processes
             .iter()
@@ -304,15 +299,11 @@ impl AcePlugin {
         } else {
             self.th.processes.iter().map(|s| s.to_lowercase()).collect()
         };
-        watch.extend(self.targets_iter(&targets));
         self.watch = watch;
         self.targets = targets;
+        self.ace_procs_set = self.ac.ace_processes.iter().map(|s| s.to_lowercase()).collect();
         self.blockers_set = self.ac.blockers.iter().map(|s| s.to_lowercase()).collect();
         self.update_set = self.th.update_processes.iter().map(|s| s.to_lowercase()).collect();
-    }
-
-    fn targets_iter<'t>(&self, t: &'t HashSet<String>) -> impl Iterator<Item = String> + 't {
-        t.iter().cloned()
     }
 
     /// 每轮 observe：看到更新组件就把闸门 4 基准推到现在
@@ -418,33 +409,16 @@ impl AcePlugin {
         if now < self.ace_next_check {
             return;
         }
-        let blockers: Vec<String> = {
-            let want: HashSet<String> = self
-                .ac
-                .blockers
-                .iter()
-                .map(|s| s.to_lowercase())
-                .collect();
-            procs
-                .values()
-                .filter(|(n, _)| want.contains(n))
-                .cloned()
-                .map(|(n, _)| n)
-                .collect()
-        };
-        let ace_procs: Vec<(u32, String, Option<f64>)> = {
-            let want: HashSet<String> = self
-                .ac
-                .ace_processes
-                .iter()
-                .map(|s| s.to_lowercase())
-                .collect();
-            procs
-                .iter()
-                .filter(|(_p, (n, _))| want.contains(n))
-                .map(|(p, (n, age))| (*p, n.clone(), *age))
-                .collect()
-        };
+        let blockers: Vec<String> = procs
+            .values()
+            .filter(|(n, _)| self.blockers_set.contains(n))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let ace_procs: Vec<(u32, String, Option<f64>)> = procs
+            .iter()
+            .filter(|(_p, (n, _))| self.ace_procs_set.contains(n))
+            .map(|(p, (n, age))| (*p, n.clone(), *age))
+            .collect();
         let since_updater = self.updater_seen_at.map(|t| (now - t).max(0.0));
         let since_clean = if self.last_clean_at > 0.0 {
             Some(now - self.last_clean_at)
@@ -509,19 +483,13 @@ impl AcePlugin {
                 Err(e) => log(&format!("ACE 停服务 {} 失败：{}", name, e)),
             }
         }
-        let want: HashSet<String> = self
-            .ac
-            .ace_processes
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect();
         let mut total = 0;
         for round in 0..2 {
             // 每轮实时重扫存活 PID，避免复用过期快照并在停服后无需长阻塞
             let left: Vec<(u32, String)> = host
                 .proc_rows_ppid()
                 .into_iter()
-                .filter(|(_, name, _)| want.contains(name))
+                .filter(|(_, name, _)| self.ace_procs_set.contains(name))
                 .map(|(pid, name, _)| (pid, name))
                 .collect();
             if left.is_empty() {
@@ -544,7 +512,7 @@ impl AcePlugin {
         let procs_left = host
             .proc_rows_ppid()
             .iter()
-            .any(|(_, name, _)| want.contains(name));
+            .any(|(_, name, _)| self.ace_procs_set.contains(name));
         if !svc_left && !procs_left {
             log(&format!("ACE 已清空（服务已停、进程已退），共结束 {} 个进程", total));
             true
@@ -795,7 +763,7 @@ impl Plugin for AcePlugin {
         }
     }
 
-    fn on_session(&mut self, ev: SessionEvent, _env: &mut TickEnv) {
+    fn on_session(&mut self, ev: SessionEvent, env: &mut TickEnv) {
         match ev {
             SessionEvent::Start => {
                 self.ace_pending = false;
@@ -807,7 +775,7 @@ impl Plugin for AcePlugin {
                 // 宽限期内闪断重进（对齐生产 on_session_resume）：取消排队中的清理
                 if self.ace_pending {
                     self.ace_pending = false;
-                    let app = _env.log.clone();
+                    let app = env.log.clone();
                     app.write("ace", "游戏会话继续，取消 ACE 清理调度");
                 }
             }
@@ -817,7 +785,7 @@ impl Plugin for AcePlugin {
                     // 闪断恢复会立刻重新 START，这里与生产 on_session_resume 语义等价
                 }
                 let now = now_f();
-                let app = _env.log.clone();
+                let app = env.log.clone();
                 let log = move |s: &str| app.write("ace", s);
                 self.queue_ace(now, &log);
             }
@@ -1123,6 +1091,7 @@ mod tests {
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::new(),
+            ace_procs_set: HashSet::new(),
             blockers_set: HashSet::new(),
             update_set: HashSet::new(),
             state_loaded: true,
@@ -1185,6 +1154,7 @@ mod tests {
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::new(),
+            ace_procs_set: HashSet::new(),
             blockers_set: HashSet::new(),
             update_set: HashSet::new(),
             state_loaded: true,
@@ -1246,6 +1216,7 @@ mod tests {
             throttle_fails: HashMap::new(),
             watch: HashSet::new(),
             targets: HashSet::from(["sguard64.exe".to_string()]),
+            ace_procs_set: HashSet::new(),
             blockers_set: HashSet::new(),
             update_set: HashSet::new(),
             state_loaded: true,

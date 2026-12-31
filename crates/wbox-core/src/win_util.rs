@@ -16,6 +16,19 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Current Unix timestamp in seconds as `f64`.
+pub fn now_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Acquire a mutex guard, recovering inner data if the mutex was poisoned.
+pub fn lock_or<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Write bytes atomically to a unique temporary file in the target directory and rename into place.
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

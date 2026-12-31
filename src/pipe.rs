@@ -10,12 +10,9 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
-};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
@@ -25,9 +22,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
-};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 /// 命名管道基础 DACL：SYSTEM、Administrators 与管道属主可完全访问；同用户标准
 /// 令牌所需的最小读写 ACE 由 build_pipe_sddl 追加，配合 PIPE_REJECT_REMOTE_CLIENTS
@@ -89,48 +84,6 @@ pub fn reply_error_message(reply: &serde_json::Value) -> String {
     }
 }
 
-fn user_sid_string(token: HANDLE) -> Result<String, String> {
-    unsafe {
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        if needed == 0 {
-            return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
-        }
-        // TOKEN_USER 内含指针，按 usize 对齐分配，避免 Vec<u8> 对齐不足的 UB 风险
-        let word_size = std::mem::size_of::<usize>();
-        let words = (needed as usize + word_size - 1) / word_size;
-        let mut buf = vec![0usize; words];
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            needed,
-            &mut needed,
-        )
-        .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut raw = windows::core::PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut raw)
-            .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
-        let text = raw
-            .to_string()
-            .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
-        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
-        text
-    }
-}
-
-fn current_user_sid_string() -> Result<String, String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
-            .map_err(|e| format!("OpenProcessToken: {}", e))?;
-        let result = user_sid_string(token);
-        let _ = CloseHandle(token);
-        result
-    }
-}
-
 /// SYSTEM 守护不能使用 Interactive Users 宽放行；只查询活动控制台会话用户 SID。
 fn active_console_user_sid_string() -> Result<String, String> {
     unsafe {
@@ -141,7 +94,7 @@ fn active_console_user_sid_string() -> Result<String, String> {
         let mut token = HANDLE::default();
         WTSQueryUserToken(session_id, &mut token)
             .map_err(|e| format!("WTSQueryUserToken(session={}) 失败: {}", session_id, e))?;
-        let result = user_sid_string(token);
+        let result = wbox_core::platform::win_sys::token_user_sid_string(token);
         let _ = CloseHandle(token);
         result
     }
@@ -188,7 +141,7 @@ fn resolve_pipe_user_sid_with(
 }
 
 fn resolve_pipe_user_sid() -> (Option<String>, Option<String>) {
-    let current = current_user_sid_string();
+    let current = wbox_core::platform::win_sys::current_user_sid_string_checked();
     let console = match &current {
         Ok(sid) if sid == SYSTEM_SID => Some(active_console_user_sid_string()),
         _ => None,
@@ -958,7 +911,7 @@ mod tests {
         let base = build_pipe_sddl(None);
         assert_eq!(base, PIPE_SDDL, "无 SID 时不得静默放宽基础 DACL");
 
-        let sid = current_user_sid_string().expect("应能读取当前令牌用户 SID");
+        let sid = wbox_core::platform::win_sys::current_user_sid_string_checked().expect("应能读取当前令牌用户 SID");
         assert!(sid.starts_with("S-1-"), "SID 格式异常: {sid}");
         let sddl = build_pipe_sddl(Some(&sid));
         assert!(
@@ -1062,7 +1015,7 @@ mod tests {
     #[test]
     fn client_ping_reports_access_denied_instead_of_daemon_offline() {
         let pipe = unique_pipe("access-denied");
-        let sid = current_user_sid_string().expect("应能读取当前令牌用户 SID");
+        let sid = wbox_core::platform::win_sys::current_user_sid_string_checked().expect("应能读取当前令牌用户 SID");
         // 显式拒绝当前用户，模拟高权限守护 DACL 未授予标准令牌时的 ERROR_ACCESS_DENIED(5)。
         let sddl = format!("D:P(D;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)");
         let server = create_server_pipe_with_sddl(&pipe, &sddl).expect("测试管道应创建成功");

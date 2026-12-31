@@ -62,9 +62,7 @@ impl IconStyle {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use wbox_core::win_util::{atomic_write_bytes, now_secs, wide};
 
 fn quote_arg(s: &str) -> String {
     if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c == '"') {
@@ -259,9 +257,7 @@ fn set_config_icon_style(target: &Path, style: IconStyle) -> Result<(), String> 
         .unwrap_or_else(|| serde_json::json!({}));
     value["icon_style"] = serde_json::json!(style.as_str());
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-    let tmp = target.join("config.json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("写 config.json 失败：{}", e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 config.json 失败：{}", e))
+    atomic_write_bytes(&path, text.as_bytes()).map_err(|e| format!("写 config.json 失败：{}", e))
 }
 
 fn default_root() -> PathBuf {
@@ -404,7 +400,7 @@ fn write_lnk(
     }
 }
 
-fn create_shortcuts_at(target: &Path, programs: &Path, _desktop: &Path) -> Result<(), String> {
+fn create_shortcuts_at(target: &Path, programs: &Path) -> Result<(), String> {
     let menu = programs.join("WBOX-RS");
     std::fs::create_dir_all(&menu).map_err(|e| format!("建开始菜单目录失败：{}", e))?;
     let exe = target.join("bin").join("current").join("wbox-rs.exe");
@@ -467,8 +463,9 @@ fn remove_shortcuts_at(programs: &Path, desktop: &Path) -> Result<(), String> {
 }
 
 fn create_shortcuts(target: &Path) -> Result<(), String> {
-    let (programs, desktop) = shortcut_dirs()?;
-    create_shortcuts_at(target, &programs, &desktop)
+    use windows::Win32::UI::Shell::FOLDERID_Programs;
+    let programs = known_folder(&FOLDERID_Programs)?;
+    create_shortcuts_at(target, &programs)
 }
 
 fn remove_shortcuts() -> Result<(), String> {
@@ -594,10 +591,7 @@ fn backup_user_plugins(target: &Path, backup_parent: &Path) -> Result<Option<Pat
     if files.is_empty() {
         return Ok(None);
     }
-    let epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let epoch = now_secs();
     let dst = backup_parent.join(format!("removed-plugins-{}", epoch));
     std::fs::create_dir_all(&dst).map_err(|e| format!("创建用户插件备份目录失败：{}", e))?;
     for f in &files {
@@ -1189,8 +1183,8 @@ mod setup_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn read_shortcut(path: &Path) -> Result<(String, String), String> {
-        with_com(|| unsafe {
+    fn load_shortcut(path: &Path) -> Result<windows::Win32::UI::Shell::IShellLinkW, String> {
+        unsafe {
             use windows::core::{Interface, PCWSTR};
             use windows::Win32::System::Com::{
                 CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
@@ -1202,6 +1196,13 @@ mod setup_tests {
             let path_w = wide(&path.to_string_lossy());
             file.Load(PCWSTR::from_raw(path_w.as_ptr()), STGM_READ)
                 .map_err(|e| e.to_string())?;
+            Ok(link)
+        }
+    }
+
+    fn read_shortcut(path: &Path) -> Result<(String, String), String> {
+        with_com(|| unsafe {
+            let link = load_shortcut(path)?;
             let mut target = [0u16; 1024];
             link.GetPath(&mut target, std::ptr::null_mut(), 0)
                 .map_err(|e| e.to_string())?;
@@ -1218,17 +1219,7 @@ mod setup_tests {
 
     fn read_shortcut_icon(path: &Path) -> Result<String, String> {
         with_com(|| unsafe {
-            use windows::core::{Interface, PCWSTR};
-            use windows::Win32::System::Com::{
-                CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
-            };
-            use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| e.to_string())?;
-            let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
-            let path_w = wide(&path.to_string_lossy());
-            file.Load(PCWSTR::from_raw(path_w.as_ptr()), STGM_READ)
-                .map_err(|e| e.to_string())?;
+            let link = load_shortcut(path)?;
             let mut buf = [0u16; 1024];
             let mut idx = 0i32;
             link.GetIconLocation(&mut buf, &mut idx)
@@ -1245,7 +1236,7 @@ mod setup_tests {
         let target = base.join("target");
         let programs = base.join("programs");
         let desktop = base.join("desktop");
-        create_shortcuts_at(&target, &programs, &desktop).unwrap();
+        create_shortcuts_at(&target, &programs).unwrap();
         let menu = programs.join("WBOX-RS");
         for name in ["WBOX 设置.lnk", "查看运行日志.lnk", "插件开发指南.lnk"] {
             assert!(menu.join(name).is_file(), "missing start-menu shortcut {name}");
@@ -1292,7 +1283,7 @@ mod setup_tests {
         let desktop = base.join("desktop");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("config.json"), r#"{"icon_style":"black"}"#).unwrap();
-        create_shortcuts_at(&target, &programs, &desktop).unwrap();
+        create_shortcuts_at(&target, &programs).unwrap();
         assert!(!desktop.join("WBOX 设置.lnk").exists(), "desktop shortcut must not be created for black icon");
         let icon = read_shortcut_icon(&programs.join("WBOX-RS").join("WBOX 设置.lnk")).unwrap();
         assert!(icon.eq_ignore_ascii_case(&target.join("assets").join("icon-light.ico").to_string_lossy()), "black shortcut icon {icon}");
@@ -1308,8 +1299,8 @@ mod setup_tests {
         let target = base.join("target");
         let programs = base.join("programs");
         let desktop = base.join("desktop");
-        create_shortcuts_at(&target, &programs, &desktop).unwrap();
-        create_shortcuts_at(&target, &programs, &desktop).unwrap();
+        create_shortcuts_at(&target, &programs).unwrap();
+        create_shortcuts_at(&target, &programs).unwrap();
         let menu = programs.join("WBOX-RS");
         assert_eq!(
             std::fs::read_dir(&menu).unwrap().filter_map(Result::ok).count(),

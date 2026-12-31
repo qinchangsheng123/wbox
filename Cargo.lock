@@ -2420,6 +2420,7 @@ name = "plugin-afterburner"
 version = "0.8.0"
 dependencies = [
  "wbox-core",
+ "wbox-plugin-linkage",
 ]
 
 [[package]]
@@ -2435,6 +2436,7 @@ name = "plugin-gamepp"
 version = "0.8.0"
 dependencies = [
  "wbox-core",
+ "wbox-plugin-linkage",
 ]
 
 [[package]]
@@ -3496,6 +3498,13 @@ dependencies = [
  "windows-service",
  "winreg 0.55.0",
  "wmi",
+]
+
+[[package]]
+name = "wbox-plugin-linkage"
+version = "0.8.0"
+dependencies = [
+ "wbox-core",
 ]
 
 [[package]]

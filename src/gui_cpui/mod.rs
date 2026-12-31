@@ -102,12 +102,32 @@ impl Page {
 
 struct GuardStatus {
     online: bool,
-    last_check: Option<Instant>,
     has_status: bool,
     wmi_ok: bool,
     degraded: bool,
     plugins_on: usize,
     plugins_total: usize,
+}
+
+impl GuardStatus {
+    /// 按单次 `status` 探测结果写回在线态与守护快照（后台慢轮询与启停快轮询共用）。
+    fn apply_status_reply(&mut self, online: bool, status_str: Option<&str>, clear_on_parse_fail: bool) {
+        self.online = online;
+        match status_str.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) {
+            Some(v) => {
+                let (wmi_ok, degraded, plugins_on, plugins_total) = parse_guard_status(&v);
+                self.has_status = true;
+                self.wmi_ok = wmi_ok;
+                self.degraded = degraded;
+                self.plugins_on = plugins_on;
+                self.plugins_total = plugins_total;
+            }
+            None if clear_on_parse_fail || !online => {
+                self.has_status = false;
+            }
+            None => {}
+        }
+    }
 }
 
 /// 开机自启状态缓存：查询走后台线程，启动时预热，避免切进设置页卡 UI 或开关晚跳
@@ -176,8 +196,6 @@ struct CPApp {
     maximized: bool,
     /// R9/B7：实际渲染画布宽（常态 = WIN_W*s；最大化时跟随全屏宽，避免控件滞留左上角）
     actual_win_w: f32,
-    /// 上一帧滚动容器的窗口原点（设置页行指针换算用，滞后一帧）
-    scroll_origin: (f32, f32),
     /// 上一帧设置的滚动偏移
     scroll_off: f32,
     /// 已下发的窗口尺寸，避免每帧重发 set_window_size
@@ -326,7 +344,7 @@ impl CPApp {
             };
         let env_admin = crate::platform::is_user_admin();
         let guard = Arc::new(Mutex::new(GuardStatus {
-            online: false, last_check: None,
+            online: false,
             has_status: false, wmi_ok: false, degraded: false,
             plugins_on: 0, plugins_total: 0,
         }));
@@ -352,23 +370,8 @@ impl CPApp {
                     // 单次 "status" 请求同时完成在线判活与状态读取（管道 RTT 减半）
                     let reply = crate::pipe::client_ping(&pipe_name, "status");
                     let online = reply.is_ok();
-                    let st = reply
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
                     if let Ok(mut g) = guard.lock() {
-                        g.online = online;
-                        g.last_check = Some(Instant::now());
-                        match st {
-                            Some(v) => {
-                                let (wmi_ok, degraded, plugins_on, plugins_total) = parse_guard_status(&v);
-                                g.has_status = true;
-                                g.wmi_ok = wmi_ok;
-                                g.degraded = degraded;
-                                g.plugins_on = plugins_on;
-                                g.plugins_total = plugins_total;
-                            }
-                            None => g.has_status = false,
-                        }
+                        g.apply_status_reply(online, reply.ok().as_deref(), true);
                     }
                     // 仅窗口可见时唤醒 UI 重绘（隐藏态不打断休眠）
                     let vis = poll_gate.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,7 +468,7 @@ impl CPApp {
             guard_action_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             diag_result: Arc::new(Mutex::new(None)),
             diag_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            maximized: false, actual_win_w: init_w, scroll_origin: (0.0, 0.0), scroll_off: 0.0, last_win: None,
+            maximized: false, actual_win_w: init_w, scroll_off: 0.0, last_win: None,
             hide_next: false,
             poll_gate,
         }
@@ -857,9 +860,9 @@ fn fit_window_pos(cur_pos: Option<(f32, f32)>, win_w: f32, win_h: f32, wa: Rect,
 
 // ---------- 渲染 ----------
 
-impl App for CPApp {
-    /// C15：start_in_tray=true 时关闭按钮改为隐藏窗口；false 时保持真正退出。
-    fn close_requested(&mut self, _window: Window) -> bool {
+impl CPApp {
+    /// 统一处理窗口关闭意图：`start_in_tray=true` 时收进托盘并返回 `false`，否则返回 `true` 退出。
+    fn handle_window_close(&mut self) -> bool {
         self.cfg.refresh();
         match close_action(&self.cfg) {
             CloseAction::HideToTray => {
@@ -869,10 +872,15 @@ impl App for CPApp {
                 }
                 false
             }
-            CloseAction::Exit => {
-                true
-            }
+            CloseAction::Exit => true,
         }
+    }
+}
+
+impl App for CPApp {
+    /// C15：start_in_tray=true 时关闭按钮改为隐藏窗口；false 时保持真正退出。
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.handle_window_close()
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
@@ -1299,15 +1307,5 @@ mod tests {
         assert!(!cfg.get_bool("allow_unsigned_plugins", false), "缺键默认必须关闭");
         let cfg_on = snapshot_with(r#"{"allow_unsigned_plugins":true}"#, "unsigned-on");
         assert!(cfg_on.get_bool("allow_unsigned_plugins", false));
-    }
-
-    #[test]
-    fn settings_sub_titles_and_back_hierarchy_are_stable() {
-        assert_eq!(SettingsSub::Home.title(), "设置");
-        assert_eq!(SettingsSub::Appearance.back_page(), Page::Settings(SettingsSub::Home));
-        assert_eq!(SettingsSub::Runtime.back_page(), Page::Settings(SettingsSub::Home));
-        assert_eq!(SettingsSub::Home.back_page(), Page::List);
-        assert_eq!(Page::Settings(SettingsSub::About).settings_sub(), Some(SettingsSub::About));
-        assert_eq!(Page::List.settings_sub(), None);
     }
 }

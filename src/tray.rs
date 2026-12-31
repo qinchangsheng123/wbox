@@ -65,15 +65,8 @@ impl IconStyle {
 }
 
 pub fn icon_style(cfg_path: &Path) -> IconStyle {
-    let v = std::fs::read_to_string(cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let s = v
-        .as_ref()
-        .and_then(|r| r.get("icon_style"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("red");
-    IconStyle::parse(s)
+    let s = wbox_core::config::read_config_extension_str(cfg_path, "icon_style");
+    IconStyle::parse(s.as_deref().unwrap_or("red"))
 }
 
 /// 从 ico 容器里取最合适的那一帧原始字节：精确命中 > 大于目标的最近 > 小于目标的最近。
@@ -354,10 +347,6 @@ fn utf16_trunc(s: &str, max_units: usize) -> Vec<u16> {
     out
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 pub enum TrayAction {
     None,
     OpenPanel,
@@ -571,7 +560,7 @@ impl Drop for RemoteBuffer<'_> {
 fn find_classic_toolbars() -> Vec<windows::Win32::Foundation::HWND> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
-    let cls = |s: &str| to_wide(s);
+    let cls = |s: &str| wbox_core::win_util::wide(s);
     let (c_shell, c_notify, c_pager, c_bar, c_overflow) = (
         cls("Shell_TrayWnd"),
         cls("TrayNotifyWnd"),
@@ -956,18 +945,9 @@ where
 }
 
 fn idle_secs_f() -> f64 {
-    use windows::Win32::System::SystemInformation::GetTickCount;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    unsafe {
-        let mut li = LASTINPUTINFO {
-            cbSize: core::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if GetLastInputInfo(&mut li).as_bool() {
-            GetTickCount().wrapping_sub(li.dwTime) as f64 / 1000.0
-        } else {
-            0.0
-        }
+    match wbox_core::platform::win_sys::last_input_tick() {
+        Some(last) => wbox_core::platform::win_sys::tick_count().wrapping_sub(last) as f64 / 1000.0,
+        None => 0.0,
     }
 }
 
@@ -987,7 +967,7 @@ fn window_rect(h: windows::Win32::Foundation::HWND) -> Option<windows::Win32::Fo
 fn icon_strip() -> Option<(i32, i32, i32)> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
-    let cls = |s: &str| to_wide(s);
+    let cls = |s: &str| wbox_core::win_util::wide(s);
     let (c_tray, c_notify) = (cls("Shell_TrayWnd"), cls("TrayNotifyWnd"));
     unsafe {
         let tray = FindWindowW(PCWSTR::from_raw(c_tray.as_ptr()), PCWSTR::null()).ok()?;
@@ -1056,7 +1036,7 @@ fn session_gen_alive(gen: u64) -> bool {
 }
 
 /// 在托盘图标行上快扫一遍指针，让 explorer 丢掉死进程留下的图标。返回扫过的点数（0 = 没动手）。
-pub fn nudge<F: Fn(String)>(log: F) -> usize {
+fn nudge<F: Fn(String)>(log: F) -> usize {
     nudge_with_guard(log, || true)
 }
 
@@ -1638,8 +1618,8 @@ mod tests {
         };
         let hmod = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
         let hinst = HINSTANCE(hmod.0);
-        let class = to_wide(&format!("wbox_tray_pump_test_{}", std::process::id()));
-        let title = to_wide("wbox_tray_pump_test");
+        let class = wbox_core::win_util::wide(&format!("wbox_tray_pump_test_{}", std::process::id()));
+        let title = wbox_core::win_util::wide("wbox_tray_pump_test");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(pump_test_proc),
             lpszClassName: PCWSTR::from_raw(class.as_ptr()),

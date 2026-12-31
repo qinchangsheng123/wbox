@@ -978,7 +978,6 @@ impl Config {
         std::fs::metadata(path).and_then(|m| m.modified()).ok()
     }
 
-    #[allow(dead_code)]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
     }
@@ -1150,10 +1149,7 @@ pub fn write_config_issues_file(
             Err(e) => Err(e.to_string()),
         };
     }
-    let now = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::win_util::now_secs();
     let payload = serde_json::json!({
         "version": app_version,
         "checked_at": iso_utc(now),

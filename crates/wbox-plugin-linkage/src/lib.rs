@@ -4,7 +4,7 @@
 //   - 开局时目标已在跑 -> 不接管，退出时不关
 //   - 会话中目标意外退出 -> relaunch_sec 后自动重开（0 = 本局不再重开）
 //   - 会话彻底结束 -> close_wait_sec 后先 WM_CLOSE，3 秒后还活着且 force_close 才终止
-//   - afterburner 额外关「本局新出现的」RTSS 家族（基线里的绝不碰）；gamepp 无家族清理
+//   - 家族进程清理受 spec.manage_family 与配置 manage_family 共同控制（仅关本局新出现的，基线绝不碰）
 //   - 关闭等待期间回到游戏 -> 取消关闭
 //   - 启动失败 60 秒内不重试，避免每局刷日志
 
@@ -17,9 +17,11 @@ use std::time::{Duration, Instant};
 
 pub struct LinkageSpec {
     pub id: &'static str,
+    /// 插件版本号（由各插件 crate 独立指定，保障独立升版）
+    pub version: &'static str,
     /// 目标进程名（小写）
     pub names: &'static [&'static str],
-    /// 关闭时是否连带清理「本局新出现的」家族进程（afterburner 的 RTSS）
+    /// 关闭时是否允许连带清理「本局新出现的」家族进程（实际开关还受配置 manage_family 约束）
     pub manage_family: bool,
 }
 
@@ -44,7 +46,6 @@ pub struct Linkage {
     identify_since: Option<Instant>,
     family_baseline: HashSet<u32>,
     family_names_lower: Vec<String>,
-    launched_once: bool,
     relaunch_at: Option<Instant>,
     close_wait_until: Option<Instant>,
     close_stage: CloseStage,
@@ -66,7 +67,6 @@ impl Linkage {
             identify_since: None,
             family_baseline: HashSet::new(),
             family_names_lower: Vec::new(),
-            launched_once: false,
             relaunch_at: None,
             close_wait_until: None,
             close_stage: CloseStage::None,
@@ -159,7 +159,6 @@ impl Linkage {
                 self.launched_pid = Some(pid);
                 self.pending_identify = true;
                 self.identify_since = Some(env.now);
-                self.launched_once = true;
                 self.last_launch_fail = None;
             }
             Err(e) => {
@@ -197,7 +196,6 @@ impl Linkage {
         self.launched_pid = None;
         self.pending_identify = false;
         self.identify_since = None;
-        self.launched_once = false;
         self.relaunch_at = None;
         self.close_wait_until = None;
         self.close_stage = CloseStage::None;
@@ -210,7 +208,7 @@ impl Plugin for Linkage {
     }
 
     fn version(&self) -> &'static str {
-        "1.1.3"
+        self.spec.version
     }
 
     fn enabled(&self) -> bool {
@@ -223,7 +221,7 @@ impl Plugin for Linkage {
 
     fn on_config(&mut self, cfg: &Config) {
         let mut conf = cfg.linkage(self.spec.id).clone();
-        // afterburner 的家族开关还受 spec 约束（gamepp spec 关掉家族管理）
+        // 家族清理开关同时受 spec.manage_family 与配置 manage_family 约束
         conf.manage_family = conf.manage_family && self.spec.manage_family;
         // 生产 gamepp 没有 ab_relaunch_sec：中途退出本次不再拉起
         if self.spec.id == "gamepp" { conf.relaunch_sec = 0; }
@@ -462,6 +460,7 @@ mod tests {
     fn on_exit_clears_owned_and_close_stage() {
         let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
+            version: "1.1.3",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -493,6 +492,7 @@ mod tests {
     fn default_conf_is_sane() {
         let lk = Linkage::new(LinkageSpec {
             id: "afterburner",
+            version: "1.1.3",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -511,6 +511,7 @@ mod tests {
     fn hot_disable_clears_pending_timers() {
         let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
+            version: "1.1.3",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -533,6 +534,7 @@ mod tests {
     fn resume_cancels_wm_close_sent_and_end_clears_relaunch() {
         let mut lk = Linkage::new(LinkageSpec {
             id: "afterburner",
+            version: "1.1.3",
             names: &["msiafterburner.exe"],
             manage_family: true,
         });
@@ -554,7 +556,6 @@ mod tests {
         };
 
         lk.owned = Some(Owned { pid: 999999, created: Some(1700000000) });
-        lk.launched_once = true;
         lk.relaunch_at = Some(now + Duration::from_secs(10));
         lk.on_session(SessionEvent::End, &mut env);
         assert!(lk.relaunch_at.is_none(), "会话结束必须清除挂起的重开定时器");

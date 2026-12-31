@@ -13,11 +13,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::events::EventLog;
 use crate::platform::{default_game_library_platform, GameLibraryPlatform, RegHive};
+use crate::win_util::now_secs;
 
 const CACHE_NAME: &str = "games_cache.json";
 const CACHE_VERSION: u32 = 2;
@@ -164,6 +165,7 @@ fn path_bonus(dir_low: &str) -> i32 {
 
 /// 生产 _pick_exe：在游戏目录里选最像主程序的 exe。
 /// 名字像游戏名 / 词首缩写命中 / bin|x64 目录加分，同分取体积大的。
+#[cfg(test)]
 pub fn pick_exe(game_dir: &Path, name: &str, min_mb: f64) -> Option<String> {
     pick_exe_with(default_game_library_platform(), game_dir, name, min_mb)
 }
@@ -626,10 +628,6 @@ fn summary(games: &[Game], sources: &[(&'static str, usize)]) -> String {
 
 // ---------------- 缓存与 Watcher ----------------
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 fn cache_path(app_dir: &Path) -> PathBuf {
     app_dir.join("data").join(CACHE_NAME)
 }
@@ -681,14 +679,11 @@ fn save_cache(app_dir: &Path, games: &[Game], sources: &[(&'static str, usize)])
     }
     let v = serde_json::json!({
         "cache_version": CACHE_VERSION,
-        "scanned_at": now_secs(),
+        "scanned_at": crate::win_util::now_secs(),
         "sources": sources.iter().map(|(k, n)| (*k, n)).collect::<std::collections::BTreeMap<_, _>>(),
         "games": games,
     });
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, v.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &p);
-    }
+    let _ = crate::win_util::atomic_write_bytes(&p, v.to_string().as_bytes());
 }
 
 /// 后台游戏库观察者：缓存优先，过期/配置变化时重扫；names() 给会话判定用。

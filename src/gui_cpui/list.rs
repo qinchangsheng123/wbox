@@ -83,7 +83,7 @@ impl CPApp {
 
         let resp = ui.canvas(Sizing::FILL, h).paint(|p| {
             let (w, _) = p.size();
-            let over = |r: Rect| ptr.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+            let over = |r: Rect| ptr.is_some_and(|(x, y)| rect_hit(r, x, y));
 
             // 行悬停底
             let row_all = Rect::new(0.0, 0.0, w, h);
@@ -128,7 +128,7 @@ impl CPApp {
             if resp.clicked() {
                 let lx = x;
                 let ly = y - origin_y;
-                let hit = |r: Rect| lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h;
+                let hit = |r: Rect| rect_hit(r, lx, ly);
                 if hit(sw_r) {
                     self.toggle_plugin(meta, !on);
                 } else if hit(name_r) || hit(chev_r) || hit(ver_r) {
@@ -140,21 +140,14 @@ impl CPApp {
         if let Some((x, y)) = ui.pointer() {
             let lx = x;
             let ly = y - origin_y;
-            if resp.hovered()
-                && lx >= name_r.x
-                && lx < name_r.x + name_r.w
-                && ly >= name_r.y
-                && ly < name_r.y + name_r.h
-                && !meta.tip.is_empty()
-            {
+            if resp.hovered() && rect_hit(name_r, lx, ly) && !meta.tip.is_empty() {
                 ui.tooltip(&resp, &meta.tip);
             }
         }
-        let _ = resp.rect();
     }
 
     // ---------- 列表页（含行内展开） ----------
-    fn render_empty(&mut self, ui: &mut Ui<'_>, pal: &Pal<'_>, s: f32, title_h: f32, off12: f32, off13: f32) {
+    fn render_empty(&mut self, ui: &mut Ui<'_>, pal: &Pal<'_>, s: f32, title_h: f32, off12: f32) {
         let h = EMPTY_STATE_H * s;
         let (msg, sub) = empty_list_copy(self.plugins_error.is_some());
         let msg_font = f_bold(15.0 * s);
@@ -175,7 +168,7 @@ impl CPApp {
         let ptr = ui.pointer().map(|(x, y)| (x, y - title_h));
         let resp = ui.canvas(Sizing::FILL, h).paint(|p| {
             let (w, _) = p.size();
-            let over = |r: Rect| ptr.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+            let over = |r: Rect| ptr.is_some_and(|(x, y)| rect_hit(r, x, y));
             p.text(msg_font, ((w - msg_w) / 2.0, 48.0 * s + off15b), msg, pal.text());
             p.text(sub_font, ((w - sub_w) / 2.0, 76.0 * s + off12), sub, pal.text3());
             p.rounded(install_r, 6.0 * s, pal.on());
@@ -186,7 +179,7 @@ impl CPApp {
         });
         if let Some((lx, ly)) = ptr {
             if resp.clicked() {
-                let hit = |r: Rect| lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h;
+                let hit = |r: Rect| rect_hit(r, lx, ly);
                 if hit(install_r) {
                     self.choose_install_plugin();
                 } else if hit(lib_r) {
@@ -194,12 +187,11 @@ impl CPApp {
                 }
             }
         }
-        let _ = (off13, resp.rect());
     }
 
     pub(super) fn render_list(&mut self, ui: &mut Ui<'_>, pal: &Pal<'_>, s: f32, title_h: f32, row_h_v: f32, layout_w: f32, off11: f32, off12: f32, off13: f32) {
         if self.plugins.is_empty() {
-            self.render_empty(ui, pal, s, title_h, off12, off13);
+            self.render_empty(ui, pal, s, title_h, off12);
             return;
         }
         let visible = self.plugins.clone();
@@ -222,7 +214,6 @@ impl CPApp {
         let line_h = 30.0 * s;
         let show_more = meta.settings.len() > INLINE_MAX;
         let source_h = 22.0 * s;
-        let _uninstall_h = 30.0 * s;
         let editing_here = self.editing_path.as_deref()
             .map(|k| meta.settings.iter().any(|sp| sp.key.as_str() == k))
             .unwrap_or(false);
@@ -273,7 +264,6 @@ impl CPApp {
             rows.push((spec, ctrl));
         }
         let more_label: String = if self.show_all { "收起额外设置".into() } else { format!("全部 {} 项设置…", meta.settings.len()) };
-        let _more_w = ui.font_system().measure(f_prop(12.0 * s), &more_label);
         let admin = if meta.requires_admin { "需要管理员权限" } else { "不需要管理员权限" };
         let perm = if meta.permissions.is_empty() { "无".to_string() } else { meta.permissions.join("、") };
         let publisher = if meta.publisher.is_empty() { "未知" } else { meta.publisher.as_str() };
@@ -281,13 +271,11 @@ impl CPApp {
         // R9/B7：超长来源/权限文本按可用宽省略截断，避免溢出右边界
         let src_max_w = (win_w - label_x - 16.0 * s).max(120.0 * s);
         let src = truncate_with_ellipsis(&src_raw, src_max_w, |t| ui.font_system().measure(f_prop(11.0 * s), t));
-        let _src_w = ui.font_system().measure(f_prop(11.0 * s), &src);
         let confirming = self.confirm_plugin_uninstall.as_ref()
             .map(|(id, t)| id == &meta.id && t.elapsed() < Duration::from_secs(3))
             .unwrap_or(false);
         let un_label: &'static str = if confirming { "再次点击确认卸载" } else { "卸载此插件" };
         let un_w = ui.font_system().measure(f_prop(12.0 * s), un_label);
-        let _show_all = self.show_all;
         let ptr = ui.pointer().map(|(x, y)| (x, y - origin_y));
 
         // 命中矩形（块本地坐标），绘制与交互共用同一套数学
@@ -332,7 +320,6 @@ impl CPApp {
         let canvas_h = block_h - if editing_here { 28.0 * s } else { 0.0 };
         let resp = ui.canvas(Sizing::FILL, canvas_h).paint(|p| {
             let (w, _) = p.size();
-            let over = |r: Rect| ptr.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
             p.rect(Rect::new(0.0, 0.0, w, canvas_h), pal.row_bg());
 
             let mut yy = 4.0 * s;
@@ -385,7 +372,6 @@ impl CPApp {
             let r = Rect::new(label_x, yy, 110.0 * s, 26.0 * s);
             stroke_1px(p, r, pal.hair_strong());
             p.text(f_prop(12.0 * s), (r.x + r.w / 2.0 - un_w / 2.0, r.y + r.h / 2.0 + off12), un_label, pal.danger());
-            let _ = over; // 悬停底色暂不做（egui 版展开块无整行悬停）
         });
 
         // Path 编辑中：块底下的内嵌文本框（回车或失焦写回；R11/UI-B5 对齐 label_x 并加宽避免贴左裁切）
@@ -414,7 +400,7 @@ impl CPApp {
             if resp.clicked() {
                 let (lx, ly) = (x, y - origin_y);
                 for (r, hit) in &hits {
-                    if lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h {
+                    if rect_hit(*r, lx, ly) {
                         match hit {
                             ExpandHit::Bool(spec) => {
                                 let def = spec.default == "true";
@@ -477,12 +463,7 @@ impl CPApp {
             let mut yy = 4.0 * s;
             for (spec, _) in &rows {
                 let label_rect = Rect::new(label_x, yy, 170.0 * s, line_h);
-                if !spec.hint.is_empty()
-                    && lx >= label_rect.x
-                    && lx < label_rect.x + label_rect.w
-                    && ly >= label_rect.y
-                    && ly < label_rect.y + label_rect.h
-                {
+                if !spec.hint.is_empty() && rect_hit(label_rect, lx, ly) {
                     ui.tooltip(&resp, &spec.hint);
                     break;
                 }

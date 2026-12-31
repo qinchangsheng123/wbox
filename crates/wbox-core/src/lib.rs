@@ -20,10 +20,6 @@ pub mod win_util;
 // Phase 2B / P0-1：平台实现统一位于 platform 模块；仅在宿主 platform feature 下编译。
 #[cfg(all(feature = "platform", feature = "ace-service"))]
 pub use platform::ace;
-#[cfg(all(feature = "platform", feature = "gpu"))]
-pub use platform::gpu;
-#[cfg(feature = "platform")]
-pub use platform::proc_win;
 #[cfg(feature = "platform")]
 pub use platform::throttle;
 #[cfg(all(feature = "platform", feature = "wmi"))]

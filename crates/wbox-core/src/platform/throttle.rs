@@ -102,16 +102,8 @@ pub fn restore_process(pid: u32) -> bool {
     }
 }
 
-/// 申请 SeDebugPrivilege（对齐生产 guard_core.enable_debug_privilege）：
-/// ACE 限速要改其它进程优先级，普通进程令牌没有这个权限会拿不到 PROCESS_SET_QUOTA
-/// 等访问权。返回 Ok(true)=已启用，Ok(false)=令牌没有该权限（普通用户模式），Err=流程异常。
-pub fn enable_debug_privilege() -> Result<bool, String> {
-    enable_debug_privilege_staged(&|_| {})
-}
-
-/// P14-2: same logic with a per-API stage hook (source-line tagged). The plain
-/// version delegates here, so behavior is identical. Localizes the four
-/// advapi32 call sites inside stage 5 without touching Config ABI.
+/// P14-2: same logic with a per-API stage hook (source-line tagged). Localizes
+/// the four advapi32 call sites inside stage 5 without touching Config ABI.
 pub fn enable_debug_privilege_staged(stage: &dyn Fn(&str)) -> Result<bool, String> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, LUID, GetLastError};
     use windows::Win32::Security::{

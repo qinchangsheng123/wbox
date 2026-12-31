@@ -6,11 +6,6 @@ use std::path::Path;
 
 use crate::win_util::wide;
 
-/// 原子写文件（经核心共享 win_util；插件只经平台门面调用，不直接依赖核心内部工具模块）。
-pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
-    crate::win_util::atomic_write_bytes(path, data)
-}
-
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
@@ -188,7 +183,7 @@ pub fn last_input_tick() -> Option<u32> {
     }
 }
 
-pub fn idle_secs_from_ticks(now_ms: u32, last_ms: u32) -> u64 {
+fn idle_secs_from_ticks(now_ms: u32, last_ms: u32) -> u64 {
     now_ms.wrapping_sub(last_ms) as u64 / 1000
 }
 
@@ -479,23 +474,6 @@ impl AdlClock {
 
 // ---------------- 外部进程（CREATE_NO_WINDOW） ----------------
 
-/// 以 CREATE_NO_WINDOW 启动控制台程序并返回输出（避免 GUI/守护闪黑框）。
-pub fn run_hidden_command(
-    program: &str,
-    args: &[std::ffi::OsString],
-) -> std::io::Result<std::process::Output> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
-    cmd.output()
-}
-
-/// 构造带 CREATE_NO_WINDOW 的命令（插件用于捕获输出，不直接依赖 std::os::windows）。
-pub fn command_hidden(program: &str, args: &[String]) -> std::process::Command {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
 /// 构造带 CREATE_NO_WINDOW | DETACHED_PROCESS 的后台命令。
 pub fn command_hidden_detached(program: &str, args: &[String]) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
@@ -576,66 +554,59 @@ pub fn uninstall_display_names() -> Vec<String> {
     names
 }
 
-/// 当前用户 SID 字符串（如 S-1-5-21-...）；回收站 `$Recycle.Bin\<SID>` 定位用。
-pub fn current_user_sid_string() -> Option<String> {
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-        IsValidSid, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
+/// 读取指定令牌对应的用户 SID 字符串（`usize` 对齐缓冲 + `ConvertSidToStringSidW`）。
+pub fn token_user_sid_string(token: windows::Win32::Foundation::HANDLE) -> Result<String, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
     unsafe {
-        let mut raw_token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token).ok()?;
-        let _token = HandleGuard(raw_token);
-        let mut needed: u32 = 0;
-        let _ = GetTokenInformation(raw_token, TokenUser, None, 0, &mut needed);
-        if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
-            return None;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err("GetTokenInformation(TokenUser) 未返回所需长度".into());
         }
-        let mut buf = vec![0u8; needed as usize];
+        // TOKEN_USER 内含指针，按 usize 对齐分配，避免 Vec<u8> 对齐不足的 UB 风险
+        let word_size = std::mem::size_of::<usize>();
+        let mut buf = vec![0usize; (needed as usize + word_size - 1) / word_size];
         GetTokenInformation(
-            raw_token,
+            token,
             TokenUser,
-            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(buf.as_mut_ptr().cast()),
             needed,
             &mut needed,
         )
-        .ok()?;
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let psid: PSID = token_user.User.Sid;
-        if psid.0.is_null() || !IsValidSid(psid).as_bool() {
-            return None;
-        }
-        let auth_ptr = GetSidIdentifierAuthority(psid);
-        let sub_cnt_ptr = GetSidSubAuthorityCount(psid);
-        if auth_ptr.is_null() || sub_cnt_ptr.is_null() {
-            return None;
-        }
-        let v = (*auth_ptr).Value;
-        let auth_val = u64::from_be_bytes([0, 0, v[0], v[1], v[2], v[3], v[4], v[5]]);
-        let sub_cnt = *sub_cnt_ptr as u32;
-        let mut out = format!("S-1-{}", auth_val);
-        for i in 0..sub_cnt {
-            let sub_ptr = GetSidSubAuthority(psid, i);
-            if sub_ptr.is_null() {
-                return None;
-            }
-            out.push_str(&format!("-{}", *sub_ptr));
-        }
-        Some(out)
+        .map_err(|e| format!("GetTokenInformation(TokenUser): {}", e))?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut raw = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut raw)
+            .map_err(|e| format!("ConvertSidToStringSidW: {}", e))?;
+        let text = raw
+            .to_string()
+            .map_err(|e| format!("用户 SID 转字符串失败: {}", e));
+        let _ = LocalFree(Some(HLOCAL(raw.0 as *mut core::ffi::c_void)));
+        text
     }
+}
+
+/// 当前进程令牌的用户 SID 字符串（带错误原因，供管道/安装器 DACL 构造使用）。
+pub fn current_user_sid_string_checked() -> Result<String, String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken: {}", e))?;
+        let result = token_user_sid_string(token);
+        let _ = CloseHandle(token);
+        result
+    }
+}
+
+/// 当前用户 SID 字符串（如 S-1-5-21-...）；回收站 `$Recycle.Bin\<SID>` 定位用。
+pub fn current_user_sid_string() -> Option<String> {
+    current_user_sid_string_checked().ok()
 }
 
 fn extended_path(p: &Path) -> std::path::PathBuf {
